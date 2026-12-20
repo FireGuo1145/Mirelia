@@ -47,7 +47,14 @@ clang -nostdlib -e _start -lSystem build/mireliac_stage2.s -o build/mireliac_sta
 ./build/mireliac_stage2 compiler_mirs/mireliac.mirs -o build/mireliac_stage3.s
 diff -q build/mireliac_stage2.s build/mireliac_stage3.s
 
-# 使用 LLVM IR 后端 (-O2 优化，依然零 libc / 零内置函数)
-python3 compiler/mireliac.py examples/oop_demo.mirs --backend llvm --opt O2 -o build/oop_llvm.ll --build build/oop_llvm
-./build/oop_llvm
+# 使用纯 Mirelia 自举编译器（无需 Python）的 LLVM IR 后端 (-O2 优化，依然零 libc / 零内置函数)
+./build/mireliac examples/oop_demo.mirs --backend llvm -o build/m_oop.ll
+clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/m_oop.ll -o build/m_oop
+./build/m_oop
+
+# 使用 LLVM IR 后端自举编译编译器自身（-O2 优化 + 固定点验证）
+./build/mireliac compiler_mirs/mireliac.mirs --backend llvm -o build/self_llvm1.ll
+clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/self_llvm1.ll -o build/mireliac_llvm_self
+./build/mireliac_llvm_self compiler_mirs/mireliac.mirs --backend llvm -o build/self_llvm2.ll
+diff -q build/self_llvm1.ll build/self_llvm2.ll
 ```
