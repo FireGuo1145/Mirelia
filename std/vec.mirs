@@ -1,0 +1,70 @@
+// std/vec.mirs
+// 动态整数数组类 Vec（自动 2x 扩容，基于 std/mem 内核页内存，零内置函数）
+
+import { load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, PAGE_SIZE } from "std/mem";
+
+export class Vec {
+    data: i64,
+    len: i64,
+    cap: i64,
+    byte_cap: i64,
+
+    static fn create(initial_cap: i64) -> Vec {
+        var need_bytes: i64 = initial_cap * 8;
+        if need_bytes < PAGE_SIZE {
+            need_bytes = PAGE_SIZE;
+        }
+        let pages: i64 = ((need_bytes + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ptr: i64 = alloc_pages(pages);
+        return Vec { data: ptr, len: 0, cap: pages / 8, byte_cap: pages };
+    }
+
+    fn grow(self) -> void {
+        let new_bytes: i64 = self.byte_cap * 2;
+        let new_ptr: i64 = alloc_pages(new_bytes);
+        memcpy(new_ptr, self.data, self.len * 8);
+        free_pages(self.data, self.byte_cap);
+        self.data = new_ptr;
+        self.byte_cap = new_bytes;
+        self.cap = new_bytes / 8;
+    }
+
+    fn push(self, val: i64) -> void {
+        if self.len >= self.cap {
+            self.grow();
+        }
+        store_u64(self.data + self.len * 8, val);
+        self.len = self.len + 1;
+    }
+
+    fn pop(self) -> i64 {
+        if self.len <= 0 {
+            return 0;
+        }
+        self.len = self.len - 1;
+        return load_u64(self.data + self.len * 8);
+    }
+
+    fn get(self, idx: i64) -> i64 {
+        return load_u64(self.data + idx * 8);
+    }
+
+    fn set(self, idx: i64, val: i64) -> void {
+        store_u64(self.data + idx * 8, val);
+    }
+
+    fn clear(self) -> void {
+        self.len = 0;
+    }
+
+    fn destroy(self) -> void {
+        if self.data != 0 {
+            free_pages(self.data, self.byte_cap);
+            self.data = 0;
+            self.len = 0;
+            self.cap = 0;
+            self.byte_cap = 0;
+        }
+    }
+}

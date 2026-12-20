@@ -1,0 +1,122 @@
+// std/map.mirs
+// 字符串键哈希表类 StrMap（开放寻址 FNV-1a，用于符号表与模块表）
+// 每个槽位 32 字节：[used: i64, key_ptr: i64, key_len: i64, val: i64]
+
+import { load_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { raw_eq } from "std/str";
+
+fn hash_bytes(ptr: i64, len: i64) -> i64 {
+    var h: i64 = 2166136261;
+    var i: i64 = 0;
+    while i < len {
+        let b: i64 = load_u8(ptr + i);
+        h = (h ^ b) * 16777619;
+        if h < 0 {
+            h = -h;
+        }
+        i = i + 1;
+    }
+    return h;
+}
+
+export class StrMap {
+    table: i64,
+    cap: i64,
+    byte_cap: i64,
+    size: i64,
+
+    static fn create(slots: i64) -> StrMap {
+        var cap: i64 = slots;
+        if cap < 64 {
+            cap = 64;
+        }
+        let need: i64 = cap * 32;
+        let bytes: i64 = ((need + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ptr: i64 = alloc_pages(bytes);
+        return StrMap { table: ptr, cap: bytes / 32, byte_cap: bytes, size: 0 };
+    }
+
+    fn put(self, key_ptr: i64, key_len: i64, val: i64) -> void {
+        let h: i64 = hash_bytes(key_ptr, key_len);
+        var idx: i64 = h % self.cap;
+        var probes: i64 = 0;
+        while probes < self.cap {
+            let base: i64 = self.table + idx * 32;
+            let used: i64 = load_u64(base);
+            if used == 0 {
+                store_u64(base, 1);
+                store_u64(base + 8, key_ptr);
+                store_u64(base + 16, key_len);
+                store_u64(base + 24, val);
+                self.size = self.size + 1;
+                return;
+            }
+            let kp: i64 = load_u64(base + 8);
+            let kl: i64 = load_u64(base + 16);
+            if raw_eq(kp, kl, key_ptr, key_len) {
+                store_u64(base + 24, val);
+                return;
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+    }
+
+    fn has(self, key_ptr: i64, key_len: i64) -> bool {
+        let h: i64 = hash_bytes(key_ptr, key_len);
+        var idx: i64 = h % self.cap;
+        var probes: i64 = 0;
+        while probes < self.cap {
+            let base: i64 = self.table + idx * 32;
+            let used: i64 = load_u64(base);
+            if used == 0 {
+                return false;
+            }
+            let kp: i64 = load_u64(base + 8);
+            let kl: i64 = load_u64(base + 16);
+            if raw_eq(kp, kl, key_ptr, key_len) {
+                return true;
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+        return false;
+    }
+
+    fn get(self, key_ptr: i64, key_len: i64) -> i64 {
+        let h: i64 = hash_bytes(key_ptr, key_len);
+        var idx: i64 = h % self.cap;
+        var probes: i64 = 0;
+        while probes < self.cap {
+            let base: i64 = self.table + idx * 32;
+            let used: i64 = load_u64(base);
+            if used == 0 {
+                return -1;
+            }
+            let kp: i64 = load_u64(base + 8);
+            let kl: i64 = load_u64(base + 16);
+            if raw_eq(kp, kl, key_ptr, key_len) {
+                return load_u64(base + 24);
+            }
+            idx = (idx + 1) % self.cap;
+            probes = probes + 1;
+        }
+        return -1;
+    }
+
+    fn clear(self) -> void {
+        memset(self.table, 0, self.byte_cap);
+        self.size = 0;
+    }
+
+    fn destroy(self) -> void {
+        if self.table != 0 {
+            free_pages(self.table, self.byte_cap);
+            self.table = 0;
+            self.cap = 0;
+            self.byte_cap = 0;
+            self.size = 0;
+        }
+    }
+}

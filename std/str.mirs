@@ -1,5 +1,5 @@
 // std/str.mirs
-// 字节切片工具与 StringBuilder 类抽象（零内置函数）
+// 字节切片工具、C 字符串测量与自动扩容 StringBuilder 类（零内置函数）
 
 import { load_u8, store_u8 } from "std/cpu";
 import { memcmp, memcpy, alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
@@ -13,11 +13,23 @@ export fn byte_at(s: []u8, index: i64) -> i64 {
     return load_u8((s.ptr as i64) + index);
 }
 
-export fn eq(a: []u8, b: []u8) -> bool {
-    if (a.len as i64) != (b.len as i64) {
+export fn cstr_len(ptr: i64) -> i64 {
+    var n: i64 = 0;
+    while load_u8(ptr + n) != 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+export fn raw_eq(p1: i64, l1: i64, p2: i64, l2: i64) -> bool {
+    if l1 != l2 {
         return false;
     }
-    return memcmp(a.ptr as i64, b.ptr as i64, a.len as i64) == 0;
+    return memcmp(p1, p2, l1) == 0;
+}
+
+export fn eq(a: []u8, b: []u8) -> bool {
+    return raw_eq(a.ptr as i64, a.len as i64, b.ptr as i64, b.len as i64);
 }
 
 export fn starts_with(s: []u8, prefix: []u8) -> bool {
@@ -29,7 +41,7 @@ export fn starts_with(s: []u8, prefix: []u8) -> bool {
     return memcmp(s.ptr as i64, prefix.ptr as i64, plen) == 0;
 }
 
-// 类：可变字符串构建器，基于内核页内存实现高效拼接
+// 类：自动扩容可变字符串构建器，支持大文件汇编输出与转 C 字符串
 export class StringBuilder {
     buf: i64,
     cap: i64,
@@ -40,35 +52,69 @@ export class StringBuilder {
         return StringBuilder { buf: p, cap: PAGE_SIZE, len: 0 };
     }
 
-    fn append_byte(self, byte_val: i64) -> i64 {
-        if self.len >= self.cap {
-            return 0;
+    static fn create_with_cap(min_cap: i64) -> StringBuilder {
+        var bytes: i64 = ((min_cap + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        if bytes < PAGE_SIZE {
+            bytes = PAGE_SIZE;
         }
+        let p: i64 = alloc_pages(bytes);
+        return StringBuilder { buf: p, cap: bytes, len: 0 };
+    }
+
+    fn ensure(self, extra: i64) -> void {
+        if self.len + extra + 64 <= self.cap {
+            return;
+        }
+        var new_cap: i64 = self.cap * 2;
+        while self.len + extra + 64 > new_cap {
+            new_cap = new_cap * 2;
+        }
+        let new_buf: i64 = alloc_pages(new_cap);
+        if self.len > 0 {
+            memcpy(new_buf, self.buf, self.len);
+        }
+        free_pages(self.buf, self.cap);
+        self.buf = new_buf;
+        self.cap = new_cap;
+    }
+
+    fn append_byte(self, byte_val: i64) -> i64 {
+        self.ensure(1);
         store_u8(self.buf + self.len, byte_val);
         self.len = self.len + 1;
         return 1;
     }
 
-    fn append(self, s: []u8) -> i64 {
-        let slen: i64 = s.len as i64;
-        if self.len + slen > self.cap {
+    fn append_raw(self, ptr: i64, slen: i64) -> i64 {
+        if slen <= 0 {
             return 0;
         }
-        memcpy(self.buf + self.len, s.ptr as i64, slen);
+        self.ensure(slen);
+        memcpy(self.buf + self.len, ptr, slen);
         self.len = self.len + slen;
         return slen;
+    }
+
+    fn append(self, s: []u8) -> i64 {
+        return self.append_raw(s.ptr as i64, s.len as i64);
+    }
+
+    fn append_line(self, s: []u8) -> i64 {
+        let n1: i64 = self.append(s);
+        let n2: i64 = self.append_byte(10);
+        return n1 + n2;
     }
 
     fn append_i64(self, value: i64) -> i64 {
         if value == 0 {
             return self.append_byte(48);
         }
+        self.ensure(32);
         var n: i64 = value;
         if n < 0 {
-            self.append_byte(45); // '-'
+            self.append_byte(45);
             n = -n;
         }
-        // 借助缓冲区尾部暂存倒序数字再正序写入
         let tmp_end: i64 = self.cap;
         var pos: i64 = tmp_end;
         while n > 0 {
@@ -83,6 +129,13 @@ export class StringBuilder {
             i = i + 1;
         }
         return digits;
+    }
+
+    // 返回以 '\0' 结尾的 C 字符串地址（不增加逻辑 len）
+    fn to_cstr(self) -> i64 {
+        self.ensure(1);
+        store_u8(self.buf + self.len, 0);
+        return self.buf;
     }
 
     fn clear(self) -> void {

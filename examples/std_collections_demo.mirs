@@ -1,0 +1,75 @@
+// examples/std_collections_demo.mirs
+// 验证 M3 新增标准库类：Vec、Fs、Args、StrMap、StringBuilder 自动扩容
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Vec } from "std/vec";
+import { Fs, ReadResult } from "std/fs";
+import { Args } from "std/env";
+import { StrMap } from "std/map";
+import { StringBuilder, raw_eq } from "std/str";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== M3 Stdlib Classes Demo ===");
+
+    // 1. Vec 动态数组测试
+    var v: Vec = Vec.create(4);
+    var i: i64 = 0;
+    while i < 10 {
+        v.push(i * i);
+        i = i + 1;
+    }
+    if v.len != 10 || v.get(9) != 81 || v.pop() != 81 || v.len != 9 {
+        rt.panic("Vec check failed");
+    }
+    out.write("Vec test passed, v.get(7)=");
+    out.writeln_i64(v.get(7));
+    v.destroy();
+
+    // 2. StrMap 哈希表测试
+    var m: StrMap = StrMap.create(64);
+    let k1: []u8 = "alpha";
+    let k2: []u8 = "beta";
+    let k3: []u8 = "gamma";
+    m.put(k1.ptr as i64, k1.len as i64, 100);
+    m.put(k2.ptr as i64, k2.len as i64, 200);
+    if !m.has(k1.ptr as i64, k1.len as i64) || m.get(k2.ptr as i64, k2.len as i64) != 200 {
+        rt.panic("StrMap check failed");
+    }
+    if m.has(k3.ptr as i64, k3.len as i64) {
+        rt.panic("StrMap false positive");
+    }
+    out.write("StrMap test passed, size=");
+    out.writeln_i64(m.size);
+    m.destroy();
+
+    // 3. Fs 文件读写测试
+    var path_sb: StringBuilder = StringBuilder.create();
+    path_sb.append("build/m3_fs_test.txt");
+    let path_cstr: i64 = path_sb.to_cstr();
+
+    let content: []u8 = "Hello from Mirelia Fs class!\n";
+    let w: i64 = Fs.write_all_cstr(path_cstr, content.ptr as i64, content.len as i64);
+    if w != (content.len as i64) || !Fs.exists_cstr(path_cstr) {
+        rt.panic("Fs.write_all_cstr failed");
+    }
+    let rr: ReadResult = Fs.read_all_cstr(path_cstr);
+    if !raw_eq(rr.buf, rr.len, content.ptr as i64, content.len as i64) {
+        rt.panic("Fs.read_all_cstr mismatch");
+    }
+    out.write("Fs read back: ");
+    out.write_raw(rr.buf, rr.len);
+    Fs.free_read_result(rr);
+    Fs.remove_cstr(path_cstr);
+    path_sb.destroy();
+
+    // 4. Args 命令行参数测试
+    let args: Args = Args.load();
+    out.write("Args count=");
+    out.writeln_i64(args.count());
+
+    out.writeln("=== M3 Stdlib Classes PASSED! ===");
+    return 0;
+}

@@ -1,0 +1,76 @@
+// std/fs.mirs
+// 文件系统读写类抽象（纯系统调用实现，零内置函数）
+
+import {
+    open, close, read, write, lseek, unlink, access,
+    O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC,
+    SEEK_SET, SEEK_END
+} from "std/sys/darwin_arm64";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+
+export struct ReadResult {
+    buf: i64,
+    len: i64,
+    cap: i64,
+}
+
+export class Fs {
+    static fn exists_cstr(path_cstr: i64) -> bool {
+        return access(path_cstr, 0) == 0;
+    }
+
+    static fn remove_cstr(path_cstr: i64) -> i64 {
+        return unlink(path_cstr);
+    }
+
+    static fn read_all_cstr(path_cstr: i64) -> ReadResult {
+        let fd: i64 = open(path_cstr, O_RDONLY, 0);
+        if fd < 0 {
+            return ReadResult { buf: 0, len: -1, cap: 0 };
+        }
+        let size: i64 = lseek(fd, 0, SEEK_END);
+        lseek(fd, 0, SEEK_SET);
+        if size <= 0 {
+            close(fd);
+            let empty_buf: i64 = alloc_pages(PAGE_SIZE);
+            return ReadResult { buf: empty_buf, len: 0, cap: PAGE_SIZE };
+        }
+        let cap: i64 = ((size + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let buf: i64 = alloc_pages(cap);
+        var total: i64 = 0;
+        while total < size {
+            let n: i64 = read(fd, buf + total, size - total);
+            if n <= 0 {
+                break;
+            }
+            total = total + n;
+        }
+        close(fd);
+        return ReadResult { buf: buf, len: total, cap: cap };
+    }
+
+    static fn write_all_cstr(path_cstr: i64, buf: i64, len: i64) -> i64 {
+        let flags: i64 = O_WRONLY | O_CREAT | O_TRUNC;
+        let fd: i64 = open(path_cstr, flags, 420); // 0644
+        if fd < 0 {
+            return fd;
+        }
+        var total: i64 = 0;
+        while total < len {
+            let n: i64 = write(fd, buf + total, len - total);
+            if n <= 0 {
+                close(fd);
+                return -1;
+            }
+            total = total + n;
+        }
+        close(fd);
+        return total;
+    }
+
+    static fn free_read_result(res: ReadResult) -> void {
+        if res.buf != 0 && res.cap > 0 {
+            free_pages(res.buf, res.cap);
+        }
+    }
+}
