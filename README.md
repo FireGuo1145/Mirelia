@@ -1,47 +1,48 @@
 # Mirelia
 
-**Mirelia**（源文件后缀 `.mirs`）是一门**零内置函数、以代码级内联汇编为根基**的系统级编程语言原型与设计规范。
+**Mirelia**（源文件后缀 `.mirs`）是一门**零内置函数、以代码级内联汇编为根基、已实现完全自举（Self-Hosting）**的系统级编程语言。
 
 ## 核心特点
 
-- **零内置函数（Zero Builtins）**：编译器不内置 `print`、`syscall`、`memcpy`、`alloc` 或任何隐式运行时函数。
+- **零内置函数（Zero Builtins）**：编译器不内置 `print`、`syscall`、`memcpy`、`alloc` 或任何隐式运行时函数，标准库最底层 100% 为内联汇编。
 - **模块化（`import` / `export`）**：文件即模块（`.mirs`），显式导入导出，默认符号私有。
-- **双模式内联汇编**：
-  - 结构化 `asm [volatile] { ... : out(...) : in(...) : clobber(...) }` 块
-  - 零序言/尾声的 `naked fn` 裸函数（适用于 `_start`、中断处理、上下文切换）
 - **结构体与类（`struct` / `class`）**：支持字段、静态方法（`static fn`）与实例方法（`self`），**所有成员、方法、静态方法与命名空间访问统一使用 JS 风格点号 `.`（无 `::`）**。
-- **显式内存模型**：无 GC、无隐式堆分配，原生支持裸指针与切片（`[]u8`）。
+- **外部库交互（FFI）**：支持 `extern "C" fn ...;`、`export(link_name = "...")` 双向 C ABI 互操作与外部 `.o` / `-l` 链接。
+- **双模式内联汇编**：结构化 `asm [volatile] { ... : out(...) : in(...) : clobber(...) }` 与零序言/尾声的 `naked fn`。
+- **完全自举（Self-Hosting）**：[compiler_mirs/mireliac.mirs](compiler_mirs/mireliac.mirs) 已通过 Stage 0 → Stage 1 → Stage 2 → Stage 3 固定点等价验证。
 
 ## 目录结构
 
-- `docs/SPEC.md`：Mirelia 语言完整设计规范文档
-- `compiler/mireliac.py`：原型编译器（支持 `aarch64-macos` 与 `x86_64-linux` 汇编后端）
+- `docs/SPEC.md`：Mirelia 语言设计规范文档
+- `compiler/mireliac.py`：Stage-0 引导编译器（Python，支持 `aarch64-macos` 与 `x86_64-linux`）
+- `compiler_mirs/`：Mirelia 自举编译器（纯 `.mirs` 实现，零 libc 调用）
+  - `compiler_mirs/token.mirs`：词法分析器
+  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表与 ARM64 代码生成器
 - `std/`（零内置函数标准库）：
-  - `std/sys/darwin_arm64.mirs`：macOS ARM64 系统调用族（`syscall0/1/2/3/6`、`exit`/`read`/`write`/`open`/`close`/`getpid`/`mmap`/`munmap`）
-  - `std/sys/linux_x86_64.mirs`：Linux x86_64 系统调用族（`syscall0/1/2/3/6` 及常用系统调用）
-  - `std/cpu.mirs`：CPU 硬件原语（`nop`、`memory_barrier`、`load_u8`/`store_u8`、`load_u64`/`store_u64`、`clz64`、`bitrev64`）
-  - `std/mem.mirs`：内存操作、`PageBlock` 结构体与 `Arena` 分配器类（`Arena.create` / `arena.alloc` / `arena.destroy`）
-  - `std/str.mirs`：字节切片工具与 `StringBuilder` 类（`StringBuilder.create` / `sb.append` / `sb.append_i64`）
-  - `std/math.mirs`：整数数学工具与 `Vec2` 结构体
-  - `std/io.mirs`：标准 I/O 与 `File` 类抽象（`File.stdout()` / `out.writeln` / `out.write_i64`）
-  - `std/rt.mirs`：运行时入口与进程控制（`naked fn _start`、`exit`、`panic`）
-- `examples/`：
-  - `examples/oop_demo.mirs`：`struct` / `class` 与点号 `.` 访问综合示例
-  - `examples/hello.mirs`：极简 Hello World
-  - `examples/stdlib_demo.mirs`：全标准库综合验证示例
-  - `examples/hello_linux.mirs`：Linux x86_64 汇编生成示例
+  - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间）
+  - `std/cpu.mirs`：CPU 硬件原语（`load_u8`/`store_u8`、`load_u64`/`store_u64`、`memory_barrier`、`clz64`、`bitrev64`）
+  - `std/mem.mirs`：`memset`/`memcpy`/`memcmp`、`PageBlock` 结构体与 `Arena` 线性分配器类
+  - `std/vec.mirs`：`Vec` 自动扩容动态数组类
+  - `std/map.mirs`：`StrMap` 字符串键哈希表类
+  - `std/str.mirs`：字符串工具与自动扩容 `StringBuilder` 类
+  - `std/fs.mirs`：`Fs` 文件读写与 `ReadResult` 结构体
+  - `std/env.mirs`：`Args` 命令行参数类
+  - `std/io.mirs`：`File` 类抽象与标准输入输出函数
+  - `std/math.mirs`：`Vec2` 结构体与整数数学函数
+  - `std/rt.mirs`：`naked fn _start`（捕获 `argc`/`argv`）、`exit`、`panic`
+- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`hello_linux.mirs`
 
-## 快速运行（macOS ARM64）
+## 自举编译与验证（macOS ARM64）
 
 ```bash
-# 编译并运行全标准库综合示例
-python3 compiler/mireliac.py examples/stdlib_demo.mirs -o build/stdlib_demo.s --build build/stdlib_demo
-./build/stdlib_demo
+# Stage 0 (Python) -> Stage 1 (原生 ARM64 Mirelia 编译器，零 libc)
+python3 compiler/mireliac.py compiler_mirs/mireliac.mirs -o build/mireliac_stage1.s --build build/mireliac_stage1
 
-# 编译并运行 Hello World
-python3 compiler/mireliac.py examples/hello.mirs -o build/hello.s --build build/hello
-./build/hello
+# Stage 1 -> Stage 2 (Mirelia 编译自己)
+./build/mireliac_stage1 compiler_mirs/mireliac.mirs -o build/mireliac_stage2.s
+clang -nostdlib -e _start -lSystem build/mireliac_stage2.s -o build/mireliac_stage2
 
-# 生成 Linux x86_64 汇编
-python3 compiler/mireliac.py examples/hello_linux.mirs --target x86_64-linux -o build/hello_linux.s
+# Stage 2 -> Stage 3 (固定点自举等价验证)
+./build/mireliac_stage2 compiler_mirs/mireliac.mirs -o build/mireliac_stage3.s
+diff -q build/mireliac_stage2.s build/mireliac_stage3.s
 ```

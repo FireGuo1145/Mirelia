@@ -1,0 +1,2404 @@
+// compiler_mirs/mireliac.mirs
+// Mirelia 自举编译器 (Stage 1 -> Stage 2 -> Stage 3)
+// 完全用 Mirelia 编写，零内置函数，零 libc 依赖，直接生成 Apple ARM64 (aarch64-macos) 汇编
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Args } from "std/env";
+import { Fs, ReadResult } from "std/fs";
+import { Vec } from "std/vec";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, memcpy, PAGE_SIZE } from "std/mem";
+import * as tk from "./token.mirs";
+
+// =============================================================================
+// 1. 全局表与辅助函数（基于 mmap 按需分页，零隐式堆分配）
+// =============================================================================
+
+var g_arena_ptr: i64 = 0;
+var g_arena_off: i64 = 0;
+var g_arena_cap: i64 = 0;
+
+fn arena_alloc(bytes: i64) -> i64 {
+    let aligned: i64 = ((bytes + 7) / 8) * 8;
+    if g_arena_ptr == 0 {
+        g_arena_cap = 33554432; // 32MB virtual space (demand-paged)
+        g_arena_ptr = alloc_pages(g_arena_cap);
+        g_arena_off = 0;
+    }
+    let p: i64 = g_arena_ptr + g_arena_off;
+    g_arena_off = g_arena_off + aligned;
+    return p;
+}
+
+fn arr_alloc(count: i64) -> i64 {
+    return arena_alloc(count * 8);
+}
+
+fn arr_get(base: i64, idx: i64) -> i64 {
+    return load_u64(base + idx * 8);
+}
+
+fn arr_set(base: i64, idx: i64, val: i64) -> void {
+    store_u64(base + idx * 8, val);
+}
+
+fn alloc_str_copy(ptr: i64, len: i64) -> i64 {
+    let p: i64 = arena_alloc(len + 1);
+    if len > 0 {
+        memcpy(p, ptr, len);
+    }
+    store_u8(p + len, 0);
+    return p;
+}
+
+// =============================================================================
+// 2. 编译器全局符号表与元数据表
+// =============================================================================
+
+// 模块表 (max 128 modules)
+var g_mod_count: i64 = 0;
+var g_mod_path_ptr: i64 = 0;
+var g_mod_path_len: i64 = 0;
+var g_mod_tok_data: i64 = 0;
+var g_mod_tok_count: i64 = 0;
+var g_mod_visiting: i64 = 0;
+var g_mod_loaded: i64 = 0;
+
+// 模块内符号条目表（扁平存储，按 mod_id 过滤查找，简单零碰撞）
+// 常量条目: [mod_id, name_ptr, name_len, val, exported]
+var g_const_count: i64 = 0;
+var g_const_mod: i64 = 0;
+var g_const_nptr: i64 = 0;
+var g_const_nlen: i64 = 0;
+var g_const_val: i64 = 0;
+var g_const_exp: i64 = 0;
+
+// 全局变量条目: [mod_id, name_ptr, name_len, init_val, exported, sym_ptr, sym_len, is_import]
+var g_glob_count: i64 = 0;
+var g_glob_mod: i64 = 0;
+var g_glob_nptr: i64 = 0;
+var g_glob_nlen: i64 = 0;
+var g_glob_init: i64 = 0;
+var g_glob_exp: i64 = 0;
+var g_glob_sptr: i64 = 0;
+var g_glob_slen: i64 = 0;
+var g_glob_is_imp: i64 = 0;
+
+// 命名空间条目: [mod_id, ns_ptr, ns_len, target_mod_id]
+var g_ns_count: i64 = 0;
+var g_ns_mod: i64 = 0;
+var g_ns_nptr: i64 = 0;
+var g_ns_nlen: i64 = 0;
+var g_ns_target: i64 = 0;
+
+// 类型表 (struct / class): type_id = 0..511, TypeRef encoding: 0=scalar, 1=slice, 100+type_id=aggregate
+var g_type_count: i64 = 0;
+var g_type_mod: i64 = 0;
+var g_type_nptr: i64 = 0;
+var g_type_nlen: i64 = 0;
+var g_type_exp: i64 = 0;
+var g_type_size: i64 = 0;
+var g_type_fstart: i64 = 0;
+var g_type_fcount: i64 = 0;
+
+// 类型导入映射: [mod_id, alias_ptr, alias_len, type_id]
+var g_tyimp_count: i64 = 0;
+var g_tyimp_mod: i64 = 0;
+var g_tyimp_nptr: i64 = 0;
+var g_tyimp_nlen: i64 = 0;
+var g_tyimp_tid: i64 = 0;
+
+// 字段扁平表
+var g_field_count: i64 = 0;
+var g_field_nptr: i64 = 0;
+var g_field_nlen: i64 = 0;
+var g_field_tid: i64 = 0;
+var g_field_off: i64 = 0;
+
+// 函数 / 方法表
+var g_fn_count: i64 = 0;
+var g_fn_mod: i64 = 0;
+var g_fn_nptr: i64 = 0;
+var g_fn_nlen: i64 = 0;
+var g_fn_sptr: i64 = 0;
+var g_fn_slen: i64 = 0;
+var g_fn_exp: i64 = 0;
+var g_fn_naked: i64 = 0;
+var g_fn_extern: i64 = 0;
+var g_fn_static: i64 = 0;
+var g_fn_has_self: i64 = 0;
+var g_fn_owner: i64 = 0;      // -1 for free fn, >=0 for type_id
+var g_fn_ret_tid: i64 = 0;
+var g_fn_pstart: i64 = 0;
+var g_fn_pcount: i64 = 0;
+var g_fn_body_tok: i64 = 0;
+
+// 函数导入映射: [mod_id, alias_ptr, alias_len, fn_id]
+var g_fnimp_count: i64 = 0;
+var g_fnimp_mod: i64 = 0;
+var g_fnimp_nptr: i64 = 0;
+var g_fnimp_nlen: i64 = 0;
+var g_fnimp_fid: i64 = 0;
+
+// 参数扁平表
+var g_param_count: i64 = 0;
+var g_param_nptr: i64 = 0;
+var g_param_nlen: i64 = 0;
+var g_param_tid: i64 = 0;
+
+// 字符串字面量池
+var g_str_count: i64 = 0;
+var g_str_ptr: i64 = 0;
+var g_str_len: i64 = 0;
+
+// 当前函数的局部变量表
+var g_loc_count: i64 = 0;
+var g_loc_nptr: i64 = 0;
+var g_loc_nlen: i64 = 0;
+var g_loc_tid: i64 = 0;
+var g_loc_off: i64 = 0;
+var g_loc_size: i64 = 0;
+var g_loc_is_self: i64 = 0;
+
+// 循环标签栈 (break / continue)
+var g_loop_depth: i64 = 0;
+var g_loop_cont: i64 = 0;
+var g_loop_brk: i64 = 0;
+
+// 当前解析状态
+var g_cur_mod: i64 = 0;
+var g_tok_data: i64 = 0;
+var g_tok_count: i64 = 0;
+var g_pos: i64 = 0;
+var g_lbl_seq: i64 = 0;
+var g_cur_ret_lbl: i64 = 0;
+var g_cur_sret_off: i64 = -1;
+
+// 汇编输出缓冲 (使用直接页缓冲指针，避免传参)
+var g_asm_buf: i64 = 0;
+var g_asm_len: i64 = 0;
+var g_asm_cap: i64 = 0;
+
+// 路径配置
+var g_std_dir_ptr: i64 = 0;
+var g_std_dir_len: i64 = 0;
+
+fn init_tables() -> void {
+    g_mod_path_ptr = arr_alloc(128);
+    g_mod_path_len = arr_alloc(128);
+    g_mod_tok_data = arr_alloc(128);
+    g_mod_tok_count = arr_alloc(128);
+    g_mod_visiting = arr_alloc(128);
+    g_mod_loaded = arr_alloc(128);
+
+    g_const_mod = arr_alloc(4096);
+    g_const_nptr = arr_alloc(4096);
+    g_const_nlen = arr_alloc(4096);
+    g_const_val = arr_alloc(4096);
+    g_const_exp = arr_alloc(4096);
+
+    g_glob_mod = arr_alloc(1024);
+    g_glob_nptr = arr_alloc(1024);
+    g_glob_nlen = arr_alloc(1024);
+    g_glob_init = arr_alloc(1024);
+    g_glob_exp = arr_alloc(1024);
+    g_glob_sptr = arr_alloc(1024);
+    g_glob_slen = arr_alloc(1024);
+    g_glob_is_imp = arr_alloc(1024);
+
+    g_ns_mod = arr_alloc(1024);
+    g_ns_nptr = arr_alloc(1024);
+    g_ns_nlen = arr_alloc(1024);
+    g_ns_target = arr_alloc(1024);
+
+    g_type_mod = arr_alloc(512);
+    g_type_nptr = arr_alloc(512);
+    g_type_nlen = arr_alloc(512);
+    g_type_exp = arr_alloc(512);
+    g_type_size = arr_alloc(512);
+    g_type_fstart = arr_alloc(512);
+    g_type_fcount = arr_alloc(512);
+
+    g_tyimp_mod = arr_alloc(1024);
+    g_tyimp_nptr = arr_alloc(1024);
+    g_tyimp_nlen = arr_alloc(1024);
+    g_tyimp_tid = arr_alloc(1024);
+
+    g_field_nptr = arr_alloc(4096);
+    g_field_nlen = arr_alloc(4096);
+    g_field_tid = arr_alloc(4096);
+    g_field_off = arr_alloc(4096);
+
+    g_fn_mod = arr_alloc(4096);
+    g_fn_nptr = arr_alloc(4096);
+    g_fn_nlen = arr_alloc(4096);
+    g_fn_sptr = arr_alloc(4096);
+    g_fn_slen = arr_alloc(4096);
+    g_fn_exp = arr_alloc(4096);
+    g_fn_naked = arr_alloc(4096);
+    g_fn_extern = arr_alloc(4096);
+    g_fn_static = arr_alloc(4096);
+    g_fn_has_self = arr_alloc(4096);
+    g_fn_owner = arr_alloc(4096);
+    g_fn_ret_tid = arr_alloc(4096);
+    g_fn_pstart = arr_alloc(4096);
+    g_fn_pcount = arr_alloc(4096);
+    g_fn_body_tok = arr_alloc(4096);
+
+    g_fnimp_mod = arr_alloc(4096);
+    g_fnimp_nptr = arr_alloc(4096);
+    g_fnimp_nlen = arr_alloc(4096);
+    g_fnimp_fid = arr_alloc(4096);
+
+    g_param_nptr = arr_alloc(8192);
+    g_param_nlen = arr_alloc(8192);
+    g_param_tid = arr_alloc(8192);
+
+    g_str_ptr = arr_alloc(4096);
+    g_str_len = arr_alloc(4096);
+
+    g_loc_nptr = arr_alloc(512);
+    g_loc_nlen = arr_alloc(512);
+    g_loc_tid = arr_alloc(512);
+    g_loc_off = arr_alloc(512);
+    g_loc_size = arr_alloc(512);
+    g_loc_is_self = arr_alloc(512);
+
+    g_loop_cont = arr_alloc(64);
+    g_loop_brk = arr_alloc(64);
+
+    g_asm_cap = 16777216; // 16MB demand-paged output buffer
+    g_asm_buf = alloc_pages(g_asm_cap);
+    g_asm_len = 0;
+}
+
+// =============================================================================
+// 3. 汇编输出辅助函数
+// =============================================================================
+
+fn emit_raw(ptr: i64, len: i64) -> void {
+    if len <= 0 {
+        return;
+    }
+    memcpy(g_asm_buf + g_asm_len, ptr, len);
+    g_asm_len = g_asm_len + len;
+}
+
+fn emit_s(s: []u8) -> void {
+    emit_raw(s.ptr as i64, s.len as i64);
+}
+
+fn emit_ch(c: i64) -> void {
+    store_u8(g_asm_buf + g_asm_len, c);
+    g_asm_len = g_asm_len + 1;
+}
+
+fn emit_nl() -> void {
+    emit_ch(10);
+}
+
+fn emit_line(s: []u8) -> void {
+    emit_s(s);
+    emit_nl();
+}
+
+fn emit_i64(val: i64) -> void {
+    if val == 0 {
+        emit_ch(48);
+        return;
+    }
+    var n: i64 = val;
+    if n < 0 {
+        emit_ch(45);
+        n = -n;
+    }
+    var tmp: i64 = g_asm_buf + g_asm_cap;
+    var pos: i64 = 0;
+    while n > 0 {
+        pos = pos + 1;
+        store_u8(tmp - pos, 48 + (n % 10));
+        n = n / 10;
+    }
+    var i: i64 = pos;
+    while i > 0 {
+        emit_ch(load_u8(tmp - i));
+        i = i - 1;
+    }
+}
+
+fn emit_lbl(id: i64) -> void {
+    emit_s("L_m_");
+    emit_i64(id);
+}
+
+fn new_lbl() -> i64 {
+    g_lbl_seq = g_lbl_seq + 1;
+    return g_lbl_seq;
+}
+
+fn emit_mov_imm(reg: []u8, val: i64) -> void {
+    if val >= 0 && val <= 65535 {
+        emit_s("    mov ");
+        emit_s(reg);
+        emit_s(", #");
+        emit_i64(val);
+        emit_nl();
+        return;
+    }
+    var first: i64 = 1;
+    var shift: i64 = 0;
+    while shift <= 48 {
+        let chunk: i64 = (val >> shift) & 65535;
+        if chunk != 0 || (first == 1 && shift == 48) {
+            if first == 1 {
+                emit_s("    movz ");
+                first = 0;
+            } else {
+                emit_s("    movk ");
+            }
+            emit_s(reg);
+            emit_s(", #");
+            emit_i64(chunk);
+            emit_s(", lsl #");
+            emit_i64(shift);
+            emit_nl();
+        }
+        shift = shift + 16;
+    }
+}
+
+fn emit_ldr_fp(reg: []u8, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    ldr "); emit_s(reg); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    ldr "); emit_s(reg); emit_line(", [x13]");
+    }
+}
+
+fn emit_str_fp(reg: []u8, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str "); emit_s(reg); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str "); emit_s(reg); emit_line(", [x13]");
+    }
+}
+
+fn emit_str_fp_raw(rptr: i64, rlen: i64, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str "); emit_raw(rptr, rlen); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str "); emit_raw(rptr, rlen); emit_line(", [x13]");
+    }
+}
+
+fn emit_str_fp_xreg(reg_idx: i64, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str x"); emit_i64(reg_idx); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str x"); emit_i64(reg_idx); emit_line(", [x13]");
+    }
+}
+
+fn emit_copy_mem(dst_reg: []u8, src_reg: []u8, size: i64) -> void {
+    var off: i64 = 0;
+    while off < size {
+        emit_s("    ldr x15, [");
+        emit_s(src_reg);
+        emit_s(", #");
+        emit_i64(off);
+        emit_line("]");
+        emit_s("    str x15, [");
+        emit_s(dst_reg);
+        emit_s(", #");
+        emit_i64(off);
+        emit_line("]");
+        off = off + 8;
+    }
+}
+
+// =============================================================================
+// 4. Token 流访问辅助函数
+// =============================================================================
+
+fn tok_kind_at(idx: i64) -> i64 {
+    if idx >= g_tok_count {
+        return tk.TK_EOF;
+    }
+    return load_u64(g_tok_data + (idx * 4) * 8);
+}
+
+fn tok_ptr_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 4 + 1) * 8);
+}
+
+fn tok_len_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 4 + 2) * 8);
+}
+
+fn tok_ival_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 4 + 3) * 8);
+}
+
+fn cur_k() -> i64 { return tok_kind_at(g_pos); }
+fn cur_ptr() -> i64 { return tok_ptr_at(g_pos); }
+fn cur_len() -> i64 { return tok_len_at(g_pos); }
+fn cur_ival() -> i64 { return tok_ival_at(g_pos); }
+fn peek_k(off: i64) -> i64 { return tok_kind_at(g_pos + off); }
+
+fn expect(k: i64) -> void {
+    if cur_k() != k {
+        let err: File = File.stderr();
+        err.write("[mireliac] Syntax error: expected token ");
+        err.write_i64(k);
+        err.write(", got ");
+        err.write_i64(cur_k());
+        err.write(" at pos ");
+        err.writeln_i64(g_pos);
+        rt.exit(1);
+    }
+    g_pos = g_pos + 1;
+}
+
+fn accept(k: i64) -> bool {
+    if cur_k() == k {
+        g_pos = g_pos + 1;
+        return true;
+    }
+    return false;
+}
+
+fn decode_str_to_buf(raw_ptr: i64, raw_len: i64, out_ptr: i64) -> i64 {
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while i < raw_len {
+        let c: i64 = load_u8(raw_ptr + i);
+        if c == 92 && i + 1 < raw_len {
+            let nx: i64 = load_u8(raw_ptr + i + 1);
+            var dec: i64 = nx;
+            if nx == 'n' { dec = 10; }
+            else if nx == 'r' { dec = 13; }
+            else if nx == 't' { dec = 9; }
+            else if nx == '0' { dec = 0; }
+            else if nx == '\\' { dec = 92; }
+            else if nx == '"' { dec = 34; }
+            store_u8(out_ptr + o, dec);
+            o = o + 1;
+            i = i + 2;
+        } else {
+            store_u8(out_ptr + o, c);
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    store_u8(out_ptr + o, 0);
+    return o;
+}
+
+// =============================================================================
+// 5. 符号查找辅助函数
+// =============================================================================
+
+fn find_ns(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_ns_count {
+        if arr_get(g_ns_mod, i) == mod_id {
+            if raw_eq(arr_get(g_ns_nptr, i), arr_get(g_ns_nlen, i), ptr, len) {
+                return arr_get(g_ns_target, i);
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_const(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_const_count {
+        if arr_get(g_const_mod, i) == mod_id {
+            if raw_eq(arr_get(g_const_nptr, i), arr_get(g_const_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_glob(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_glob_count {
+        if arr_get(g_glob_mod, i) == mod_id {
+            if raw_eq(arr_get(g_glob_nptr, i), arr_get(g_glob_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_type(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_type_count {
+        if arr_get(g_type_mod, i) == mod_id {
+            if raw_eq(arr_get(g_type_nptr, i), arr_get(g_type_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < g_tyimp_count {
+        if arr_get(g_tyimp_mod, j) == mod_id {
+            if raw_eq(arr_get(g_tyimp_nptr, j), arr_get(g_tyimp_nlen, j), ptr, len) {
+                return arr_get(g_tyimp_tid, j);
+            }
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn find_own_type(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_type_count {
+        if arr_get(g_type_mod, i) == mod_id {
+            if raw_eq(arr_get(g_type_nptr, i), arr_get(g_type_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_fn(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_mod, i) == mod_id && arr_get(g_fn_owner, i) == -1 {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < g_fnimp_count {
+        if arr_get(g_fnimp_mod, j) == mod_id {
+            if raw_eq(arr_get(g_fnimp_nptr, j), arr_get(g_fnimp_nlen, j), ptr, len) {
+                return arr_get(g_fnimp_fid, j);
+            }
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn find_own_fn(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_mod, i) == mod_id && arr_get(g_fn_owner, i) == -1 {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_method(tid: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_owner, i) == tid {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_field(tid: i64, ptr: i64, len: i64) -> i64 {
+    let start: i64 = arr_get(g_type_fstart, tid);
+    let cnt: i64 = arr_get(g_type_fcount, tid);
+    var i: i64 = 0;
+    while i < cnt {
+        let fi: i64 = start + i;
+        if raw_eq(arr_get(g_field_nptr, fi), arr_get(g_field_nlen, fi), ptr, len) {
+            return fi;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_local(ptr: i64, len: i64) -> i64 {
+    var i: i64 = g_loc_count - 1;
+    while i >= 0 {
+        if raw_eq(arr_get(g_loc_nptr, i), arr_get(g_loc_nlen, i), ptr, len) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn type_size_of(tid: i64) -> i64 {
+    if tid == 1 { return 16; }
+    if tid >= 100 {
+        return arr_get(g_type_size, tid - 100);
+    }
+    return 8;
+}
+
+// =============================================================================
+// 6. 路径解析与模块递归加载 (Pass 0 + Pass 1)
+// =============================================================================
+
+fn find_mod_by_path(ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_mod_count {
+        if raw_eq(arr_get(g_mod_path_ptr, i), arr_get(g_mod_path_len, i), ptr, len) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn dir_len_of(path_ptr: i64, path_len: i64) -> i64 {
+    var i: i64 = path_len - 1;
+    while i >= 0 {
+        if load_u8(path_ptr + i) == '/' {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_len: i64) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    // Check if starts with "std/"
+    if raw_len >= 4 && load_u8(raw_ptr) == 's' && load_u8(raw_ptr + 1) == 't' && load_u8(raw_ptr + 2) == 'd' && load_u8(raw_ptr + 3) == '/' {
+        sb.append_raw(g_std_dir_ptr, g_std_dir_len);
+        sb.append_byte('/');
+        sb.append_raw(raw_ptr + 4, raw_len - 4);
+    } else if raw_len >= 2 && load_u8(raw_ptr) == '.' && load_u8(raw_ptr + 1) == '/' {
+        let dlen: i64 = dir_len_of(cur_path_ptr, cur_path_len);
+        if dlen > 0 {
+            sb.append_raw(cur_path_ptr, dlen);
+            sb.append_byte('/');
+        }
+        sb.append_raw(raw_ptr + 2, raw_len - 2);
+    } else {
+        sb.append_raw(raw_ptr, raw_len);
+    }
+
+    // Append ".mirs" if not present
+    var has_ext: bool = false;
+    if sb.len >= 5 {
+        if raw_eq(sb.buf + sb.len - 5, 5, ".mirs".ptr as i64, 5) {
+            has_ext = true;
+        }
+    }
+    if !has_ext {
+        sb.append(".mirs");
+    }
+    let out_p: i64 = alloc_str_copy(sb.buf, sb.len);
+    sb.destroy();
+    return out_p;
+}
+
+fn parse_type_ref(mod_id: i64) -> i64 {
+    if accept(tk.TK_LBRACKET) {
+        if accept(tk.TK_STAR) {
+            expect(tk.TK_RBRACKET);
+            accept(tk.TK_MUT);
+            parse_type_ref(mod_id);
+            return 0;
+        }
+        expect(tk.TK_RBRACKET);
+        accept(tk.TK_MUT);
+        parse_type_ref(mod_id);
+        return 1; // slice
+    }
+    if accept(tk.TK_STAR) {
+        accept(tk.TK_MUT);
+        parse_type_ref(mod_id);
+        return 0;
+    }
+    if accept(tk.TK_VOID) || accept(tk.TK_NEVER) {
+        return 0;
+    }
+    let p1: i64 = cur_ptr();
+    let l1: i64 = cur_len();
+    expect(tk.TK_IDENT);
+    if accept(tk.TK_DOT) {
+        let p2: i64 = cur_ptr();
+        let l2: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        let dep: i64 = find_ns(mod_id, p1, l1);
+        if dep >= 0 {
+            let tid: i64 = find_own_type(dep, p2, l2);
+            if tid >= 0 {
+                return 100 + tid;
+            }
+        }
+        return 0;
+    }
+    let tid: i64 = find_type(mod_id, p1, l1);
+    if tid >= 0 {
+        return 100 + tid;
+    }
+    return 0;
+}
+
+fn eval_const_expr(mod_id: i64) -> i64 {
+    var val: i64 = eval_const_term(mod_id);
+    while cur_k() == tk.TK_PLUS || cur_k() == tk.TK_MINUS {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        let r: i64 = eval_const_term(mod_id);
+        if op == tk.TK_PLUS { val = val + r; }
+        else { val = val - r; }
+    }
+    return val;
+}
+
+fn eval_const_term(mod_id: i64) -> i64 {
+    var val: i64 = eval_const_atom(mod_id);
+    while cur_k() == tk.TK_STAR || cur_k() == tk.TK_SLASH {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        let r: i64 = eval_const_atom(mod_id);
+        if op == tk.TK_STAR { val = val * r; }
+        else { val = val / r; }
+    }
+    return val;
+}
+
+fn eval_const_atom(mod_id: i64) -> i64 {
+    if accept(tk.TK_MINUS) {
+        return -eval_const_atom(mod_id);
+    }
+    if cur_k() == tk.TK_INT {
+        let v: i64 = cur_ival();
+        g_pos = g_pos + 1;
+        return v;
+    }
+    if accept(tk.TK_TRUE) { return 1; }
+    if accept(tk.TK_FALSE) { return 0; }
+    if cur_k() == tk.TK_IDENT {
+        let p: i64 = cur_ptr();
+        let l: i64 = cur_len();
+        g_pos = g_pos + 1;
+        let ci: i64 = find_const(mod_id, p, l);
+        if ci >= 0 {
+            return arr_get(g_const_val, ci);
+        }
+        return 0;
+    }
+    if accept(tk.TK_LPAREN) {
+        let v: i64 = eval_const_expr(mod_id);
+        expect(tk.TK_RPAREN);
+        return v;
+    }
+    return 0;
+}
+
+fn skip_balanced_braces() -> void {
+    expect(tk.TK_LBRACE);
+    var depth: i64 = 1;
+    while depth > 0 && cur_k() != tk.TK_EOF {
+        if cur_k() == tk.TK_LBRACE { depth = depth + 1; }
+        else if cur_k() == tk.TK_RBRACE { depth = depth - 1; }
+        g_pos = g_pos + 1;
+    }
+}
+
+fn make_mangled_sym(mod_id: i64, owner_tid: i64, name_ptr: i64, name_len: i64, link_ptr: i64, link_len: i64) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    if link_len > 0 {
+        if load_u8(link_ptr) != '_' {
+            sb.append_byte('_');
+        }
+        sb.append_raw(link_ptr, link_len);
+    } else {
+        sb.append("_mir_m");
+        sb.append_i64(mod_id);
+        sb.append("__");
+        if owner_tid >= 0 {
+            sb.append_raw(arr_get(g_type_nptr, owner_tid), arr_get(g_type_nlen, owner_tid));
+            sb.append("__");
+        }
+        sb.append_raw(name_ptr, name_len);
+    }
+    let res: i64 = alloc_str_copy(sb.buf, sb.len);
+    sb.destroy();
+    return res;
+}
+
+fn register_fn_sig(
+    mod_id: i64,
+    exported: i64,
+    is_extern: i64,
+    is_naked: i64,
+    is_static: i64,
+    owner_tid: i64,
+    link_ptr: i64,
+    link_len: i64
+) -> void {
+    let nptr: i64 = cur_ptr();
+    let nlen: i64 = cur_len();
+    expect(tk.TK_IDENT);
+    expect(tk.TK_LPAREN);
+
+    var has_self: i64 = 0;
+    if owner_tid >= 0 && is_static == 0 && accept(tk.TK_SELF) {
+        has_self = 1;
+        accept(tk.TK_COMMA);
+    }
+
+    let pstart: i64 = g_param_count;
+    while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+        let pp: i64 = cur_ptr();
+        let pl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_COLON);
+        let ptid: i64 = parse_type_ref(mod_id);
+        arr_set(g_param_nptr, g_param_count, pp);
+        arr_set(g_param_nlen, g_param_count, pl);
+        arr_set(g_param_tid, g_param_count, ptid);
+        g_param_count = g_param_count + 1;
+        if !accept(tk.TK_COMMA) {
+            break;
+        }
+    }
+    expect(tk.TK_RPAREN);
+
+    var rtid: i64 = 0;
+    if accept(tk.TK_ARROW) {
+        rtid = parse_type_ref(mod_id);
+    }
+
+    var body_tok: i64 = -1;
+    if is_extern == 1 {
+        expect(tk.TK_SEMI);
+    } else {
+        body_tok = g_pos;
+        skip_balanced_braces();
+    }
+
+    var eff_lptr: i64 = link_ptr;
+    var eff_llen: i64 = link_len;
+    if is_extern == 1 && eff_llen == 0 {
+        eff_lptr = nptr;
+        eff_llen = nlen;
+    }
+
+    let sym_p: i64 = make_mangled_sym(mod_id, owner_tid, nptr, nlen, eff_lptr, eff_llen);
+    let sym_l: i64 = cstr_len(sym_p);
+
+    let fid: i64 = g_fn_count;
+    arr_set(g_fn_mod, fid, mod_id);
+    arr_set(g_fn_nptr, fid, nptr);
+    arr_set(g_fn_nlen, fid, nlen);
+    arr_set(g_fn_sptr, fid, sym_p);
+    arr_set(g_fn_slen, fid, sym_l);
+    arr_set(g_fn_exp, fid, exported);
+    arr_set(g_fn_naked, fid, is_naked);
+    arr_set(g_fn_extern, fid, is_extern);
+    arr_set(g_fn_static, fid, is_static);
+    arr_set(g_fn_has_self, fid, has_self);
+    arr_set(g_fn_owner, fid, owner_tid);
+    arr_set(g_fn_ret_tid, fid, rtid);
+    arr_set(g_fn_pstart, fid, pstart);
+    arr_set(g_fn_pcount, fid, g_param_count - pstart);
+    arr_set(g_fn_body_tok, fid, body_tok);
+    g_fn_count = g_fn_count + 1;
+}
+
+fn load_module(path_cstr: i64) -> i64 {
+    let plen: i64 = cstr_len(path_cstr);
+    let existing: i64 = find_mod_by_path(path_cstr, plen);
+    if existing >= 0 {
+        return existing;
+    }
+
+    let rr: ReadResult = Fs.read_all_cstr(path_cstr);
+    if rr.len < 0 {
+        let err: File = File.stderr();
+        err.write("[mireliac] Cannot open file: ");
+        err.write_raw(path_cstr, plen);
+        err.writeln("");
+        rt.exit(1);
+    }
+
+    let toks: Vec = tk.lex_source(rr.buf, rr.len);
+    let mod_id: i64 = g_mod_count;
+    g_mod_count = g_mod_count + 1;
+
+    let saved_path: i64 = alloc_str_copy(path_cstr, plen);
+    arr_set(g_mod_path_ptr, mod_id, saved_path);
+    arr_set(g_mod_path_len, mod_id, plen);
+    arr_set(g_mod_tok_data, mod_id, toks.data);
+    arr_set(g_mod_tok_count, mod_id, toks.len / 4);
+
+    // Save caller parser state
+    let prev_mod: i64 = g_cur_mod;
+    let prev_td: i64 = g_tok_data;
+    let prev_tc: i64 = g_tok_count;
+    let prev_pos: i64 = g_pos;
+
+    g_cur_mod = mod_id;
+    g_tok_data = toks.data;
+    g_tok_count = toks.len / 4;
+    g_pos = 0;
+
+    // Pass 1a: Process imports first
+    while cur_k() == tk.TK_IMPORT {
+        g_pos = g_pos + 1;
+        if accept(tk.TK_STAR) {
+            expect(tk.TK_AS);
+            let ns_p: i64 = cur_ptr();
+            let ns_l: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_FROM);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_SEMI);
+            let dep_path: i64 = resolve_import_path(saved_path, plen, rp, rl);
+            let dep_id: i64 = load_module(dep_path);
+            arr_set(g_ns_mod, g_ns_count, mod_id);
+            arr_set(g_ns_nptr, g_ns_count, ns_p);
+            arr_set(g_ns_nlen, g_ns_count, ns_l);
+            arr_set(g_ns_target, g_ns_count, dep_id);
+            g_ns_count = g_ns_count + 1;
+        } else {
+            expect(tk.TK_LBRACE);
+            let item_start: i64 = g_pos;
+            var item_cnt: i64 = 0;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                g_pos = g_pos + 1;
+                if accept(tk.TK_AS) { g_pos = g_pos + 1; }
+                item_cnt = item_cnt + 1;
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            expect(tk.TK_RBRACE);
+            expect(tk.TK_FROM);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_SEMI);
+            let after_imp: i64 = g_pos;
+
+            let dep_path: i64 = resolve_import_path(saved_path, plen, rp, rl);
+            let dep_id: i64 = load_module(dep_path);
+
+            // Re-walk imported names and bind into mod_id
+            g_pos = item_start;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                let np: i64 = cur_ptr();
+                let nl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                var ap: i64 = np;
+                var al: i64 = nl;
+                if accept(tk.TK_AS) {
+                    ap = cur_ptr();
+                    al = cur_len();
+                    expect(tk.TK_IDENT);
+                }
+
+                let ci: i64 = find_const(dep_id, np, nl);
+                if ci >= 0 {
+                    arr_set(g_const_mod, g_const_count, mod_id);
+                    arr_set(g_const_nptr, g_const_count, ap);
+                    arr_set(g_const_nlen, g_const_count, al);
+                    arr_set(g_const_val, g_const_count, arr_get(g_const_val, ci));
+                    arr_set(g_const_exp, g_const_count, 0);
+                    g_const_count = g_const_count + 1;
+                } else {
+                    let gi: i64 = find_glob(dep_id, np, nl);
+                    if gi >= 0 {
+                        arr_set(g_glob_mod, g_glob_count, mod_id);
+                        arr_set(g_glob_nptr, g_glob_count, ap);
+                        arr_set(g_glob_nlen, g_glob_count, al);
+                        arr_set(g_glob_init, g_glob_count, 0);
+                        arr_set(g_glob_exp, g_glob_count, 0);
+                        arr_set(g_glob_sptr, g_glob_count, arr_get(g_glob_sptr, gi));
+                        arr_set(g_glob_slen, g_glob_count, arr_get(g_glob_slen, gi));
+                        arr_set(g_glob_is_imp, g_glob_count, 1);
+                        g_glob_count = g_glob_count + 1;
+                    } else {
+                        let fi: i64 = find_own_fn(dep_id, np, nl);
+                        if fi >= 0 {
+                            arr_set(g_fnimp_mod, g_fnimp_count, mod_id);
+                            arr_set(g_fnimp_nptr, g_fnimp_count, ap);
+                            arr_set(g_fnimp_nlen, g_fnimp_count, al);
+                            arr_set(g_fnimp_fid, g_fnimp_count, fi);
+                            g_fnimp_count = g_fnimp_count + 1;
+                        } else {
+                            let ti: i64 = find_own_type(dep_id, np, nl);
+                            if ti >= 0 {
+                                arr_set(g_tyimp_mod, g_tyimp_count, mod_id);
+                                arr_set(g_tyimp_nptr, g_tyimp_count, ap);
+                                arr_set(g_tyimp_nlen, g_tyimp_count, al);
+                                arr_set(g_tyimp_tid, g_tyimp_count, ti);
+                                g_tyimp_count = g_tyimp_count + 1;
+                            } else {
+                                rt.panic("Import symbol not found in target module");
+                            }
+                        }
+                    }
+                }
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            g_pos = after_imp;
+        }
+    }
+
+    // Pass 1b: Collect top-level const, var, struct/class, extern fn, fn
+    while cur_k() != tk.TK_EOF {
+        var exported: i64 = 0;
+        var link_ptr: i64 = 0;
+        var link_len: i64 = 0;
+
+        if accept(tk.TK_EXPORT) {
+            exported = 1;
+            if accept(tk.TK_LPAREN) {
+                expect(tk.TK_IDENT); // link_name
+                expect(tk.TK_EQ);
+                link_ptr = cur_ptr();
+                link_len = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_RPAREN);
+            }
+        }
+
+        if accept(tk.TK_CONST) {
+            let cp: i64 = cur_ptr();
+            let cl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COLON);
+            parse_type_ref(mod_id);
+            expect(tk.TK_EQ);
+            let cv: i64 = eval_const_expr(mod_id);
+            expect(tk.TK_SEMI);
+            arr_set(g_const_mod, g_const_count, mod_id);
+            arr_set(g_const_nptr, g_const_count, cp);
+            arr_set(g_const_nlen, g_const_count, cl);
+            arr_set(g_const_val, g_const_count, cv);
+            arr_set(g_const_exp, g_const_count, exported);
+            g_const_count = g_const_count + 1;
+        } else if accept(tk.TK_VAR) {
+            let gp: i64 = cur_ptr();
+            let gl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COLON);
+            parse_type_ref(mod_id);
+            expect(tk.TK_EQ);
+            let gv: i64 = eval_const_expr(mod_id);
+            expect(tk.TK_SEMI);
+            var sb: StringBuilder = StringBuilder.create();
+            sb.append("_mir_g_m");
+            sb.append_i64(mod_id);
+            sb.append("__");
+            sb.append_raw(gp, gl);
+            let sp: i64 = alloc_str_copy(sb.buf, sb.len);
+            let sl: i64 = sb.len;
+            sb.destroy();
+            arr_set(g_glob_mod, g_glob_count, mod_id);
+            arr_set(g_glob_nptr, g_glob_count, gp);
+            arr_set(g_glob_nlen, g_glob_count, gl);
+            arr_set(g_glob_init, g_glob_count, gv);
+            arr_set(g_glob_exp, g_glob_count, exported);
+            arr_set(g_glob_sptr, g_glob_count, sp);
+            arr_set(g_glob_slen, g_glob_count, sl);
+            arr_set(g_glob_is_imp, g_glob_count, 0);
+            g_glob_count = g_glob_count + 1;
+        } else if accept(tk.TK_EXTERN) {
+            if cur_k() == tk.TK_STRING { g_pos = g_pos + 1; }
+            if accept(tk.TK_LPAREN) {
+                expect(tk.TK_IDENT);
+                expect(tk.TK_EQ);
+                link_ptr = cur_ptr();
+                link_len = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_RPAREN);
+            }
+            expect(tk.TK_FN);
+            register_fn_sig(mod_id, exported, 1, 0, 0, -1, link_ptr, link_len);
+        } else if cur_k() == tk.TK_STRUCT || cur_k() == tk.TK_CLASS {
+            g_pos = g_pos + 1;
+            let tp: i64 = cur_ptr();
+            let tl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_LBRACE);
+
+            let tid: i64 = g_type_count;
+            g_type_count = g_type_count + 1;
+            arr_set(g_type_mod, tid, mod_id);
+            arr_set(g_type_nptr, tid, tp);
+            arr_set(g_type_nlen, tid, tl);
+            arr_set(g_type_exp, tid, exported);
+
+            let fstart: i64 = g_field_count;
+            var foff: i64 = 0;
+            // First collect fields, then methods (both may appear inside braces)
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                if cur_k() == tk.TK_STATIC || cur_k() == tk.TK_FN {
+                    var is_st: i64 = 0;
+                    if accept(tk.TK_STATIC) { is_st = 1; }
+                    expect(tk.TK_FN);
+                    // Finalize type size before methods parse their signatures
+                    if foff == 0 { arr_set(g_type_size, tid, 8); }
+                    else { arr_set(g_type_size, tid, foff); }
+                    arr_set(g_type_fstart, tid, fstart);
+                    arr_set(g_type_fcount, tid, g_field_count - fstart);
+                    register_fn_sig(mod_id, exported, 0, 0, is_st, tid, 0, 0);
+                } else {
+                    let fp: i64 = cur_ptr();
+                    let fl: i64 = cur_len();
+                    expect(tk.TK_IDENT);
+                    expect(tk.TK_COLON);
+                    let ftid: i64 = parse_type_ref(mod_id);
+                    if !accept(tk.TK_COMMA) { accept(tk.TK_SEMI); }
+                    let fsz: i64 = type_size_of(ftid);
+                    arr_set(g_field_nptr, g_field_count, fp);
+                    arr_set(g_field_nlen, g_field_count, fl);
+                    arr_set(g_field_tid, g_field_count, ftid);
+                    arr_set(g_field_off, g_field_count, foff);
+                    g_field_count = g_field_count + 1;
+                    foff = foff + fsz;
+                }
+            }
+            expect(tk.TK_RBRACE);
+            if foff == 0 { arr_set(g_type_size, tid, 8); }
+            else { arr_set(g_type_size, tid, foff); }
+            arr_set(g_type_fstart, tid, fstart);
+            arr_set(g_type_fcount, tid, g_field_count - fstart);
+        } else if cur_k() == tk.TK_NAKED || cur_k() == tk.TK_FN {
+            var is_nk: i64 = 0;
+            if accept(tk.TK_NAKED) { is_nk = 1; }
+            expect(tk.TK_FN);
+            register_fn_sig(mod_id, exported, 0, is_nk, 0, -1, link_ptr, link_len);
+        } else {
+            rt.panic("Unexpected top-level declaration");
+        }
+    }
+
+    // Restore caller parser state
+    g_cur_mod = prev_mod;
+    g_tok_data = prev_td;
+    g_tok_count = prev_tc;
+    g_pos = prev_pos;
+    return mod_id;
+}
+
+// =============================================================================
+// 7. Pass 2: ARM64 (aarch64-macos) 递归下降代码生成器
+// =============================================================================
+
+fn add_local(nptr: i64, nlen: i64, tid: i64, off: i64, sz: i64, is_self: i64) -> void {
+    let i: i64 = g_loc_count;
+    arr_set(g_loc_nptr, i, nptr);
+    arr_set(g_loc_nlen, i, nlen);
+    arr_set(g_loc_tid, i, tid);
+    arr_set(g_loc_off, i, off);
+    arr_set(g_loc_size, i, sz);
+    arr_set(g_loc_is_self, i, is_self);
+    g_loc_count = g_loc_count + 1;
+}
+
+fn prescan_locals(mod_id: i64, start_tok: i64, start_off: i64) -> i64 {
+    let saved_pos: i64 = g_pos;
+    g_pos = start_tok;
+    expect(tk.TK_LBRACE);
+    var depth: i64 = 1;
+    var off: i64 = start_off;
+
+    while depth > 0 && cur_k() != tk.TK_EOF {
+        if cur_k() == tk.TK_LBRACE {
+            depth = depth + 1;
+            g_pos = g_pos + 1;
+        } else if cur_k() == tk.TK_RBRACE {
+            depth = depth - 1;
+            g_pos = g_pos + 1;
+        } else if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
+            g_pos = g_pos + 1;
+            let np: i64 = cur_ptr();
+            let nl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COLON);
+            let tid: i64 = parse_type_ref(mod_id);
+            let sz: i64 = type_size_of(tid);
+            off = off + sz;
+            add_local(np, nl, tid, off, sz, 0);
+        } else {
+            g_pos = g_pos + 1;
+        }
+    }
+    g_pos = saved_pos;
+    return ((off + 15) / 16) * 16;
+}
+
+fn looks_like_struct_init() -> bool {
+    if cur_k() != tk.TK_LBRACE { return false; }
+    let n1: i64 = peek_k(1);
+    if n1 == tk.TK_RBRACE { return true; }
+    if n1 == tk.TK_IDENT && peek_k(2) == tk.TK_COLON { return true; }
+    return false;
+}
+
+fn gen_call_args_and_bl(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
+    expect(tk.TK_LPAREN);
+    var reg_slots: Vec = Vec.create(16);
+    var reg_idx: i64 = 0;
+
+    if recv_loc >= 0 {
+        let roff: i64 = arr_get(g_loc_off, recv_loc);
+        if arr_get(g_loc_is_self, recv_loc) == 1 {
+            emit_ldr_fp("x0", roff);
+        } else {
+            emit_s("    sub x0, x29, #");
+            emit_i64(roff);
+            emit_nl();
+        }
+        emit_line("    str x0, [sp, #-16]!");
+        reg_slots.push(reg_idx);
+        reg_idx = reg_idx + 1;
+    }
+
+    let pstart: i64 = arr_get(g_fn_pstart, fid);
+    let pcount: i64 = arr_get(g_fn_pcount, fid);
+    var pi: i64 = 0;
+    while pi < pcount {
+        let ptid: i64 = arr_get(g_param_tid, pstart + pi);
+        if ptid == 1 {
+            gen_expr();
+            emit_line("    str x0, [sp, #-16]!");
+            reg_slots.push(reg_idx);
+            emit_line("    str x1, [sp, #-16]!");
+            reg_slots.push(reg_idx + 1);
+            reg_idx = reg_idx + 2;
+        } else if ptid >= 100 {
+            let ap: i64 = cur_ptr();
+            let al: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            let li: i64 = find_local(ap, al);
+            if li < 0 { rt.panic("Aggregate argument must be local variable"); }
+            let loff: i64 = arr_get(g_loc_off, li);
+            if arr_get(g_loc_is_self, li) == 1 {
+                emit_ldr_fp("x0", loff);
+            } else {
+                emit_s("    sub x0, x29, #");
+                emit_i64(loff);
+                emit_nl();
+            }
+            emit_line("    str x0, [sp, #-16]!");
+            reg_slots.push(reg_idx);
+            reg_idx = reg_idx + 1;
+        } else {
+            gen_expr();
+            emit_line("    str x0, [sp, #-16]!");
+            reg_slots.push(reg_idx);
+            reg_idx = reg_idx + 1;
+        }
+        pi = pi + 1;
+        if pi < pcount {
+            expect(tk.TK_COMMA);
+        }
+    }
+    expect(tk.TK_RPAREN);
+
+    var ri: i64 = reg_slots.len - 1;
+    while ri >= 0 {
+        emit_s("    ldr x");
+        emit_i64(reg_slots.get(ri));
+        emit_line(", [sp], #16");
+        ri = ri - 1;
+    }
+    reg_slots.destroy();
+
+    if sret_on_stack == 1 {
+        emit_line("    ldr x8, [sp]");
+    }
+
+    emit_s("    bl ");
+    emit_raw(arr_get(g_fn_sptr, fid), arr_get(g_fn_slen, fid));
+    emit_nl();
+}
+
+// Evaluate aggregate expression directly into memory pointed by x8
+fn gen_agg_into_x8() -> void {
+    let p1: i64 = cur_ptr();
+    let l1: i64 = cur_len();
+
+    // Case 1: Type { f: v, ... } or Type.static_fn(...) or ns.Type.static_fn(...) or obj.method(...) or fn(...) or local_var
+    if cur_k() == tk.TK_IDENT || cur_k() == tk.TK_SELF {
+        g_pos = g_pos + 1;
+
+        // 1a. Direct StructInit: Type { ... }
+        if looks_like_struct_init() {
+            let tid: i64 = find_type(g_cur_mod, p1, l1);
+            if tid < 0 { rt.panic("Unknown struct/class in literal"); }
+            gen_struct_init_body_x8(tid);
+            return;
+        }
+
+        // 1b. Direct function call: fn(...)
+        if cur_k() == tk.TK_LPAREN {
+            let fid: i64 = find_fn(g_cur_mod, p1, l1);
+            if fid < 0 { rt.panic("Unknown function returning aggregate"); }
+            emit_line("    str x8, [sp, #-16]!");
+            gen_call_args_and_bl(fid, -1, 1);
+            emit_line("    add sp, sp, #16");
+            return;
+        }
+
+        // 1c. Dot chain: obj.method(...), Type.static(...), ns.fn(...), ns.Type.static(...), ns.Type { ... }
+        if accept(tk.TK_DOT) {
+            let p2: i64 = cur_ptr();
+            let l2: i64 = cur_len();
+            expect(tk.TK_IDENT);
+
+            if accept(tk.TK_DOT) {
+                // ns.Type.static(...)
+                let p3: i64 = cur_ptr();
+                let l3: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                let dep: i64 = find_ns(g_cur_mod, p1, l1);
+                let tid: i64 = find_own_type(dep, p2, l2);
+                let fid: i64 = find_method(tid, p3, l3);
+                emit_line("    str x8, [sp, #-16]!");
+                gen_call_args_and_bl(fid, -1, 1);
+                emit_line("    add sp, sp, #16");
+                return;
+            }
+
+            if looks_like_struct_init() {
+                let dep: i64 = find_ns(g_cur_mod, p1, l1);
+                let tid: i64 = find_own_type(dep, p2, l2);
+                gen_struct_init_body_x8(tid);
+                return;
+            }
+
+            if cur_k() == tk.TK_LPAREN {
+                // Local var method call?
+                let li: i64 = find_local(p1, l1);
+                if li >= 0 {
+                    let ltid: i64 = arr_get(g_loc_tid, li);
+                    let fid: i64 = find_method(ltid - 100, p2, l2);
+                    emit_line("    str x8, [sp, #-16]!");
+                    gen_call_args_and_bl(fid, li, 1);
+                    emit_line("    add sp, sp, #16");
+                    return;
+                }
+                // Static method on Type?
+                let tid: i64 = find_type(g_cur_mod, p1, l1);
+                if tid >= 0 {
+                    let fid: i64 = find_method(tid, p2, l2);
+                    emit_line("    str x8, [sp, #-16]!");
+                    gen_call_args_and_bl(fid, -1, 1);
+                    emit_line("    add sp, sp, #16");
+                    return;
+                }
+                // Namespace fn?
+                let dep: i64 = find_ns(g_cur_mod, p1, l1);
+                if dep >= 0 {
+                    let fid: i64 = find_own_fn(dep, p2, l2);
+                    emit_line("    str x8, [sp, #-16]!");
+                    gen_call_args_and_bl(fid, -1, 1);
+                    emit_line("    add sp, sp, #16");
+                    return;
+                }
+                rt.panic("Cannot resolve aggregate dot call");
+            }
+        }
+
+        // 1d. Simple local aggregate variable copy
+        let li: i64 = find_local(p1, l1);
+        if li >= 0 {
+            let loff: i64 = arr_get(g_loc_off, li);
+            let lsz: i64 = type_size_of(arr_get(g_loc_tid, li));
+            if arr_get(g_loc_is_self, li) == 1 {
+                emit_ldr_fp("x14", loff);
+            } else {
+                emit_s("    sub x14, x29, #");
+                emit_i64(loff);
+                emit_nl();
+            }
+            emit_copy_mem("x8", "x14", lsz);
+            return;
+        }
+    }
+    rt.panic("Unsupported aggregate expression");
+}
+
+fn gen_struct_init_body_x8(tid: i64) -> void {
+    expect(tk.TK_LBRACE);
+    emit_line("    str x8, [sp, #-16]!");
+    while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+        let fp: i64 = cur_ptr();
+        let fl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_COLON);
+        let fi: i64 = find_field(tid, fp, fl);
+        if fi < 0 { rt.panic("Unknown field in struct literal"); }
+        let foff: i64 = arr_get(g_field_off, fi);
+        let ftid: i64 = arr_get(g_field_tid, fi);
+        gen_expr();
+        emit_line("    ldr x14, [sp]");
+        if ftid == 1 {
+            emit_s("    str x0, [x14, #");
+            emit_i64(foff);
+            emit_line("]");
+            emit_s("    str x1, [x14, #");
+            emit_i64(foff + 8);
+            emit_line("]");
+        } else {
+            emit_s("    str x0, [x14, #");
+            emit_i64(foff);
+            emit_line("]");
+        }
+        if !accept(tk.TK_COMMA) { break; }
+    }
+    expect(tk.TK_RBRACE);
+    emit_line("    ldr x8, [sp], #16");
+}
+
+// Expression precedence hierarchy
+fn gen_expr() -> void { gen_or(); }
+
+fn gen_or() -> void {
+    gen_and();
+    while accept(tk.TK_OROR) {
+        emit_line("    str x0, [sp, #-16]!");
+        gen_and();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        emit_line("    orr x0, x0, x1");
+        emit_line("    cmp x0, #0");
+        emit_line("    cset x0, ne");
+    }
+}
+
+fn gen_and() -> void {
+    gen_bit();
+    while accept(tk.TK_ANDAND) {
+        emit_line("    str x0, [sp, #-16]!");
+        gen_bit();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        emit_line("    cmp x0, #0");
+        emit_line("    cset x0, ne");
+        emit_line("    cmp x1, #0");
+        emit_line("    cset x1, ne");
+        emit_line("    and x0, x0, x1");
+    }
+}
+
+fn gen_bit() -> void {
+    gen_cmp();
+    while cur_k() == tk.TK_AMP || cur_k() == tk.TK_PIPE || cur_k() == tk.TK_CARET {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        emit_line("    str x0, [sp, #-16]!");
+        gen_cmp();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        if op == tk.TK_AMP { emit_line("    and x0, x0, x1"); }
+        else if op == tk.TK_PIPE { emit_line("    orr x0, x0, x1"); }
+        else { emit_line("    eor x0, x0, x1"); }
+    }
+}
+
+fn gen_cmp() -> void {
+    gen_shift();
+    while cur_k() == tk.TK_EQEQ || cur_k() == tk.TK_NEQ || cur_k() == tk.TK_LT || cur_k() == tk.TK_LE || cur_k() == tk.TK_GT || cur_k() == tk.TK_GE {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        emit_line("    str x0, [sp, #-16]!");
+        gen_shift();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        emit_line("    cmp x0, x1");
+        if op == tk.TK_EQEQ { emit_line("    cset x0, eq"); }
+        else if op == tk.TK_NEQ { emit_line("    cset x0, ne"); }
+        else if op == tk.TK_LT { emit_line("    cset x0, lt"); }
+        else if op == tk.TK_LE { emit_line("    cset x0, le"); }
+        else if op == tk.TK_GT { emit_line("    cset x0, gt"); }
+        else { emit_line("    cset x0, ge"); }
+    }
+}
+
+fn gen_shift() -> void {
+    gen_add();
+    while cur_k() == tk.TK_SHL || cur_k() == tk.TK_SHR {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        emit_line("    str x0, [sp, #-16]!");
+        gen_add();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        if op == tk.TK_SHL { emit_line("    lsl x0, x0, x1"); }
+        else { emit_line("    asr x0, x0, x1"); }
+    }
+}
+
+fn gen_add() -> void {
+    gen_mul();
+    while cur_k() == tk.TK_PLUS || cur_k() == tk.TK_MINUS {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        emit_line("    str x0, [sp, #-16]!");
+        gen_mul();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        if op == tk.TK_PLUS { emit_line("    add x0, x0, x1"); }
+        else { emit_line("    sub x0, x0, x1"); }
+    }
+}
+
+fn gen_mul() -> void {
+    gen_cast();
+    while cur_k() == tk.TK_STAR || cur_k() == tk.TK_SLASH || cur_k() == tk.TK_PERCENT {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        emit_line("    str x0, [sp, #-16]!");
+        gen_cast();
+        emit_line("    mov x1, x0");
+        emit_line("    ldr x0, [sp], #16");
+        if op == tk.TK_STAR { emit_line("    mul x0, x0, x1"); }
+        else if op == tk.TK_SLASH { emit_line("    sdiv x0, x0, x1"); }
+        else {
+            emit_line("    sdiv x2, x0, x1");
+            emit_line("    msub x0, x2, x1, x0");
+        }
+    }
+}
+
+fn gen_cast() -> void {
+    gen_unary();
+    while accept(tk.TK_AS) {
+        parse_type_ref(g_cur_mod);
+    }
+}
+
+fn gen_unary() -> void {
+    if accept(tk.TK_MINUS) {
+        gen_unary();
+        emit_line("    neg x0, x0");
+        return;
+    }
+    if accept(tk.TK_BANG) {
+        gen_unary();
+        emit_line("    cmp x0, #0");
+        emit_line("    cset x0, eq");
+        return;
+    }
+    gen_primary();
+}
+
+fn gen_primary() -> void {
+    if cur_k() == tk.TK_INT {
+        let v: i64 = cur_ival();
+        g_pos = g_pos + 1;
+        emit_mov_imm("x0", v);
+        return;
+    }
+    if accept(tk.TK_TRUE) {
+        emit_line("    mov x0, #1");
+        return;
+    }
+    if accept(tk.TK_FALSE) {
+        emit_line("    mov x0, #0");
+        return;
+    }
+    if cur_k() == tk.TK_STRING {
+        let rp: i64 = cur_ptr();
+        let rl: i64 = cur_len();
+        g_pos = g_pos + 1;
+        let dec_buf: i64 = arena_alloc(rl + 1);
+        let dec_len: i64 = decode_str_to_buf(rp, rl, dec_buf);
+        let sid: i64 = g_str_count;
+        arr_set(g_str_ptr, sid, dec_buf);
+        arr_set(g_str_len, sid, dec_len);
+        g_str_count = g_str_count + 1;
+
+        emit_s("    adrp x0, L_str_");
+        emit_i64(sid);
+        emit_line("@PAGE");
+        emit_s("    add x0, x0, L_str_");
+        emit_i64(sid);
+        emit_line("@PAGEOFF");
+        emit_mov_imm("x1", dec_len);
+
+        // Optional .ptr or .len right on string literal
+        if accept(tk.TK_DOT) {
+            let fp: i64 = cur_ptr();
+            let fl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            if raw_eq(fp, fl, "len".ptr as i64, 3) {
+                emit_line("    mov x0, x1");
+            }
+        }
+        return;
+    }
+    if accept(tk.TK_LPAREN) {
+        gen_expr();
+        expect(tk.TK_RPAREN);
+        if accept(tk.TK_DOT) {
+            let fp: i64 = cur_ptr();
+            let fl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            if raw_eq(fp, fl, "len".ptr as i64, 3) {
+                emit_line("    mov x0, x1");
+            }
+        }
+        return;
+    }
+    if cur_k() == tk.TK_IDENT || cur_k() == tk.TK_SELF {
+        let p1: i64 = cur_ptr();
+        let l1: i64 = cur_len();
+        g_pos = g_pos + 1;
+
+        // Direct call: fn(...)
+        if cur_k() == tk.TK_LPAREN {
+            let fid: i64 = find_fn(g_cur_mod, p1, l1);
+            if fid < 0 { rt.panic("Undefined function call"); }
+            gen_call_args_and_bl(fid, -1, 0);
+            return;
+        }
+
+        // Dot access: obj.field, obj.method(...), slice.ptr/len, ns.fn(...), ns.CONST, Type.static(...), ns.Type.static(...)
+        if accept(tk.TK_DOT) {
+            let p2: i64 = cur_ptr();
+            let l2: i64 = cur_len();
+            expect(tk.TK_IDENT);
+
+            // ns.Type.static(...)
+            if accept(tk.TK_DOT) {
+                let p3: i64 = cur_ptr();
+                let l3: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                let dep: i64 = find_ns(g_cur_mod, p1, l1);
+                let tid: i64 = find_own_type(dep, p2, l2);
+                let fid: i64 = find_method(tid, p3, l3);
+                gen_call_args_and_bl(fid, -1, 0);
+                return;
+            }
+
+            // Call on dot
+            if cur_k() == tk.TK_LPAREN {
+                let li: i64 = find_local(p1, l1);
+                if li >= 0 {
+                    let ltid: i64 = arr_get(g_loc_tid, li);
+                    let fid: i64 = find_method(ltid - 100, p2, l2);
+                    if fid < 0 { rt.panic("Undefined instance method"); }
+                    gen_call_args_and_bl(fid, li, 0);
+                    return;
+                }
+                let tid: i64 = find_type(g_cur_mod, p1, l1);
+                if tid >= 0 {
+                    let fid: i64 = find_method(tid, p2, l2);
+                    if fid < 0 { rt.panic("Undefined static method"); }
+                    gen_call_args_and_bl(fid, -1, 0);
+                    return;
+                }
+                let dep: i64 = find_ns(g_cur_mod, p1, l1);
+                if dep >= 0 {
+                    let fid: i64 = find_own_fn(dep, p2, l2);
+                    if fid < 0 { rt.panic("Undefined namespace function"); }
+                    gen_call_args_and_bl(fid, -1, 0);
+                    return;
+                }
+                rt.panic("Unresolved dot call");
+            }
+
+            // Field / Const read on dot
+            let li: i64 = find_local(p1, l1);
+            if li >= 0 {
+                let ltid: i64 = arr_get(g_loc_tid, li);
+                let loff: i64 = arr_get(g_loc_off, li);
+                if ltid == 1 {
+                    // Slice .ptr / .len
+                    if raw_eq(p2, l2, "len".ptr as i64, 3) {
+                        emit_ldr_fp("x0", loff - 8);
+                    } else {
+                        emit_ldr_fp("x0", loff);
+                    }
+                    return;
+                }
+                if ltid >= 100 {
+                    let fi: i64 = find_field(ltid - 100, p2, l2);
+                    if fi < 0 { rt.panic("Unknown struct/class field"); }
+                    let foff: i64 = arr_get(g_field_off, fi);
+                    let ftid: i64 = arr_get(g_field_tid, fi);
+                    if arr_get(g_loc_is_self, li) == 1 {
+                        emit_ldr_fp("x14", loff);
+                    } else {
+                        emit_s("    sub x14, x29, #");
+                        emit_i64(loff);
+                        emit_nl();
+                    }
+                    if ftid == 1 {
+                        emit_s("    ldr x0, [x14, #");
+                        emit_i64(foff);
+                        emit_line("]");
+                        emit_s("    ldr x1, [x14, #");
+                        emit_i64(foff + 8);
+                        emit_line("]");
+                    } else {
+                        emit_s("    ldr x0, [x14, #");
+                        emit_i64(foff);
+                        emit_line("]");
+                    }
+                    return;
+                }
+            }
+
+            let dep: i64 = find_ns(g_cur_mod, p1, l1);
+            if dep >= 0 {
+                let ci: i64 = find_const(dep, p2, l2);
+                if ci >= 0 {
+                    emit_mov_imm("x0", arr_get(g_const_val, ci));
+                    return;
+                }
+            }
+
+            if raw_eq(p2, l2, "size".ptr as i64, 4) {
+                let tid: i64 = find_type(g_cur_mod, p1, l1);
+                if tid >= 0 {
+                    emit_mov_imm("x0", arr_get(g_type_size, tid));
+                    return;
+                }
+            }
+            rt.panic("Unresolved dot field access");
+        }
+
+        // Plain identifier: local, const, or global
+        let li: i64 = find_local(p1, l1);
+        if li >= 0 {
+            let ltid: i64 = arr_get(g_loc_tid, li);
+            let loff: i64 = arr_get(g_loc_off, li);
+            if ltid == 1 {
+                emit_ldr_fp("x0", loff);
+                emit_ldr_fp("x1", loff - 8);
+            } else {
+                emit_ldr_fp("x0", loff);
+            }
+            return;
+        }
+        let ci: i64 = find_const(g_cur_mod, p1, l1);
+        if ci >= 0 {
+            emit_mov_imm("x0", arr_get(g_const_val, ci));
+            return;
+        }
+        let gi: i64 = find_glob(g_cur_mod, p1, l1);
+        if gi >= 0 {
+            emit_s("    adrp x14, ");
+            emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi));
+            emit_line("@PAGE");
+            emit_s("    ldr x0, [x14, ");
+            emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi));
+            emit_line("@PAGEOFF]");
+            return;
+        }
+        rt.panic("Undefined identifier in expression");
+    }
+    rt.panic("Unexpected token in primary expression");
+}
+
+fn gen_asm_stmt() -> void {
+    expect(tk.TK_ASM);
+    accept(tk.TK_VOLATILE);
+    expect(tk.TK_LBRACE);
+
+    // Collect template instructions
+    var ins_ptrs: Vec = Vec.create(16);
+    var ins_lens: Vec = Vec.create(16);
+    while cur_k() == tk.TK_STRING {
+        ins_ptrs.push(cur_ptr());
+        ins_lens.push(cur_len());
+        g_pos = g_pos + 1;
+        accept(tk.TK_COMMA);
+    }
+
+    var out_rptr: Vec = Vec.create(8);
+    var out_rlen: Vec = Vec.create(8);
+    var out_loc: Vec = Vec.create(8);
+    var in_rptr: Vec = Vec.create(8);
+    var in_rlen: Vec = Vec.create(8);
+
+    // Clause 1: outputs
+    if accept(tk.TK_COLON) {
+        while cur_k() == tk.TK_IDENT && (raw_eq(cur_ptr(), cur_len(), "out".ptr as i64, 3) || raw_eq(cur_ptr(), cur_len(), "inout".ptr as i64, 5)) {
+            let is_inout: bool = raw_eq(cur_ptr(), cur_len(), "inout".ptr as i64, 5);
+            g_pos = g_pos + 1;
+            expect(tk.TK_LPAREN);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_RPAREN);
+            let vp: i64 = cur_ptr();
+            let vl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            let li: i64 = find_local(vp, vl);
+            if li < 0 { rt.panic("Unknown asm output variable"); }
+            out_rptr.push(rp);
+            out_rlen.push(rl);
+            out_loc.push(li);
+            if is_inout {
+                emit_ldr_fp("x0", arr_get(g_loc_off, li));
+                emit_line("    str x0, [sp, #-16]!");
+                in_rptr.push(rp);
+                in_rlen.push(rl);
+            }
+            if !accept(tk.TK_COMMA) { break; }
+        }
+    }
+
+    // Clause 2: inputs
+    if accept(tk.TK_COLON) {
+        while cur_k() == tk.TK_IDENT && raw_eq(cur_ptr(), cur_len(), "in".ptr as i64, 2) {
+            g_pos = g_pos + 1;
+            expect(tk.TK_LPAREN);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_RPAREN);
+            gen_expr();
+            emit_line("    str x0, [sp, #-16]!");
+            in_rptr.push(rp);
+            in_rlen.push(rl);
+            if !accept(tk.TK_COMMA) { break; }
+        }
+    }
+
+    // Clause 3: clobbers
+    if accept(tk.TK_COLON) {
+        if cur_k() == tk.TK_IDENT && raw_eq(cur_ptr(), cur_len(), "clobber".ptr as i64, 7) {
+            g_pos = g_pos + 1;
+            expect(tk.TK_LPAREN);
+            while cur_k() == tk.TK_STRING {
+                g_pos = g_pos + 1;
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            expect(tk.TK_RPAREN);
+        }
+    }
+    expect(tk.TK_RBRACE);
+    accept(tk.TK_SEMI);
+
+    // Pop input registers
+    var ii: i64 = in_rptr.len - 1;
+    while ii >= 0 {
+        emit_s("    ldr ");
+        emit_raw(in_rptr.get(ii), in_rlen.get(ii));
+        emit_line(", [sp], #16");
+        ii = ii - 1;
+    }
+
+    // Emit raw instructions
+    var k: i64 = 0;
+    while k < ins_ptrs.len {
+        emit_s("    ");
+        emit_raw(ins_ptrs.get(k), ins_lens.get(k));
+        emit_nl();
+        k = k + 1;
+    }
+
+    // Store output registers
+    var oi: i64 = 0;
+    while oi < out_rptr.len {
+        let li: i64 = out_loc.get(oi);
+        emit_str_fp_raw(out_rptr.get(oi), out_rlen.get(oi), arr_get(g_loc_off, li));
+        oi = oi + 1;
+    }
+
+    ins_ptrs.destroy();
+    ins_lens.destroy();
+    out_rptr.destroy();
+    out_rlen.destroy();
+    out_loc.destroy();
+    in_rptr.destroy();
+    in_rlen.destroy();
+}
+
+fn gen_block() -> void {
+    expect(tk.TK_LBRACE);
+    while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+        gen_stmt();
+    }
+    expect(tk.TK_RBRACE);
+}
+
+fn gen_stmt() -> void {
+    // let / var declaration
+    if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
+        g_pos = g_pos + 1;
+        let np: i64 = cur_ptr();
+        let nl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_COLON);
+        let tid: i64 = parse_type_ref(g_cur_mod);
+        expect(tk.TK_EQ);
+        let li: i64 = find_local(np, nl);
+        let loff: i64 = arr_get(g_loc_off, li);
+        if tid >= 100 {
+            emit_s("    sub x8, x29, #");
+            emit_i64(loff);
+            emit_nl();
+            gen_agg_into_x8();
+        } else if tid == 1 {
+            gen_expr();
+            emit_str_fp("x0", loff);
+            emit_str_fp("x1", loff - 8);
+        } else {
+            gen_expr();
+            emit_str_fp("x0", loff);
+        }
+        expect(tk.TK_SEMI);
+        return;
+    }
+
+    // return
+    if accept(tk.TK_RETURN) {
+        if !accept(tk.TK_SEMI) {
+            if g_cur_sret_off >= 0 {
+                emit_ldr_fp("x8", g_cur_sret_off);
+                gen_agg_into_x8();
+            } else {
+                gen_expr();
+            }
+            expect(tk.TK_SEMI);
+        }
+        emit_s("    b ");
+        emit_lbl(g_cur_ret_lbl);
+        emit_nl();
+        return;
+    }
+
+    // if / else if / else
+    if accept(tk.TK_IF) {
+        let else_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        gen_expr();
+        emit_s("    cbz x0, ");
+        emit_lbl(else_l);
+        emit_nl();
+        gen_block();
+        emit_s("    b ");
+        emit_lbl(end_l);
+        emit_nl();
+        emit_lbl(else_l);
+        emit_line(":");
+        if accept(tk.TK_ELSE) {
+            if cur_k() == tk.TK_IF {
+                gen_stmt();
+            } else {
+                gen_block();
+            }
+        }
+        emit_lbl(end_l);
+        emit_line(":");
+        return;
+    }
+
+    // while
+    if accept(tk.TK_WHILE) {
+        let cond_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        arr_set(g_loop_cont, g_loop_depth, cond_l);
+        arr_set(g_loop_brk, g_loop_depth, end_l);
+        g_loop_depth = g_loop_depth + 1;
+        emit_lbl(cond_l);
+        emit_line(":");
+        gen_expr();
+        emit_s("    cbz x0, ");
+        emit_lbl(end_l);
+        emit_nl();
+        gen_block();
+        emit_s("    b ");
+        emit_lbl(cond_l);
+        emit_nl();
+        emit_lbl(end_l);
+        emit_line(":");
+        g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+
+    // break / continue
+    if accept(tk.TK_BREAK) {
+        expect(tk.TK_SEMI);
+        emit_s("    b ");
+        emit_lbl(arr_get(g_loop_brk, g_loop_depth - 1));
+        emit_nl();
+        return;
+    }
+    if accept(tk.TK_CONTINUE) {
+        expect(tk.TK_SEMI);
+        emit_s("    b ");
+        emit_lbl(arr_get(g_loop_cont, g_loop_depth - 1));
+        emit_nl();
+        return;
+    }
+
+    // inline asm
+    if cur_k() == tk.TK_ASM {
+        gen_asm_stmt();
+        return;
+    }
+
+    // Field assignment: self.f = expr; or obj.f = expr;
+    if (cur_k() == tk.TK_IDENT || cur_k() == tk.TK_SELF) && peek_k(1) == tk.TK_DOT && peek_k(2) == tk.TK_IDENT && peek_k(3) == tk.TK_EQ {
+        let tp: i64 = cur_ptr();
+        let tl: i64 = cur_len();
+        g_pos = g_pos + 2;
+        let fp: i64 = cur_ptr();
+        let fl: i64 = cur_len();
+        g_pos = g_pos + 2;
+        let li: i64 = find_local(tp, tl);
+        let ltid: i64 = arr_get(g_loc_tid, li);
+        let loff: i64 = arr_get(g_loc_off, li);
+        let fi: i64 = find_field(ltid - 100, fp, fl);
+        let foff: i64 = arr_get(g_field_off, fi);
+        let ftid: i64 = arr_get(g_field_tid, fi);
+        gen_expr();
+        if arr_get(g_loc_is_self, li) == 1 {
+            emit_ldr_fp("x14", loff);
+        } else {
+            emit_s("    sub x14, x29, #");
+            emit_i64(loff);
+            emit_nl();
+        }
+        if ftid == 1 {
+            emit_s("    str x0, [x14, #");
+            emit_i64(foff);
+            emit_line("]");
+            emit_s("    str x1, [x14, #");
+            emit_i64(foff + 8);
+            emit_line("]");
+        } else {
+            emit_s("    str x0, [x14, #");
+            emit_i64(foff);
+            emit_line("]");
+        }
+        expect(tk.TK_SEMI);
+        return;
+    }
+
+    // Variable assignment: x = expr;
+    if cur_k() == tk.TK_IDENT && peek_k(1) == tk.TK_EQ {
+        let vp: i64 = cur_ptr();
+        let vl: i64 = cur_len();
+        g_pos = g_pos + 2;
+        let li: i64 = find_local(vp, vl);
+        if li >= 0 {
+            let ltid: i64 = arr_get(g_loc_tid, li);
+            let loff: i64 = arr_get(g_loc_off, li);
+            if ltid >= 100 {
+                emit_s("    sub x8, x29, #");
+                emit_i64(loff);
+                emit_nl();
+                gen_agg_into_x8();
+            } else if ltid == 1 {
+                gen_expr();
+                emit_str_fp("x0", loff);
+                emit_str_fp("x1", loff - 8);
+            } else {
+                gen_expr();
+                emit_str_fp("x0", loff);
+            }
+            expect(tk.TK_SEMI);
+            return;
+        }
+        let gi: i64 = find_glob(g_cur_mod, vp, vl);
+        if gi >= 0 {
+            gen_expr();
+            emit_s("    adrp x14, ");
+            emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi));
+            emit_line("@PAGE");
+            emit_s("    str x0, [x14, ");
+            emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi));
+            emit_line("@PAGEOFF]");
+            expect(tk.TK_SEMI);
+            return;
+        }
+        rt.panic("Unknown assignment target");
+    }
+
+    // Expression statement
+    gen_expr();
+    expect(tk.TK_SEMI);
+}
+
+fn gen_all_functions() -> void {
+    emit_line("// Generated by mireliac (self-hosted Mirelia compiler, aarch64-macos)");
+    emit_line(".section __TEXT,__text,regular,pure_instructions");
+    emit_line(".p2align 2");
+    emit_nl();
+
+    var fi: i64 = 0;
+    while fi < g_fn_count {
+        if arr_get(g_fn_extern, fi) == 1 {
+            fi = fi + 1;
+            continue;
+        }
+        let mid: i64 = arr_get(g_fn_mod, fi);
+        g_cur_mod = mid;
+        g_tok_data = arr_get(g_mod_tok_data, mid);
+        g_tok_count = arr_get(g_mod_tok_count, mid);
+        g_pos = arr_get(g_fn_body_tok, fi);
+
+        let sp: i64 = arr_get(g_fn_sptr, fi);
+        let sl: i64 = arr_get(g_fn_slen, fi);
+        if arr_get(g_fn_exp, fi) == 1 {
+            emit_s(".globl ");
+            emit_raw(sp, sl);
+            emit_nl();
+        }
+        emit_raw(sp, sl);
+        emit_line(":");
+
+        // Naked fn: emit raw instructions from asm block only
+        if arr_get(g_fn_naked, fi) == 1 {
+            expect(tk.TK_LBRACE);
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                expect(tk.TK_ASM);
+                accept(tk.TK_VOLATILE);
+                expect(tk.TK_LBRACE);
+                while cur_k() == tk.TK_STRING {
+                    emit_s("    ");
+                    emit_raw(cur_ptr(), cur_len());
+                    emit_nl();
+                    g_pos = g_pos + 1;
+                    accept(tk.TK_COMMA);
+                }
+                expect(tk.TK_RBRACE);
+                accept(tk.TK_SEMI);
+            }
+            expect(tk.TK_RBRACE);
+            emit_nl();
+            fi = fi + 1;
+            continue;
+        }
+
+        // Normal function/method
+        g_loc_count = 0;
+        var off: i64 = 0;
+        let rtid: i64 = arr_get(g_fn_ret_tid, fi);
+        if rtid >= 100 {
+            off = off + 8;
+            g_cur_sret_off = off;
+        } else {
+            g_cur_sret_off = -1;
+        }
+
+        if arr_get(g_fn_has_self, fi) == 1 {
+            off = off + 8;
+            let ow: i64 = arr_get(g_fn_owner, fi);
+            add_local("self".ptr as i64, 4, 100 + ow, off, 8, 1);
+        }
+
+        let pstart: i64 = arr_get(g_fn_pstart, fi);
+        let pcount: i64 = arr_get(g_fn_pcount, fi);
+        var pi: i64 = 0;
+        while pi < pcount {
+            let ptid: i64 = arr_get(g_param_tid, pstart + pi);
+            let psz: i64 = type_size_of(ptid);
+            off = off + psz;
+            add_local(arr_get(g_param_nptr, pstart + pi), arr_get(g_param_nlen, pstart + pi), ptid, off, psz, 0);
+            pi = pi + 1;
+        }
+
+        let frame_size: i64 = prescan_locals(mid, g_pos, off);
+        g_cur_ret_lbl = new_lbl();
+
+        emit_line("    stp x29, x30, [sp, #-16]!");
+        emit_line("    mov x29, sp");
+        if frame_size > 0 {
+            emit_s("    sub sp, sp, #");
+            emit_i64(frame_size);
+            emit_nl();
+        }
+        if g_cur_sret_off >= 0 {
+            emit_str_fp("x8", g_cur_sret_off);
+        }
+
+        var arg_reg: i64 = 0;
+        var loc_i: i64 = 0;
+        if arr_get(g_fn_has_self, fi) == 1 {
+            emit_str_fp("x0", arr_get(g_loc_off, loc_i));
+            arg_reg = arg_reg + 1;
+            loc_i = loc_i + 1;
+        }
+        pi = 0;
+        while pi < pcount {
+            let ptid: i64 = arr_get(g_param_tid, pstart + pi);
+            let loff: i64 = arr_get(g_loc_off, loc_i);
+            let lsz: i64 = arr_get(g_loc_size, loc_i);
+            if ptid == 1 {
+                emit_str_fp_xreg(arg_reg, loff);
+                emit_str_fp_xreg(arg_reg + 1, loff - 8);
+                arg_reg = arg_reg + 2;
+            } else if ptid >= 100 {
+                emit_s("    sub x14, x29, #"); emit_i64(loff); emit_nl();
+                var copy_off: i64 = 0;
+                while copy_off < lsz {
+                    emit_s("    ldr x15, [x"); emit_i64(arg_reg); emit_s(", #"); emit_i64(copy_off); emit_line("]");
+                    emit_s("    str x15, [x14, #"); emit_i64(copy_off); emit_line("]");
+                    copy_off = copy_off + 8;
+                }
+                arg_reg = arg_reg + 1;
+            } else {
+                emit_str_fp_xreg(arg_reg, loff);
+                arg_reg = arg_reg + 1;
+            }
+            loc_i = loc_i + 1;
+            pi = pi + 1;
+        }
+
+        gen_block();
+
+        emit_lbl(g_cur_ret_lbl);
+        emit_line(":");
+        if frame_size > 0 {
+            emit_line("    mov sp, x29");
+        }
+        emit_line("    ldp x29, x30, [sp], #16");
+        emit_line("    ret");
+        emit_nl();
+
+        fi = fi + 1;
+    }
+
+    // Emit globals in __DATA,__data
+    var has_g: i64 = 0;
+    var gi: i64 = 0;
+    while gi < g_glob_count {
+        if arr_get(g_glob_is_imp, gi) == 0 { has_g = 1; break; }
+        gi = gi + 1;
+    }
+    if has_g == 1 {
+        emit_line(".section __DATA,__data");
+        emit_line(".p2align 3");
+        gi = 0;
+        while gi < g_glob_count {
+            if arr_get(g_glob_is_imp, gi) == 0 {
+                let gsp: i64 = arr_get(g_glob_sptr, gi);
+                let gsl: i64 = arr_get(g_glob_slen, gi);
+                if arr_get(g_glob_exp, gi) == 1 {
+                    emit_s(".globl ");
+                    emit_raw(gsp, gsl);
+                    emit_nl();
+                }
+                emit_raw(gsp, gsl);
+                emit_line(":");
+                emit_s("    .quad ");
+                emit_i64(arr_get(g_glob_init, gi));
+                emit_nl();
+            }
+            gi = gi + 1;
+        }
+        emit_nl();
+    }
+
+    // Emit string literals in __TEXT,__const
+    if g_str_count > 0 {
+        emit_line(".section __TEXT,__const");
+        emit_line(".p2align 2");
+        var si: i64 = 0;
+        while si < g_str_count {
+            emit_s("L_str_");
+            emit_i64(si);
+            emit_line(":");
+            let sp: i64 = arr_get(g_str_ptr, si);
+            let sl: i64 = arr_get(g_str_len, si);
+            if sl == 0 {
+                emit_line("    .byte 0");
+            } else {
+                emit_s("    .byte ");
+                var bi: i64 = 0;
+                while bi < sl {
+                    if bi > 0 { emit_s(", "); }
+                    emit_i64(load_u8(sp + bi));
+                    bi = bi + 1;
+                }
+                emit_nl();
+            }
+            si = si + 1;
+        }
+        emit_nl();
+    }
+}
+
+// =============================================================================
+// 8. CLI Entry: mireliac <input.mirs> -o <out.s> [--std-dir <dir>]
+// =============================================================================
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let args: Args = Args.load();
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    if args.count() < 4 {
+        err.writeln("Usage: mireliac <input.mirs> -o <output.s> [--std-dir <dir>]");
+        return 1;
+    }
+
+    init_tables();
+    let default_std: []u8 = "std";
+    g_std_dir_ptr = default_std.ptr as i64;
+    g_std_dir_len = default_std.len as i64;
+
+    var input_cstr: i64 = 0;
+    var output_cstr: i64 = 0;
+    var i: i64 = 1;
+    while i < args.count() {
+        if args.eq(i, "-o") && i + 1 < args.count() {
+            output_cstr = args.get_cstr(i + 1);
+            i = i + 2;
+        } else if args.eq(i, "--std-dir") && i + 1 < args.count() {
+            g_std_dir_ptr = args.get_cstr(i + 1);
+            g_std_dir_len = args.get_len(i + 1);
+            i = i + 2;
+        } else {
+            input_cstr = args.get_cstr(i);
+            i = i + 1;
+        }
+    }
+
+    if input_cstr == 0 || output_cstr == 0 {
+        err.writeln("Error: missing input or -o output path");
+        return 1;
+    }
+
+    load_module(input_cstr);
+    gen_all_functions();
+
+    let w: i64 = Fs.write_all_cstr(output_cstr, g_asm_buf, g_asm_len);
+    if w < 0 {
+        err.writeln("Error: failed to write output assembly file");
+        return 1;
+    }
+
+    out.write("[mireliac-mirs] Compiled ");
+    out.write_i64(g_mod_count);
+    out.write(" module(s) -> ");
+    out.write_raw(output_cstr, cstr_len(output_cstr));
+    out.writeln(" (aarch64-macos)");
+    return 0;
+}

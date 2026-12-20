@@ -1,0 +1,366 @@
+// compiler_mirs/token.mirs
+// Mirelia 自举编译器词法分析器 (Lexer)
+// 每个 Token 在 Vec 中占 4 个 i64: [kind, ptr, len, ival]
+
+import { load_u8 } from "std/cpu";
+import { Vec } from "std/vec";
+import { raw_eq } from "std/str";
+import * as rt from "std/rt";
+
+// Token Kinds
+export const TK_EOF: i64 = 0;
+export const TK_IDENT: i64 = 1;
+export const TK_INT: i64 = 2;
+export const TK_STRING: i64 = 3;
+export const TK_CHAR: i64 = 4;
+
+// Keywords (10..49)
+export const TK_IMPORT: i64 = 10;
+export const TK_EXPORT: i64 = 11;
+export const TK_FROM: i64 = 12;
+export const TK_AS: i64 = 13;
+export const TK_EXTERN: i64 = 14;
+export const TK_FN: i64 = 15;
+export const TK_NAKED: i64 = 16;
+export const TK_STATIC: i64 = 17;
+export const TK_SELF: i64 = 18;
+export const TK_LET: i64 = 19;
+export const TK_VAR: i64 = 20;
+export const TK_CONST: i64 = 21;
+export const TK_STRUCT: i64 = 22;
+export const TK_CLASS: i64 = 23;
+export const TK_IF: i64 = 24;
+export const TK_ELSE: i64 = 25;
+export const TK_WHILE: i64 = 26;
+export const TK_BREAK: i64 = 27;
+export const TK_CONTINUE: i64 = 28;
+export const TK_RETURN: i64 = 29;
+export const TK_ASM: i64 = 30;
+export const TK_VOLATILE: i64 = 31;
+export const TK_MUT: i64 = 32;
+export const TK_TRUE: i64 = 33;
+export const TK_FALSE: i64 = 34;
+export const TK_VOID: i64 = 35;
+export const TK_NEVER: i64 = 36;
+
+// Punctuation & Operators (50..99)
+export const TK_LBRACE: i64 = 50;
+export const TK_RBRACE: i64 = 51;
+export const TK_LPAREN: i64 = 52;
+export const TK_RPAREN: i64 = 53;
+export const TK_LBRACKET: i64 = 54;
+export const TK_RBRACKET: i64 = 55;
+export const TK_COMMA: i64 = 56;
+export const TK_COLON: i64 = 57;
+export const TK_SEMI: i64 = 58;
+export const TK_DOT: i64 = 59;
+export const TK_ARROW: i64 = 60;
+export const TK_PLUS: i64 = 61;
+export const TK_MINUS: i64 = 62;
+export const TK_STAR: i64 = 63;
+export const TK_SLASH: i64 = 64;
+export const TK_PERCENT: i64 = 65;
+export const TK_AMP: i64 = 66;
+export const TK_PIPE: i64 = 67;
+export const TK_CARET: i64 = 68;
+export const TK_BANG: i64 = 69;
+export const TK_EQ: i64 = 70;
+export const TK_EQEQ: i64 = 71;
+export const TK_NEQ: i64 = 72;
+export const TK_LT: i64 = 73;
+export const TK_LE: i64 = 74;
+export const TK_GT: i64 = 75;
+export const TK_GE: i64 = 76;
+export const TK_ANDAND: i64 = 77;
+export const TK_OROR: i64 = 78;
+export const TK_SHL: i64 = 79;
+export const TK_SHR: i64 = 80;
+
+fn is_alpha(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn is_digit(c: i64) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn is_hex_digit(c: i64) -> bool {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= '0' && c <= '9' {
+        return c - '0';
+    }
+    if c >= 'a' && c <= 'f' {
+        return 10 + (c - 'a');
+    }
+    return 10 + (c - 'A');
+}
+
+fn match_kw(ptr: i64, len: i64, lit: []u8) -> bool {
+    return raw_eq(ptr, len, lit.ptr as i64, lit.len as i64);
+}
+
+fn classify_ident(ptr: i64, len: i64) -> i64 {
+    if match_kw(ptr, len, "import") { return TK_IMPORT; }
+    if match_kw(ptr, len, "export") { return TK_EXPORT; }
+    if match_kw(ptr, len, "from") { return TK_FROM; }
+    if match_kw(ptr, len, "as") { return TK_AS; }
+    if match_kw(ptr, len, "extern") { return TK_EXTERN; }
+    if match_kw(ptr, len, "fn") { return TK_FN; }
+    if match_kw(ptr, len, "naked") { return TK_NAKED; }
+    if match_kw(ptr, len, "static") { return TK_STATIC; }
+    if match_kw(ptr, len, "self") { return TK_SELF; }
+    if match_kw(ptr, len, "let") { return TK_LET; }
+    if match_kw(ptr, len, "var") { return TK_VAR; }
+    if match_kw(ptr, len, "const") { return TK_CONST; }
+    if match_kw(ptr, len, "struct") { return TK_STRUCT; }
+    if match_kw(ptr, len, "class") { return TK_CLASS; }
+    if match_kw(ptr, len, "if") { return TK_IF; }
+    if match_kw(ptr, len, "else") { return TK_ELSE; }
+    if match_kw(ptr, len, "while") { return TK_WHILE; }
+    if match_kw(ptr, len, "break") { return TK_BREAK; }
+    if match_kw(ptr, len, "continue") { return TK_CONTINUE; }
+    if match_kw(ptr, len, "return") { return TK_RETURN; }
+    if match_kw(ptr, len, "asm") { return TK_ASM; }
+    if match_kw(ptr, len, "volatile") { return TK_VOLATILE; }
+    if match_kw(ptr, len, "mut") { return TK_MUT; }
+    if match_kw(ptr, len, "true") { return TK_TRUE; }
+    if match_kw(ptr, len, "false") { return TK_FALSE; }
+    if match_kw(ptr, len, "void") { return TK_VOID; }
+    if match_kw(ptr, len, "never") { return TK_NEVER; }
+    return TK_IDENT;
+}
+
+fn decode_escape(c: i64) -> i64 {
+    if c == 'n' { return 10; }
+    if c == 'r' { return 13; }
+    if c == 't' { return 9; }
+    if c == '0' { return 0; }
+    if c == '\\' { return 92; }
+    if c == '"' { return 34; }
+    if c == '\'' { return 39; }
+    return c;
+}
+
+export fn lex_source(src: i64, slen: i64) -> Vec {
+    var toks: Vec = Vec.create(4096);
+    var i: i64 = 0;
+
+    while i < slen {
+        let c: i64 = load_u8(src + i);
+
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i = i + 1;
+            continue;
+        }
+
+        // Line comment //
+        if c == '/' && i + 1 < slen && load_u8(src + i + 1) == '/' {
+            i = i + 2;
+            while i < slen && load_u8(src + i) != '\n' {
+                i = i + 1;
+            }
+            continue;
+        }
+
+        // Block comment /* ... */
+        if c == '/' && i + 1 < slen && load_u8(src + i + 1) == '*' {
+            i = i + 2;
+            while i + 1 < slen {
+                if load_u8(src + i) == '*' && load_u8(src + i + 1) == '/' {
+                    i = i + 2;
+                    break;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+
+        // String literal
+        if c == '"' {
+            let start: i64 = i + 1;
+            i = i + 1;
+            while i < slen {
+                let sc: i64 = load_u8(src + i);
+                if sc == '\\' && i + 1 < slen {
+                    i = i + 2;
+                    continue;
+                }
+                if sc == '"' {
+                    break;
+                }
+                i = i + 1;
+            }
+            let raw_len: i64 = i - start;
+            if i < slen {
+                i = i + 1;
+            }
+            toks.push(TK_STRING);
+            toks.push(src + start);
+            toks.push(raw_len);
+            toks.push(0);
+            continue;
+        }
+
+        // Char literal
+        if c == '\'' {
+            i = i + 1;
+            var cv: i64 = 0;
+            if i < slen && load_u8(src + i) == '\\' {
+                i = i + 1;
+                if i < slen {
+                    cv = decode_escape(load_u8(src + i));
+                    i = i + 1;
+                }
+            } else if i < slen {
+                cv = load_u8(src + i);
+                i = i + 1;
+            }
+            if i < slen && load_u8(src + i) == '\'' {
+                i = i + 1;
+            }
+            toks.push(TK_INT);
+            toks.push(src + i);
+            toks.push(1);
+            toks.push(cv);
+            continue;
+        }
+
+        // Numbers (hex or decimal)
+        if is_digit(c) {
+            let start: i64 = i;
+            var val: i64 = 0;
+            if c == '0' && i + 1 < slen && (load_u8(src + i + 1) == 'x' || load_u8(src + i + 1) == 'X') {
+                i = i + 2;
+                while i < slen {
+                    let hc: i64 = load_u8(src + i);
+                    if hc == '_' {
+                        i = i + 1;
+                        continue;
+                    }
+                    if !is_hex_digit(hc) {
+                        break;
+                    }
+                    val = val * 16 + hex_val(hc);
+                    i = i + 1;
+                }
+            } else {
+                while i < slen {
+                    let dc: i64 = load_u8(src + i);
+                    if dc == '_' {
+                        i = i + 1;
+                        continue;
+                    }
+                    if !is_digit(dc) {
+                        break;
+                    }
+                    val = val * 10 + (dc - '0');
+                    i = i + 1;
+                }
+            }
+            toks.push(TK_INT);
+            toks.push(src + start);
+            toks.push(i - start);
+            toks.push(val);
+            continue;
+        }
+
+        // Identifier or keyword
+        if is_alpha(c) {
+            let start: i64 = i;
+            i = i + 1;
+            while i < slen {
+                let ic: i64 = load_u8(src + i);
+                if is_alpha(ic) || is_digit(ic) {
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            let ilen: i64 = i - start;
+            let k: i64 = classify_ident(src + start, ilen);
+            toks.push(k);
+            toks.push(src + start);
+            toks.push(ilen);
+            toks.push(0);
+            continue;
+        }
+
+        // Two-char operators
+        let n1: i64 = 0;
+        var next_c: i64 = 0;
+        if i + 1 < slen {
+            next_c = load_u8(src + i + 1);
+        }
+        if c == '-' && next_c == '>' {
+            toks.push(TK_ARROW); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '=' && next_c == '=' {
+            toks.push(TK_EQEQ); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '!' && next_c == '=' {
+            toks.push(TK_NEQ); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '<' && next_c == '=' {
+            toks.push(TK_LE); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '>' && next_c == '=' {
+            toks.push(TK_GE); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '&' && next_c == '&' {
+            toks.push(TK_ANDAND); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '|' && next_c == '|' {
+            toks.push(TK_OROR); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '<' && next_c == '<' {
+            toks.push(TK_SHL); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+        if c == '>' && next_c == '>' {
+            toks.push(TK_SHR); toks.push(src + i); toks.push(2); toks.push(0); i = i + 2; continue;
+        }
+
+        // Single-char punctuation & operators
+        var sk: i64 = -1;
+        if c == '{' { sk = TK_LBRACE; }
+        else if c == '}' { sk = TK_RBRACE; }
+        else if c == '(' { sk = TK_LPAREN; }
+        else if c == ')' { sk = TK_RPAREN; }
+        else if c == '[' { sk = TK_LBRACKET; }
+        else if c == ']' { sk = TK_RBRACKET; }
+        else if c == ',' { sk = TK_COMMA; }
+        else if c == ':' { sk = TK_COLON; }
+        else if c == ';' { sk = TK_SEMI; }
+        else if c == '.' { sk = TK_DOT; }
+        else if c == '+' { sk = TK_PLUS; }
+        else if c == '-' { sk = TK_MINUS; }
+        else if c == '*' { sk = TK_STAR; }
+        else if c == '/' { sk = TK_SLASH; }
+        else if c == '%' { sk = TK_PERCENT; }
+        else if c == '&' { sk = TK_AMP; }
+        else if c == '|' { sk = TK_PIPE; }
+        else if c == '^' { sk = TK_CARET; }
+        else if c == '!' { sk = TK_BANG; }
+        else if c == '=' { sk = TK_EQ; }
+        else if c == '<' { sk = TK_LT; }
+        else if c == '>' { sk = TK_GT; }
+
+        if sk < 0 {
+            rt.panic("Lexer: unexpected character");
+        }
+        toks.push(sk);
+        toks.push(src + i);
+        toks.push(1);
+        toks.push(0);
+        i = i + 1;
+    }
+
+    toks.push(TK_EOF);
+    toks.push(0);
+    toks.push(0);
+    toks.push(0);
+    return toks;
+}

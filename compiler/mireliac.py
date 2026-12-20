@@ -1429,6 +1429,20 @@ class AArch64MacOSCodegen(BaseCodegen):
                 else:
                     self.emit(f"    movk {reg}, #{chunk}, lsl #{shift}")
 
+    def emit_ldr_fp(self, reg: str, offset: int) -> None:
+        if offset <= 255:
+            self.emit(f"    ldr {reg}, [x29, #-{offset}]")
+        else:
+            self.emit(f"    sub x13, x29, #{offset}")
+            self.emit(f"    ldr {reg}, [x13]")
+
+    def emit_str_fp(self, reg: str, offset: int) -> None:
+        if offset <= 255:
+            self.emit(f"    str {reg}, [x29, #-{offset}]")
+        else:
+            self.emit(f"    sub x13, x29, #{offset}")
+            self.emit(f"    str {reg}, [x13]")
+
     def emit_copy_mem(self, dst_reg: str, src_reg: str, size: int) -> None:
         for off in range(0, size, 8):
             self.emit(f"    ldr x15, [{src_reg}, #{off}]")
@@ -1456,19 +1470,19 @@ class AArch64MacOSCodegen(BaseCodegen):
             self.emit(f"    sub sp, sp, #{frame_size}")
 
         if sret_offset is not None:
-            self.emit(f"    str x8, [x29, #-{sret_offset}]")
+            self.emit_str_fp("x8", sret_offset)
 
         arg_reg = 0
         if fn.has_self:
             lv_self = locals_map["self"]
-            self.emit(f"    str x{arg_reg}, [x29, #-{lv_self.offset}]")
+            self.emit_str_fp(f"x{arg_reg}", lv_self.offset)
             arg_reg += 1
 
         for p in fn.params:
             lv = locals_map[p.name]
             if p.type_ref.is_slice():
-                self.emit(f"    str x{arg_reg}, [x29, #-{lv.offset}]")
-                self.emit(f"    str x{arg_reg + 1}, [x29, #-{lv.offset - 8}]")
+                self.emit_str_fp(f"x{arg_reg}", lv.offset)
+                self.emit_str_fp(f"x{arg_reg + 1}", lv.offset - 8)
                 arg_reg += 2
             elif self.is_aggregate_type(mod, p.type_ref):
                 # Aggregate param passed by pointer in x{arg_reg}; copy into local stack slot
@@ -1476,7 +1490,7 @@ class AArch64MacOSCodegen(BaseCodegen):
                 self.emit_copy_mem("x14", f"x{arg_reg}", lv.size)
                 arg_reg += 1
             else:
-                self.emit(f"    str x{arg_reg}, [x29, #-{lv.offset}]")
+                self.emit_str_fp(f"x{arg_reg}", lv.offset)
                 arg_reg += 1
 
         for stmt in fn.body:
@@ -1527,7 +1541,7 @@ class AArch64MacOSCodegen(BaseCodegen):
         if isinstance(expr, IdentExpr) and expr.name in locals_map:
             lv = locals_map[expr.name]
             if lv.is_self_ptr:
-                self.emit(f"    ldr x14, [x29, #-{lv.offset}]")
+                self.emit_ldr_fp("x14", lv.offset)
             else:
                 self.emit(f"    sub x14, x29, #{lv.offset}")
             size = self.type_byte_size(mod, lv.type_ref)
@@ -1551,11 +1565,11 @@ class AArch64MacOSCodegen(BaseCodegen):
                 self.gen_aggregate_into(mod, locals_map, stmt.init, "x8")
             elif lv.type_ref.is_slice():
                 self.gen_expr(mod, locals_map, stmt.init)
-                self.emit(f"    str x0, [x29, #-{lv.offset}]")
-                self.emit(f"    str x1, [x29, #-{lv.offset - 8}]")
+                self.emit_str_fp("x0", lv.offset)
+                self.emit_str_fp("x1", lv.offset - 8)
             else:
                 self.gen_expr(mod, locals_map, stmt.init)
-                self.emit(f"    str x0, [x29, #-{lv.offset}]")
+                self.emit_str_fp("x0", lv.offset)
             return
 
         if isinstance(stmt, AssignStmt):
@@ -1566,11 +1580,11 @@ class AArch64MacOSCodegen(BaseCodegen):
                     self.gen_aggregate_into(mod, locals_map, stmt.value, "x8")
                 elif lv.type_ref.is_slice():
                     self.gen_expr(mod, locals_map, stmt.value)
-                    self.emit(f"    str x0, [x29, #-{lv.offset}]")
-                    self.emit(f"    str x1, [x29, #-{lv.offset - 8}]")
+                    self.emit_str_fp("x0", lv.offset)
+                    self.emit_str_fp("x1", lv.offset - 8)
                 else:
                     self.gen_expr(mod, locals_map, stmt.value)
-                    self.emit(f"    str x0, [x29, #-{lv.offset}]")
+                    self.emit_str_fp("x0", lv.offset)
                 return
             gsym = None
             if stmt.name in mod.globals:
@@ -1595,7 +1609,7 @@ class AArch64MacOSCodegen(BaseCodegen):
             foff, fdecl = self.field_layout(owner_mod, tdecl, stmt.field_name)
             self.gen_expr(mod, locals_map, stmt.value)
             if lv.is_self_ptr:
-                self.emit(f"    ldr x14, [x29, #-{lv.offset}]")
+                self.emit_ldr_fp("x14", lv.offset)
             else:
                 self.emit(f"    sub x14, x29, #{lv.offset}")
             if fdecl.type_ref.is_slice():
@@ -1608,7 +1622,7 @@ class AArch64MacOSCodegen(BaseCodegen):
         if isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
                 if sret_offset is not None:
-                    self.emit(f"    ldr x8, [x29, #-{sret_offset}]")
+                    self.emit_ldr_fp("x8", sret_offset)
                     self.gen_aggregate_into(mod, locals_map, stmt.value, "x8")
                 else:
                     self.gen_expr(mod, locals_map, stmt.value)
@@ -1681,7 +1695,7 @@ class AArch64MacOSCodegen(BaseCodegen):
         for out_op in stmt.outputs:
             if out_op.mode == "inout":
                 lv = locals_map[out_op.var_name]
-                self.emit(f"    ldr x0, [x29, #-{lv.offset}]")
+                self.emit_ldr_fp("x0", lv.offset)
                 self.emit("    str x0, [sp, #-16]!")
                 pending_loads.append(out_op.reg)
 
@@ -1700,7 +1714,7 @@ class AArch64MacOSCodegen(BaseCodegen):
             if out_op.var_name not in locals_map:
                 raise NameError(f"{mod.abs_path}:{stmt.line}: Unknown asm output variable '{out_op.var_name}'")
             lv = locals_map[out_op.var_name]
-            self.emit(f"    str {out_op.reg}, [x29, #-{lv.offset}]")
+            self.emit_str_fp(out_op.reg, lv.offset)
         self.emit("    // --- end inline asm ---")
 
     def gen_call_expr(
@@ -1721,7 +1735,7 @@ class AArch64MacOSCodegen(BaseCodegen):
 
         if recv_lv is not None:
             if recv_lv.is_self_ptr:
-                self.emit(f"    ldr x0, [x29, #-{recv_lv.offset}]")
+                self.emit_ldr_fp("x0", recv_lv.offset)
             else:
                 self.emit(f"    sub x0, x29, #{recv_lv.offset}")
             self.emit("    str x0, [sp, #-16]!")
@@ -1741,7 +1755,7 @@ class AArch64MacOSCodegen(BaseCodegen):
                 if isinstance(arg, IdentExpr) and arg.name in locals_map:
                     alv = locals_map[arg.name]
                     if alv.is_self_ptr:
-                        self.emit(f"    ldr x0, [x29, #-{alv.offset}]")
+                        self.emit_ldr_fp("x0", alv.offset)
                     else:
                         self.emit(f"    sub x0, x29, #{alv.offset}")
                     self.emit("    str x0, [sp, #-16]!")
@@ -1783,10 +1797,10 @@ class AArch64MacOSCodegen(BaseCodegen):
             if expr.name in locals_map:
                 lv = locals_map[expr.name]
                 if lv.type_ref.is_slice():
-                    self.emit(f"    ldr x0, [x29, #-{lv.offset}]")
-                    self.emit(f"    ldr x1, [x29, #-{lv.offset - 8}]")
+                    self.emit_ldr_fp("x0", lv.offset)
+                    self.emit_ldr_fp("x1", lv.offset - 8)
                 else:
-                    self.emit(f"    ldr x0, [x29, #-{lv.offset}]")
+                    self.emit_ldr_fp("x0", lv.offset)
                 return
             if expr.name in mod.consts:
                 self.emit_mov_imm("x0", mod.consts[expr.name][0])
@@ -1836,7 +1850,7 @@ class AArch64MacOSCodegen(BaseCodegen):
                     tdecl, owner_mod = tres
                     foff, fdecl = self.field_layout(owner_mod, tdecl, expr.field_name)
                     if lv.is_self_ptr:
-                        self.emit(f"    ldr x14, [x29, #-{lv.offset}]")
+                        self.emit_ldr_fp("x14", lv.offset)
                     else:
                         self.emit(f"    sub x14, x29, #{lv.offset}")
                     if fdecl.type_ref.is_slice():
@@ -1964,6 +1978,20 @@ class X86_64LinuxCodegen(BaseCodegen):
             self.emit()
 
         return "\n".join(self.lines) + "\n"
+
+    def emit_ldr_fp(self, reg: str, offset: int) -> None:
+        if offset <= 255:
+            self.emit(f"    ldr {reg}, [x29, #-{offset}]")
+        else:
+            self.emit(f"    sub x13, x29, #{offset}")
+            self.emit(f"    ldr {reg}, [x13]")
+
+    def emit_str_fp(self, reg: str, offset: int) -> None:
+        if offset <= 255:
+            self.emit(f"    str {reg}, [x29, #-{offset}]")
+        else:
+            self.emit(f"    sub x13, x29, #{offset}")
+            self.emit(f"    str {reg}, [x13]")
 
     def emit_copy_mem(self, dst_reg: str, src_reg: str, size: int) -> None:
         for off in range(0, size, 8):
