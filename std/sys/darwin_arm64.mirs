@@ -1,15 +1,35 @@
 // std/sys/darwin_arm64.mirs
 // macOS (Darwin) ARM64 系统调用根模块
 // 零内置函数：所有系统调用均通过内联 asm volatile { "svc #0x80" } 实现
+// 约定：失败时自动将 Carry 标志对应的 errno 转为负数 (-errno)，与 Linux 保持一致
 
 export const SYS_EXIT: i64 = 1;
+export const SYS_FORK: i64 = 2;
 export const SYS_READ: i64 = 3;
 export const SYS_WRITE: i64 = 4;
 export const SYS_OPEN: i64 = 5;
 export const SYS_CLOSE: i64 = 6;
+export const SYS_WAIT4: i64 = 7;
+export const SYS_UNLINK: i64 = 10;
+export const SYS_CHDIR: i64 = 12;
+export const SYS_CHMOD: i64 = 15;
 export const SYS_GETPID: i64 = 20;
+export const SYS_GETUID: i64 = 24;
+export const SYS_ACCESS: i64 = 33;
+export const SYS_KILL: i64 = 37;
+export const SYS_GETPPID: i64 = 39;
+export const SYS_DUP: i64 = 41;
+export const SYS_PIPE: i64 = 42;
+export const SYS_EXECVE: i64 = 59;
 export const SYS_MUNMAP: i64 = 73;
+export const SYS_MPROTECT: i64 = 74;
+export const SYS_DUP2: i64 = 90;
+export const SYS_GETTIMEOFDAY: i64 = 116;
+export const SYS_RENAME: i64 = 128;
+export const SYS_MKDIR: i64 = 136;
+export const SYS_RMDIR: i64 = 137;
 export const SYS_MMAP: i64 = 197;
+export const SYS_LSEEK: i64 = 199;
 
 // mmap 权限与标志位 (macOS / Darwin)
 export const PROT_NONE: i64 = 0x00;
@@ -21,17 +41,26 @@ export const MAP_SHARED: i64 = 0x0001;
 export const MAP_PRIVATE: i64 = 0x0002;
 export const MAP_ANON: i64 = 0x1000;
 
-// open 标志位
+// open 标志位 (Darwin)
 export const O_RDONLY: i64 = 0x0000;
 export const O_WRONLY: i64 = 0x0001;
 export const O_RDWR: i64 = 0x0002;
+export const O_APPEND: i64 = 0x0008;
 export const O_CREAT: i64 = 0x0200;
 export const O_TRUNC: i64 = 0x0400;
+
+// lseek 基准位
+export const SEEK_SET: i64 = 0;
+export const SEEK_CUR: i64 = 1;
+export const SEEK_END: i64 = 2;
 
 export fn syscall0(num: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
         "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
         : out("x0") ret
         : in("x16") num
         : clobber("memory", "cc")
@@ -43,6 +72,9 @@ export fn syscall1(num: i64, a0: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
         "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
         : out("x0") ret
         : in("x16") num,
           in("x0") a0
@@ -55,6 +87,9 @@ export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
         "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
@@ -68,11 +103,32 @@ export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
         "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
           in("x1") a1,
           in("x2") a2
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
+        : out("x0") ret
+        : in("x16") num,
+          in("x0") a0,
+          in("x1") a1,
+          in("x2") a2,
+          in("x3") a3
         : clobber("memory", "cc")
     }
     return ret;
@@ -90,6 +146,9 @@ export fn syscall6(
     var ret: i64 = 0;
     asm volatile {
         "svc #0x80"
+        "b.cc 1f"
+        "neg x0, x0"
+        "1:"
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
@@ -103,6 +162,7 @@ export fn syscall6(
     return ret;
 }
 
+// --- 进程控制 ---
 export fn exit(code: i64) -> never {
     syscall1(SYS_EXIT, code);
 }
@@ -111,6 +171,31 @@ export fn getpid() -> i64 {
     return syscall0(SYS_GETPID);
 }
 
+export fn getppid() -> i64 {
+    return syscall0(SYS_GETPPID);
+}
+
+export fn getuid() -> i64 {
+    return syscall0(SYS_GETUID);
+}
+
+export fn fork() -> i64 {
+    return syscall0(SYS_FORK);
+}
+
+export fn wait4(pid: i64, status_ptr: i64, options: i64, rusage_ptr: i64) -> i64 {
+    return syscall4(SYS_WAIT4, pid, status_ptr, options, rusage_ptr);
+}
+
+export fn execve(path_cstr: i64, argv_ptr: i64, envp_ptr: i64) -> i64 {
+    return syscall3(SYS_EXECVE, path_cstr, argv_ptr, envp_ptr);
+}
+
+export fn kill(pid: i64, sig: i64) -> i64 {
+    return syscall2(SYS_KILL, pid, sig);
+}
+
+// --- 文件与目录 ---
 export fn read(fd: i64, buf: i64, len: i64) -> i64 {
     return syscall3(SYS_READ, fd, buf, len);
 }
@@ -127,10 +212,60 @@ export fn close(fd: i64) -> i64 {
     return syscall1(SYS_CLOSE, fd);
 }
 
+export fn lseek(fd: i64, offset: i64, whence: i64) -> i64 {
+    return syscall3(SYS_LSEEK, fd, offset, whence);
+}
+
+export fn unlink(path_cstr: i64) -> i64 {
+    return syscall1(SYS_UNLINK, path_cstr);
+}
+
+export fn mkdir(path_cstr: i64, mode: i64) -> i64 {
+    return syscall2(SYS_MKDIR, path_cstr, mode);
+}
+
+export fn rmdir(path_cstr: i64) -> i64 {
+    return syscall1(SYS_RMDIR, path_cstr);
+}
+
+export fn chdir(path_cstr: i64) -> i64 {
+    return syscall1(SYS_CHDIR, path_cstr);
+}
+
+export fn rename(old_cstr: i64, new_cstr: i64) -> i64 {
+    return syscall2(SYS_RENAME, old_cstr, new_cstr);
+}
+
+export fn access(path_cstr: i64, mode: i64) -> i64 {
+    return syscall2(SYS_ACCESS, path_cstr, mode);
+}
+
+export fn chmod(path_cstr: i64, mode: i64) -> i64 {
+    return syscall2(SYS_CHMOD, path_cstr, mode);
+}
+
+export fn dup(fd: i64) -> i64 {
+    return syscall1(SYS_DUP, fd);
+}
+
+export fn dup2(old_fd: i64, new_fd: i64) -> i64 {
+    return syscall2(SYS_DUP2, old_fd, new_fd);
+}
+
+// --- 内存映射 ---
 export fn mmap(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64 {
     return syscall6(SYS_MMAP, addr, len, prot, flags, fd, offset);
 }
 
 export fn munmap(addr: i64, len: i64) -> i64 {
     return syscall2(SYS_MUNMAP, addr, len);
+}
+
+export fn mprotect(addr: i64, len: i64, prot: i64) -> i64 {
+    return syscall3(SYS_MPROTECT, addr, len, prot);
+}
+
+// --- 时间 ---
+export fn gettimeofday(tv_ptr: i64, tz_ptr: i64) -> i64 {
+    return syscall2(SYS_GETTIMEOFDAY, tv_ptr, tz_ptr);
 }
