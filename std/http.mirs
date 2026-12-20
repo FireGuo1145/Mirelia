@@ -1,14 +1,14 @@
 // std/http.mirs
 // Mirelia HTTP/1.1 协议标准库：HttpServer / HttpClient / HttpRequest / HttpResponse
-// 零内置函数、零 libc，建立在 std/net (TCP) 与 std/str (StringBuilder) 之上
+// 全部采用 Go 风格双返回值 (T, Error) 错误处理
 
 import { TcpListener, TcpStream } from "std/net";
 import { load_u8 } from "std/cpu";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 import { StringBuilder, raw_eq } from "std/str";
+import { Error, ERR_HTTP } from "std/err";
 import { close } from "std/sys/darwin_arm64";
 
-// 查找 "\r\n\r\n" 头尾分隔符，返回 body 起始偏移，未找到返回 -1
 fn find_body_offset(buf: i64, len: i64) -> i64 {
     var i: i64 = 0;
     while i + 3 < len {
@@ -19,10 +19,6 @@ fn find_body_offset(buf: i64, len: i64) -> i64 {
     }
     return -1;
 }
-
-// =============================================================================
-// HttpRequest: HTTP 请求解析
-// =============================================================================
 
 export class HttpRequest {
     raw_buf: i64,
@@ -35,7 +31,6 @@ export class HttpRequest {
     body_len: i64,
 
     static fn parse(buf: i64, len: i64) -> HttpRequest {
-        // 解析请求行: "<METHOD> <PATH> HTTP/1.1\r\n"
         var i: i64 = 0;
         while i < len && load_u8(buf + i) != ' ' {
             i = i + 1;
@@ -90,10 +85,6 @@ export class HttpRequest {
     }
 }
 
-// =============================================================================
-// HttpResponse: 服务端响应构造发送 & 客户端响应解析
-// =============================================================================
-
 export class HttpResponse {
     status: i64,
     raw_buf: i64,
@@ -101,7 +92,7 @@ export class HttpResponse {
     body_ptr: i64,
     body_len: i64,
 
-    static fn send_bytes(client_fd: i64, status: i64, is_json: i64, body_ptr: i64, body_len: i64) -> i64 {
+    static fn send_bytes(client_fd: i64, status: i64, is_json: i64, body_ptr: i64, body_len: i64) -> (i64, Error) {
         var sb: StringBuilder = StringBuilder.create();
         sb.append("HTTP/1.1 ");
         sb.append_i64(status);
@@ -124,29 +115,28 @@ export class HttpResponse {
             sb.append_raw(body_ptr, body_len);
         }
         var stream: TcpStream = TcpStream.from_fd(client_fd);
-        let n: i64 = stream.write_raw(sb.buf, sb.len);
+        let (n, err): (i64, Error) = stream.write_raw(sb.buf, sb.len);
         sb.destroy();
-        return n;
+        return (n, err);
     }
 
-    static fn ok(client_fd: i64, body: []u8) -> i64 {
+    static fn ok(client_fd: i64, body: []u8) -> (i64, Error) {
         return HttpResponse.send_bytes(client_fd, 200, 0, body.ptr as i64, body.len as i64);
     }
 
-    static fn ok_json(client_fd: i64, body: []u8) -> i64 {
+    static fn ok_json(client_fd: i64, body: []u8) -> (i64, Error) {
         return HttpResponse.send_bytes(client_fd, 200, 1, body.ptr as i64, body.len as i64);
     }
 
-    static fn ok_json_raw(client_fd: i64, body_ptr: i64, body_len: i64) -> i64 {
+    static fn ok_json_raw(client_fd: i64, body_ptr: i64, body_len: i64) -> (i64, Error) {
         return HttpResponse.send_bytes(client_fd, 200, 1, body_ptr, body_len);
     }
 
-    static fn not_found(client_fd: i64, body: []u8) -> i64 {
+    static fn not_found(client_fd: i64, body: []u8) -> (i64, Error) {
         return HttpResponse.send_bytes(client_fd, 404, 0, body.ptr as i64, body.len as i64);
     }
 
     static fn parse(buf: i64, len: i64) -> HttpResponse {
-        // 解析状态行: "HTTP/1.1 200 OK\r\n"
         var i: i64 = 0;
         while i < len && load_u8(buf + i) != ' ' {
             i = i + 1;
@@ -194,42 +184,54 @@ export class HttpResponse {
     }
 }
 
-// =============================================================================
-// HttpServer: 基于 TcpListener 的 HTTP/1.1 服务端
-// =============================================================================
-
 export class HttpServer {
     listener_fd: i64,
     port: i64,
 
-    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> HttpServer {
-        let ln: TcpListener = TcpListener.bind(a, b, c, d, port);
-        return HttpServer { listener_fd: ln.fd, port: port };
+    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> (HttpServer, Error) {
+        let (ln, err): (TcpListener, Error) = TcpListener.bind(a, b, c, d, port);
+        if err.is_err() {
+            return (HttpServer { listener_fd: -1, port: port }, err);
+        }
+        return (HttpServer { listener_fd: ln.fd, port: port }, Error.ok());
     }
 
     fn is_valid(self) -> bool {
         return self.listener_fd >= 0;
     }
 
-    fn accept_fd(self) -> i64 {
+    fn accept_fd(self) -> (i64, Error) {
         var ln: TcpListener = TcpListener { fd: self.listener_fd, port: self.port };
-        let stream: TcpStream = ln.accept();
-        return stream.fd;
+        let (stream, err): (TcpStream, Error) = ln.accept();
+        if err.is_err() {
+            return (-1, err);
+        }
+        return (stream.fd, Error.ok());
     }
 
-    fn read_request(self, client_fd: i64) -> HttpRequest {
+    fn read_request(self, client_fd: i64) -> (HttpRequest, Error) {
         let buf: i64 = alloc_pages(PAGE_SIZE);
         var stream: TcpStream = TcpStream.from_fd(client_fd);
-        let n: i64 = stream.read(buf, PAGE_SIZE);
-        if n <= 0 {
-            return HttpRequest {
-                raw_buf: buf, raw_len: 0,
+        let (n, err): (i64, Error) = stream.read(buf, PAGE_SIZE);
+        if err.is_err() {
+            free_pages(buf, PAGE_SIZE);
+            return (HttpRequest {
+                raw_buf: 0, raw_len: 0,
                 method_ptr: 0, method_len: 0,
                 path_ptr: 0, path_len: 0,
                 body_ptr: 0, body_len: 0
-            };
+            }, err);
         }
-        return HttpRequest.parse(buf, n);
+        if n == 0 {
+            free_pages(buf, PAGE_SIZE);
+            return (HttpRequest {
+                raw_buf: 0, raw_len: 0,
+                method_ptr: 0, method_len: 0,
+                path_ptr: 0, path_len: 0,
+                body_ptr: 0, body_len: 0
+            }, Error.new(ERR_HTTP, "empty HTTP request"));
+        }
+        return (HttpRequest.parse(buf, n), Error.ok());
     }
 
     fn close(self) -> i64 {
@@ -242,10 +244,6 @@ export class HttpServer {
     }
 }
 
-// =============================================================================
-// HttpClient: 基于 TcpStream 的 HTTP/1.1 客户端 (GET / POST)
-// =============================================================================
-
 export class HttpClient {
     host_a: i64,
     host_b: i64,
@@ -257,10 +255,10 @@ export class HttpClient {
         return HttpClient { host_a: a, host_b: b, host_c: c, host_d: d, port: port };
     }
 
-    fn send_req(self, method: []u8, path: []u8, body: []u8) -> HttpResponse {
-        var stream: TcpStream = TcpStream.connect(self.host_a, self.host_b, self.host_c, self.host_d, self.port);
-        if !stream.is_valid() {
-            return HttpResponse { status: -1, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 };
+    fn send_req(self, method: []u8, path: []u8, body: []u8) -> (HttpResponse, Error) {
+        var (stream, cerr): (TcpStream, Error) = TcpStream.connect(self.host_a, self.host_b, self.host_c, self.host_d, self.port);
+        if cerr.is_err() {
+            return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, cerr);
         }
 
         var sb: StringBuilder = StringBuilder.create();
@@ -280,27 +278,36 @@ export class HttpClient {
             sb.append(body);
         }
 
-        stream.write_raw(sb.buf, sb.len);
+        let (_, werr): (i64, Error) = stream.write_raw(sb.buf, sb.len);
         sb.destroy();
+        if werr.is_err() {
+            stream.close();
+            return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, werr);
+        }
 
         let rbuf: i64 = alloc_pages(PAGE_SIZE);
         var total: i64 = 0;
         while total < PAGE_SIZE {
-            let n: i64 = stream.read(rbuf + total, PAGE_SIZE - total);
-            if n <= 0 {
+            let (n, rerr): (i64, Error) = stream.read(rbuf + total, PAGE_SIZE - total);
+            if rerr.is_err() {
+                stream.close();
+                free_pages(rbuf, PAGE_SIZE);
+                return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, rerr);
+            }
+            if n == 0 {
                 break;
             }
             total = total + n;
         }
         stream.close();
-        return HttpResponse.parse(rbuf, total);
+        return (HttpResponse.parse(rbuf, total), Error.ok());
     }
 
-    fn get(self, path: []u8) -> HttpResponse {
+    fn get(self, path: []u8) -> (HttpResponse, Error) {
         return self.send_req("GET", path, "");
     }
 
-    fn post(self, path: []u8, body: []u8) -> HttpResponse {
+    fn post(self, path: []u8, body: []u8) -> (HttpResponse, Error) {
         return self.send_req("POST", path, body);
     }
 }

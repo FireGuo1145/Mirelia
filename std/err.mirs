@@ -1,0 +1,36 @@
+// std/err.mirs
+// Mirelia 标准错误值结构体（Go 风格双返回值错误处理，零堆分配、零异常开销）
+
+export const ERR_OK: i64 = 0;
+export const ERR_IO: i64 = 1;
+export const ERR_NET: i64 = 2;
+export const ERR_HTTP: i64 = 3;
+export const ERR_INVALID: i64 = 4;
+
+export struct Error {
+    code: i64,
+    msg: []u8,
+
+    static fn ok() -> Error {
+        return Error { code: 0, msg: "" };
+    }
+
+    static fn new(code: i64, msg: []u8) -> Error {
+        return Error { code: code, msg: msg };
+    }
+
+    static fn from_errno(rc: i64, msg: []u8) -> Error {
+        if rc >= 0 {
+            return Error.ok();
+        }
+        return Error { code: -rc, msg: msg };
+    }
+
+    fn is_ok(self) -> bool {
+        return self.code == 0;
+    }
+
+    fn is_err(self) -> bool {
+        return self.code != 0;
+    }
+}

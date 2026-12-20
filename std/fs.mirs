@@ -1,5 +1,5 @@
 // std/fs.mirs
-// 文件系统读写类抽象（纯系统调用实现，零内置函数）
+// 文件系统读写类抽象（Go 风格双返回值 (T, Error)，纯系统调用实现）
 
 import {
     open, close, read, write, lseek, unlink, access,
@@ -7,6 +7,7 @@ import {
     SEEK_SET, SEEK_END
 } from "std/sys/darwin_arm64";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { Error, ERR_IO } from "std/err";
 
 export struct ReadResult {
     buf: i64,
@@ -19,53 +20,65 @@ export class Fs {
         return access(path_cstr, 0) == 0;
     }
 
-    static fn remove_cstr(path_cstr: i64) -> i64 {
-        return unlink(path_cstr);
+    static fn remove_cstr(path_cstr: i64) -> (i64, Error) {
+        let rc: i64 = unlink(path_cstr);
+        if rc < 0 {
+            return (rc, Error.from_errno(rc, "Fs.remove_cstr failed"));
+        }
+        return (0, Error.ok());
     }
 
-    static fn read_all_cstr(path_cstr: i64) -> ReadResult {
+    static fn read_all_cstr(path_cstr: i64) -> (ReadResult, Error) {
         let fd: i64 = open(path_cstr, O_RDONLY, 0);
         if fd < 0 {
-            return ReadResult { buf: 0, len: -1, cap: 0 };
+            return (ReadResult { buf: 0, len: 0, cap: 0 }, Error.from_errno(fd, "Fs.open(read) failed"));
         }
         let size: i64 = lseek(fd, 0, SEEK_END);
         lseek(fd, 0, SEEK_SET);
         if size <= 0 {
             close(fd);
             let empty_buf: i64 = alloc_pages(PAGE_SIZE);
-            return ReadResult { buf: empty_buf, len: 0, cap: PAGE_SIZE };
+            return (ReadResult { buf: empty_buf, len: 0, cap: PAGE_SIZE }, Error.ok());
         }
         let cap: i64 = ((size + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
         let buf: i64 = alloc_pages(cap);
         var total: i64 = 0;
         while total < size {
             let n: i64 = read(fd, buf + total, size - total);
-            if n <= 0 {
+            if n < 0 {
+                close(fd);
+                free_pages(buf, cap);
+                return (ReadResult { buf: 0, len: 0, cap: 0 }, Error.from_errno(n, "Fs.read failed"));
+            }
+            if n == 0 {
                 break;
             }
             total = total + n;
         }
         close(fd);
-        return ReadResult { buf: buf, len: total, cap: cap };
+        return (ReadResult { buf: buf, len: total, cap: cap }, Error.ok());
     }
 
-    static fn write_all_cstr(path_cstr: i64, buf: i64, len: i64) -> i64 {
+    static fn write_all_cstr(path_cstr: i64, buf: i64, len: i64) -> (i64, Error) {
         let flags: i64 = O_WRONLY | O_CREAT | O_TRUNC;
         let fd: i64 = open(path_cstr, flags, 420); // 0644
         if fd < 0 {
-            return fd;
+            return (0, Error.from_errno(fd, "Fs.open(write) failed"));
         }
         var total: i64 = 0;
         while total < len {
             let n: i64 = write(fd, buf + total, len - total);
             if n <= 0 {
                 close(fd);
-                return -1;
+                if n < 0 {
+                    return (total, Error.from_errno(n, "Fs.write failed"));
+                }
+                return (total, Error.new(ERR_IO, "Fs.write short write"));
             }
             total = total + n;
         }
         close(fd);
-        return total;
+        return (total, Error.ok());
     }
 
     static fn free_read_result(res: ReadResult) -> void {

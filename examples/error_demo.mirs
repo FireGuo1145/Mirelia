@@ -1,0 +1,55 @@
+// examples/error_demo.mirs
+// 演示 Mirelia 的 Go 风格双返回值 (T, Error) 错误处理机制（含 _ 忽略符与 Fs 真实错误捕获）
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Error, ERR_INVALID } from "std/err";
+import { Fs, ReadResult } from "std/fs";
+import { StringBuilder } from "std/str";
+
+fn safe_divide(a: i64, b: i64) -> (i64, Error) {
+    if b == 0 {
+        return (0, Error.new(ERR_INVALID, "division by zero"));
+    }
+    return (a / b, Error.ok());
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia Dual-Return (T, Error) Demo ===");
+
+    // 1. 正常双返回值
+    let (q, err1): (i64, Error) = safe_divide(84, 2);
+    if err1.is_err() {
+        rt.panic("unexpected error in safe_divide(84, 2)");
+    }
+    out.write("84 / 2 = ");
+    out.writeln_i64(q);
+
+    // 2. 错误双返回值
+    let (_, err2): (i64, Error) = safe_divide(10, 0);
+    if !err2.is_err() {
+        rt.panic("expected division by zero error");
+    }
+    out.write("Caught expected error: code=");
+    out.write_i64(err2.code);
+    out.write(", msg=");
+    out.writeln(err2.msg);
+
+    // 3. 标准库 Fs 真实系统调用错误返回
+    var missing: StringBuilder = StringBuilder.create();
+    missing.append("/nonexistent_mirelia_file_12345.mirs");
+    let (_, ferr): (ReadResult, Error) = Fs.read_all_cstr(missing.to_cstr());
+    missing.destroy();
+    if !ferr.is_err() {
+        rt.panic("expected ENOENT error");
+    }
+    out.write("Fs error caught: errno=");
+    out.write_i64(ferr.code);
+    out.write(", msg=");
+    out.writeln(ferr.msg);
+
+    out.writeln("=== Dual-Return Error Handling PASSED! ===");
+    return 0;
+}

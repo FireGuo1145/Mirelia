@@ -6,6 +6,7 @@ import * as rt from "std/rt";
 import { File } from "std/io";
 import { Args } from "std/env";
 import { Fs, ReadResult } from "std/fs";
+import { Error } from "std/err";
 import { Vec } from "std/vec";
 import { StringBuilder, raw_eq, cstr_len } from "std/str";
 import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
@@ -175,6 +176,7 @@ var g_pos: i64 = 0;
 var g_lbl_seq: i64 = 0;
 var g_cur_ret_lbl: i64 = 0;
 var g_cur_sret_off: i64 = -1;
+var g_cur_ret_tid: i64 = 0;
 
 // 汇编输出缓冲 (使用直接页缓冲指针，避免传参)
 var g_asm_buf: i64 = 0;
@@ -726,7 +728,44 @@ fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_l
     return out_p;
 }
 
+fn make_tuple_type(t1: i64, t2: i64) -> i64 {
+    let tid: i64 = g_type_count;
+    g_type_count = g_type_count + 1;
+    arr_set(g_type_mod, tid, -1);
+    arr_set(g_type_nptr, tid, 0);
+    arr_set(g_type_nlen, tid, 0);
+    arr_set(g_type_exp, tid, 1);
+
+    let fstart: i64 = g_field_count;
+    let s1: i64 = type_size_of(t1);
+    let s2: i64 = type_size_of(t2);
+
+    arr_set(g_field_nptr, g_field_count, "_0".ptr as i64);
+    arr_set(g_field_nlen, g_field_count, 2);
+    arr_set(g_field_tid, g_field_count, t1);
+    arr_set(g_field_off, g_field_count, 0);
+    g_field_count = g_field_count + 1;
+
+    arr_set(g_field_nptr, g_field_count, "_1".ptr as i64);
+    arr_set(g_field_nlen, g_field_count, 2);
+    arr_set(g_field_tid, g_field_count, t2);
+    arr_set(g_field_off, g_field_count, s1);
+    g_field_count = g_field_count + 1;
+
+    arr_set(g_type_size, tid, s1 + s2);
+    arr_set(g_type_fstart, tid, fstart);
+    arr_set(g_type_fcount, tid, 2);
+    return 100 + tid;
+}
+
 fn parse_type_ref(mod_id: i64) -> i64 {
+    if accept(tk.TK_LPAREN) {
+        let t1: i64 = parse_type_ref(mod_id);
+        expect(tk.TK_COMMA);
+        let t2: i64 = parse_type_ref(mod_id);
+        expect(tk.TK_RPAREN);
+        return make_tuple_type(t1, t2);
+    }
     if accept(tk.TK_LBRACKET) {
         if accept(tk.TK_STAR) {
             expect(tk.TK_RBRACKET);
@@ -942,10 +981,12 @@ fn load_module(path_cstr: i64) -> i64 {
         return existing;
     }
 
-    let rr: ReadResult = Fs.read_all_cstr(path_cstr);
-    if rr.len < 0 {
+    let (rr, rerr): (ReadResult, Error) = Fs.read_all_cstr(path_cstr);
+    if rerr.is_err() {
         let err: File = File.stderr();
-        err.write("[mireliac] Cannot open file: ");
+        err.write("[mireliac] ");
+        err.write(rerr.msg);
+        err.write(": ");
         err.write_raw(path_cstr, plen);
         err.writeln("");
         rt.exit(1);
@@ -1244,14 +1285,37 @@ fn prescan_locals(mod_id: i64, start_tok: i64, start_off: i64) -> i64 {
             g_pos = g_pos + 1;
         } else if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
             g_pos = g_pos + 1;
-            let np: i64 = cur_ptr();
-            let nl: i64 = cur_len();
-            expect(tk.TK_IDENT);
-            expect(tk.TK_COLON);
-            let tid: i64 = parse_type_ref(mod_id);
-            let sz: i64 = type_size_of(tid);
-            off = off + sz;
-            add_local(np, nl, tid, off, sz, 0);
+            if accept(tk.TK_LPAREN) {
+                let np1: i64 = cur_ptr();
+                let nl1: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                expect(tk.TK_COMMA);
+                let np2: i64 = cur_ptr();
+                let nl2: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                expect(tk.TK_RPAREN);
+                expect(tk.TK_COLON);
+                expect(tk.TK_LPAREN);
+                let t1: i64 = parse_type_ref(mod_id);
+                expect(tk.TK_COMMA);
+                let t2: i64 = parse_type_ref(mod_id);
+                expect(tk.TK_RPAREN);
+                let s1: i64 = type_size_of(t1);
+                let s2: i64 = type_size_of(t2);
+                off = off + s1 + s2;
+                // Place first variable at lowest addr [fp - off], second at [fp - (off - s1)]
+                add_local(np1, nl1, t1, off, s1, 0);
+                add_local(np2, nl2, t2, off - s1, s2, 0);
+            } else {
+                let np: i64 = cur_ptr();
+                let nl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                expect(tk.TK_COLON);
+                let tid: i64 = parse_type_ref(mod_id);
+                let sz: i64 = type_size_of(tid);
+                off = off + sz;
+                add_local(np, nl, tid, off, sz, 0);
+            }
         } else {
             g_pos = g_pos + 1;
         }
@@ -1348,7 +1412,51 @@ fn gen_call_args_and_bl(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
 }
 
 // Evaluate aggregate expression directly into memory pointed by x8
-fn gen_agg_into_x8() -> void {
+fn gen_agg_into_x8(expected_tid: i64) -> void {
+    // Case 0: Tuple literal (e1, e2)
+    if accept(tk.TK_LPAREN) {
+        let tid: i64 = expected_tid - 100;
+        let fstart: i64 = arr_get(g_type_fstart, tid);
+        let t0: i64 = arr_get(g_field_tid, fstart);
+        let t1: i64 = arr_get(g_field_tid, fstart + 1);
+        let off1: i64 = arr_get(g_field_off, fstart + 1);
+
+        emit_line("    str x8, [sp, #-16]!");
+        if t0 >= 100 {
+            emit_line("    ldr x8, [sp]");
+            gen_agg_into_x8(t0);
+        } else if t0 == 1 {
+            gen_expr();
+            emit_line("    ldr x14, [sp]");
+            emit_line("    str x0, [x14, #0]");
+            emit_line("    str x1, [x14, #8]");
+        } else {
+            gen_expr();
+            emit_line("    ldr x14, [sp]");
+            emit_line("    str x0, [x14, #0]");
+        }
+        expect(tk.TK_COMMA);
+        if t1 >= 100 {
+            emit_line("    ldr x8, [sp]");
+            emit_s("    add x8, x8, #");
+            emit_i64(off1);
+            emit_nl();
+            gen_agg_into_x8(t1);
+        } else if t1 == 1 {
+            gen_expr();
+            emit_line("    ldr x14, [sp]");
+            emit_s("    str x0, [x14, #"); emit_i64(off1); emit_line("]");
+            emit_s("    str x1, [x14, #"); emit_i64(off1 + 8); emit_line("]");
+        } else {
+            gen_expr();
+            emit_line("    ldr x14, [sp]");
+            emit_s("    str x0, [x14, #"); emit_i64(off1); emit_line("]");
+        }
+        expect(tk.TK_RPAREN);
+        emit_line("    ldr x8, [sp], #16");
+        return;
+    }
+
     let p1: i64 = cur_ptr();
     let l1: i64 = cur_len();
 
@@ -1953,9 +2061,40 @@ fn gen_block() -> void {
 }
 
 fn gen_stmt() -> void {
-    // let / var declaration
+    // let / var declaration (supports single var or tuple destructuring: let (a, b): (T1, T2) = expr;)
     if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
         g_pos = g_pos + 1;
+        if accept(tk.TK_LPAREN) {
+            let np1: i64 = cur_ptr();
+            let nl1: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COMMA);
+            let np2: i64 = cur_ptr();
+            let nl2: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_RPAREN);
+            expect(tk.TK_COLON);
+            let tup_tid: i64 = parse_type_ref(g_cur_mod);
+            expect(tk.TK_EQ);
+            // Both locals were allocated contiguously: [fp - loff1] = first (size s1), [fp - (loff1 - s1)] = second
+            let tid_t: i64 = tup_tid - 100;
+            let fstart_t: i64 = arr_get(g_type_fstart, tid_t);
+            let s1_t: i64 = type_size_of(arr_get(g_field_tid, fstart_t));
+            var loff1: i64 = 0;
+            if !raw_eq(np1, nl1, "_".ptr as i64, 1) {
+                let li1: i64 = find_local(np1, nl1);
+                loff1 = arr_get(g_loc_off, li1);
+            } else {
+                let li2: i64 = find_local(np2, nl2);
+                loff1 = arr_get(g_loc_off, li2) + s1_t;
+            }
+            emit_s("    sub x8, x29, #");
+            emit_i64(loff1);
+            emit_nl();
+            gen_agg_into_x8(tup_tid);
+            expect(tk.TK_SEMI);
+            return;
+        }
         let np: i64 = cur_ptr();
         let nl: i64 = cur_len();
         expect(tk.TK_IDENT);
@@ -1968,7 +2107,7 @@ fn gen_stmt() -> void {
             emit_s("    sub x8, x29, #");
             emit_i64(loff);
             emit_nl();
-            gen_agg_into_x8();
+            gen_agg_into_x8(tid);
         } else if tid == 1 {
             gen_expr();
             emit_str_fp("x0", loff);
@@ -1986,7 +2125,7 @@ fn gen_stmt() -> void {
         if !accept(tk.TK_SEMI) {
             if g_cur_sret_off >= 0 {
                 emit_ldr_fp("x8", g_cur_sret_off);
-                gen_agg_into_x8();
+                gen_agg_into_x8(g_cur_ret_tid);
             } else {
                 gen_expr();
             }
@@ -2120,7 +2259,7 @@ fn gen_stmt() -> void {
                 emit_s("    sub x8, x29, #");
                 emit_i64(loff);
                 emit_nl();
-                gen_agg_into_x8();
+                gen_agg_into_x8(ltid);
             } else if ltid == 1 {
                 gen_expr();
                 emit_str_fp("x0", loff);
@@ -2207,6 +2346,7 @@ fn gen_all_functions() -> void {
         g_loc_count = 0;
         var off: i64 = 0;
         let rtid: i64 = arr_get(g_fn_ret_tid, fi);
+        g_cur_ret_tid = rtid;
         if rtid >= 100 {
             off = off + 8;
             g_cur_sret_off = off;
@@ -2564,7 +2704,56 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
     expect(tk.TK_RBRACE);
 }
 
-fn ll_gen_agg_into(dst_kind: i64, dst_id: i64) -> void {
+fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
+    // Tuple literal (e1, e2)
+    if accept(tk.TK_LPAREN) {
+        let tid: i64 = expected_tid - 100;
+        let fstart: i64 = arr_get(g_type_fstart, tid);
+        let t0: i64 = arr_get(g_field_tid, fstart);
+        let t1: i64 = arr_get(g_field_tid, fstart + 1);
+        let off1: i64 = arr_get(g_field_off, fstart + 1);
+
+        let p0: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(p0); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_line(", i64 0");
+
+        if t0 >= 100 {
+            ll_gen_agg_into(3, p0, t0);
+        } else {
+            let v0: i64 = ll_gen_expr();
+            if t0 == 1 {
+                emit_s("  store { i64, i64 } "); ll_emit_tmp(v0); emit_s(", ptr "); ll_emit_tmp(p0); emit_line(", align 8");
+            } else {
+                emit_s("  store i64 "); ll_emit_tmp(v0); emit_s(", ptr "); ll_emit_tmp(p0); emit_line(", align 8");
+            }
+        }
+
+        expect(tk.TK_COMMA);
+
+        let p1: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(p1); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_s(", i64 "); emit_i64(off1); emit_nl();
+
+        if t1 >= 100 {
+            ll_gen_agg_into(3, p1, t1);
+        } else {
+            let v1: i64 = ll_gen_expr();
+            if t1 == 1 {
+                emit_s("  store { i64, i64 } "); ll_emit_tmp(v1); emit_s(", ptr "); ll_emit_tmp(p1); emit_line(", align 8");
+            } else {
+                emit_s("  store i64 "); ll_emit_tmp(v1); emit_s(", ptr "); ll_emit_tmp(p1); emit_line(", align 8");
+            }
+        }
+        expect(tk.TK_RPAREN);
+        return;
+    }
+
     let p1: i64 = cur_ptr();
     let l1: i64 = cur_len();
     g_pos = g_pos + 1;
@@ -3102,6 +3291,66 @@ fn ll_gen_block() -> void {
 fn ll_gen_stmt() -> void {
     if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
         g_pos = g_pos + 1;
+        if accept(tk.TK_LPAREN) {
+            let np1: i64 = cur_ptr();
+            let nl1: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COMMA);
+            let np2: i64 = cur_ptr();
+            let nl2: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_RPAREN);
+            expect(tk.TK_COLON);
+            let tup_tid: i64 = parse_type_ref(g_cur_mod);
+            expect(tk.TK_EQ);
+
+            let tid: i64 = tup_tid - 100;
+            let tsz: i64 = arr_get(g_type_size, tid);
+            let fstart: i64 = arr_get(g_type_fstart, tid);
+            let t0: i64 = arr_get(g_field_tid, fstart);
+            let t1: i64 = arr_get(g_field_tid, fstart + 1);
+            let off1: i64 = arr_get(g_field_off, fstart + 1);
+
+            let tmp_tup: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(tmp_tup); emit_s(" = alloca ["); emit_i64(tsz); emit_line(" x i8], align 8");
+            ll_gen_agg_into(3, tmp_tup, tup_tid);
+
+            let li1: i64 = find_local(np1, nl1);
+            let li2: i64 = find_local(np2, nl2);
+
+            if !raw_eq(np1, nl1, "_".ptr as i64, 1) {
+                if t0 >= 100 {
+                    ll_emit_copy_bytes(2, li1, 0, tmp_tup, type_size_of(t0));
+                } else if t0 == 1 {
+                    let v0: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(v0); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(tmp_tup); emit_line(", align 8");
+                    emit_s("  store { i64, i64 } "); ll_emit_tmp(v0); emit_s(", ptr %v_"); emit_i64(li1); emit_line(", align 8");
+                } else {
+                    let v0: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(v0); emit_s(" = load i64, ptr "); ll_emit_tmp(tmp_tup); emit_line(", align 8");
+                    emit_s("  store i64 "); ll_emit_tmp(v0); emit_s(", ptr %v_"); emit_i64(li1); emit_line(", align 8");
+                }
+            }
+
+            if !raw_eq(np2, nl2, "_".ptr as i64, 1) {
+                let p1: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(p1); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(tmp_tup); emit_s(", i64 "); emit_i64(off1); emit_nl();
+                if t1 >= 100 {
+                    ll_emit_copy_bytes(2, li2, 0, p1, type_size_of(t1));
+                } else if t1 == 1 {
+                    let v1: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(v1); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(p1); emit_line(", align 8");
+                    emit_s("  store { i64, i64 } "); ll_emit_tmp(v1); emit_s(", ptr %v_"); emit_i64(li2); emit_line(", align 8");
+                } else {
+                    let v1: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(v1); emit_s(" = load i64, ptr "); ll_emit_tmp(p1); emit_line(", align 8");
+                    emit_s("  store i64 "); ll_emit_tmp(v1); emit_s(", ptr %v_"); emit_i64(li2); emit_line(", align 8");
+                }
+            }
+
+            expect(tk.TK_SEMI);
+            return;
+        }
         let np: i64 = cur_ptr();
         let nl: i64 = cur_len();
         expect(tk.TK_IDENT);
@@ -3110,7 +3359,7 @@ fn ll_gen_stmt() -> void {
         expect(tk.TK_EQ);
         let li: i64 = find_local(np, nl);
         if tid >= 100 {
-            ll_gen_agg_into(2, li);
+            ll_gen_agg_into(2, li, tid);
         } else {
             let v: i64 = ll_gen_expr();
             if tid == 1 {
@@ -3130,7 +3379,7 @@ fn ll_gen_stmt() -> void {
             else { emit_line("  ret i64 0"); }
         } else {
             if g_ll_has_sret == 1 {
-                ll_gen_agg_into(1, 0);
+                ll_gen_agg_into(1, 0, g_ll_cur_ret_tid);
                 emit_line("  ret void");
             } else {
                 let v: i64 = ll_gen_expr();
@@ -3257,7 +3506,7 @@ fn ll_gen_stmt() -> void {
         if li >= 0 {
             let ltid: i64 = arr_get(g_loc_tid, li);
             if ltid >= 100 {
-                ll_gen_agg_into(2, li);
+                ll_gen_agg_into(2, li, ltid);
             } else {
                 let v: i64 = ll_gen_expr();
                 if ltid == 1 {
@@ -3553,9 +3802,10 @@ fn main() -> i64 {
         gen_all_functions();
     }
 
-    let w: i64 = Fs.write_all_cstr(output_cstr, g_asm_buf, g_asm_len);
-    if w < 0 {
-        err.writeln("Error: failed to write output file");
+    let (_, werr): (i64, Error) = Fs.write_all_cstr(output_cstr, g_asm_buf, g_asm_len);
+    if werr.is_err() {
+        err.write("Error: ");
+        err.writeln(werr.msg);
         return 1;
     }
 

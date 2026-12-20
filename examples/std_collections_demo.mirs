@@ -5,6 +5,7 @@ import * as rt from "std/rt";
 import { File } from "std/io";
 import { Vec } from "std/vec";
 import { Fs, ReadResult } from "std/fs";
+import { Error } from "std/err";
 import { Args } from "std/env";
 import { StrMap } from "std/map";
 import { StringBuilder, raw_eq } from "std/str";
@@ -51,18 +52,21 @@ fn main() -> i64 {
     let path_cstr: i64 = path_sb.to_cstr();
 
     let content: []u8 = "Hello from Mirelia Fs class!\n";
-    let w: i64 = Fs.write_all_cstr(path_cstr, content.ptr as i64, content.len as i64);
-    if w != (content.len as i64) || !Fs.exists_cstr(path_cstr) {
+    let (w, werr): (i64, Error) = Fs.write_all_cstr(path_cstr, content.ptr as i64, content.len as i64);
+    if werr.is_err() || w != (content.len as i64) || !Fs.exists_cstr(path_cstr) {
         rt.panic("Fs.write_all_cstr failed");
     }
-    let rr: ReadResult = Fs.read_all_cstr(path_cstr);
-    if !raw_eq(rr.buf, rr.len, content.ptr as i64, content.len as i64) {
+    let (rr, rerr): (ReadResult, Error) = Fs.read_all_cstr(path_cstr);
+    if rerr.is_err() || !raw_eq(rr.buf, rr.len, content.ptr as i64, content.len as i64) {
         rt.panic("Fs.read_all_cstr mismatch");
     }
     out.write("Fs read back: ");
     out.write_raw(rr.buf, rr.len);
     Fs.free_read_result(rr);
-    Fs.remove_cstr(path_cstr);
+    let (_, rmerr): (i64, Error) = Fs.remove_cstr(path_cstr);
+    if rmerr.is_err() {
+        rt.panic("Fs.remove_cstr failed");
+    }
     path_sb.destroy();
 
     // 4. Args 命令行参数测试

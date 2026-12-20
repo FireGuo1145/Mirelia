@@ -1,20 +1,20 @@
 // examples/http_demo.mirs
-// 端到端验证 Mirelia HTTP/1.1 标准库 (std/http): HttpServer + HttpClient (GET 200 / POST / 404)
+// 端到端验证 Mirelia HTTP/1.1 标准库 (std/http) 与 Go 风格双返回值 (T, Error)
 
 import * as rt from "std/rt";
 import { File } from "std/io";
 import { HttpServer, HttpClient, HttpRequest, HttpResponse } from "std/http";
+import { Error } from "std/err";
 import { fork, wait4, close } from "std/sys/darwin_arm64";
 
 export(link_name = "mirelia_main")
 fn main() -> i64 {
     let out: File = File.stdout();
-    out.writeln("=== Mirelia std/http (HTTP/1.1) Demo ===");
+    out.writeln("=== Mirelia std/http (HTTP/1.1, Dual-Return) Demo ===");
 
-    var server: HttpServer = HttpServer.bind(127, 0, 0, 1, 19880);
-    if !server.is_valid() {
-        out.write("HttpServer.bind failed, err=");
-        out.writeln_i64(server.listener_fd);
+    var (server, berr): (HttpServer, Error) = HttpServer.bind(127, 0, 0, 1, 19880);
+    if berr.is_err() {
+        out.writeln(berr.msg);
         return 1;
     }
 
@@ -24,12 +24,12 @@ fn main() -> i64 {
     }
 
     if pid == 0 {
-        // 子进程：HTTP/1.1 客户端发起 3 次请求（GET /hello, POST /echo, GET /missing）
         server.close();
         var client: HttpClient = HttpClient.target(127, 0, 0, 1, 19880);
 
         // 1. GET /hello -> 200 OK
-        var r1: HttpResponse = client.get("/hello");
+        var (r1, e1): (HttpResponse, Error) = client.get("/hello");
+        if e1.is_err() { rt.panic("GET /hello network error"); }
         out.write("GET /hello -> status=");
         out.write_i64(r1.status);
         out.write(", body=");
@@ -40,8 +40,9 @@ fn main() -> i64 {
         }
         r1.destroy();
 
-        // 2. POST /echo -> 200 OK (echo body)
-        var r2: HttpResponse = client.post("/echo", "{\"lang\":\"Mirelia\"}");
+        // 2. POST /echo -> 200 OK
+        var (r2, e2): (HttpResponse, Error) = client.post("/echo", "{\"lang\":\"Mirelia\"}");
+        if e2.is_err() { rt.panic("POST /echo network error"); }
         out.write("POST /echo -> status=");
         out.write_i64(r2.status);
         out.write(", body=");
@@ -53,7 +54,8 @@ fn main() -> i64 {
         r2.destroy();
 
         // 3. GET /missing -> 404 Not Found
-        var r3: HttpResponse = client.get("/missing");
+        var (r3, e3): (HttpResponse, Error) = client.get("/missing");
+        if e3.is_err() { rt.panic("GET /missing network error"); }
         out.write("GET /missing -> status=");
         out.write_i64(r3.status);
         out.write(", body=");
@@ -67,20 +69,21 @@ fn main() -> i64 {
         rt.exit(0);
     }
 
-    // 父进程：HTTP/1.1 服务端处理 3 个连接请求
     var handled: i64 = 0;
     while handled < 3 {
-        let cfd: i64 = server.accept_fd();
-        if cfd < 0 {
-            rt.panic("accept_fd failed");
-        }
-        var req: HttpRequest = server.read_request(cfd);
+        let (cfd, aerr): (i64, Error) = server.accept_fd();
+        if aerr.is_err() { rt.panic("accept_fd failed"); }
+        var (req, rerr): (HttpRequest, Error) = server.read_request(cfd);
+        if rerr.is_err() { rt.panic("read_request failed"); }
         if req.method_is("GET") && req.path_is("/hello") {
-            HttpResponse.ok(cfd, "Hello from Mirelia HTTP/1.1 Server!");
+            let (_, e): (i64, Error) = HttpResponse.ok(cfd, "Hello from Mirelia HTTP/1.1 Server!");
+            if e.is_err() { rt.panic("send ok failed"); }
         } else if req.method_is("POST") && req.path_is("/echo") {
-            HttpResponse.ok_json_raw(cfd, req.body_ptr, req.body_len);
+            let (_, e): (i64, Error) = HttpResponse.ok_json_raw(cfd, req.body_ptr, req.body_len);
+            if e.is_err() { rt.panic("send json failed"); }
         } else {
-            HttpResponse.not_found(cfd, "Not Found");
+            let (_, e): (i64, Error) = HttpResponse.not_found(cfd, "Not Found");
+            if e.is_err() { rt.panic("send 404 failed"); }
         }
         req.destroy();
         close(cfd);
