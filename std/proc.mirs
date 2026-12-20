@@ -1,33 +1,17 @@
 // std/proc.mirs
-// 进程管理标准库：基于 fork / execve / wait4 纯汇编系统调用，返回 (exit_code, Error)
+// 跨平台进程管理标准库，返回 (exit_code, Error)
+// 底层由当前目标的 target/pal_proc 提供 (macOS/Linux: fork/execve/wait4, Windows: CreateProcessA)
 
-import { fork, execve, wait4, exit } from "std/sys/darwin_arm64";
-import { load_u64, store_u64 } from "std/cpu";
-import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { pal_spawn_wait } from "target/pal_proc";
 import { Error } from "std/err";
 
 export class Process {
     // 执行外部程序：argv_ptr 为以 0 结尾的 C 字符串指针数组
     static fn run_argv(path_cstr: i64, argv_ptr: i64) -> (i64, Error) {
-        let pid: i64 = fork();
-        if pid < 0 {
-            return (-1, Error.from_errno(pid, "Process.fork failed"));
+        let rc: i64 = pal_spawn_wait(path_cstr, argv_ptr);
+        if rc < 0 {
+            return (-1, Error.from_errno(rc, "Process.spawn_wait failed"));
         }
-        if pid == 0 {
-            let envp: i64 = alloc_pages(PAGE_SIZE);
-            store_u64(envp, 0);
-            execve(path_cstr, argv_ptr, envp);
-            exit(127);
-        }
-        let st_buf: i64 = alloc_pages(PAGE_SIZE);
-        memset(st_buf, 0, 16);
-        let wrc: i64 = wait4(pid, st_buf, 0, 0);
-        let raw_status: i64 = load_u64(st_buf) & 65535;
-        free_pages(st_buf, PAGE_SIZE);
-        if wrc < 0 {
-            return (-1, Error.from_errno(wrc, "Process.wait4 failed"));
-        }
-        let exit_code: i64 = (raw_status >> 8) & 255;
-        return (exit_code, Error.ok());
+        return (rc, Error.ok());
     }
 }

@@ -7,7 +7,7 @@ import { load_u8 } from "std/cpu";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 import { StringBuilder, raw_eq } from "std/str";
 import { Error, ERR_HTTP } from "std/err";
-import { close } from "std/sys/darwin_arm64";
+import { pal_sock_close } from "target/pal_net";
 
 fn find_body_offset(buf: i64, len: i64) -> i64 {
     var i: i64 = 0;
@@ -236,7 +236,7 @@ export class HttpServer {
 
     fn close(self) -> i64 {
         if self.listener_fd >= 0 {
-            let rc: i64 = close(self.listener_fd);
+            let rc: i64 = pal_sock_close(self.listener_fd);
             self.listener_fd = -1;
             return rc;
         }

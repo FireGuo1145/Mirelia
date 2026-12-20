@@ -1,44 +1,21 @@
 // std/rt.mirs
-// 极简运行时入口与进程控制模块（macOS ARM64）
-// 编译器不内置 crt0 或 panic，完全由标准库通过 naked fn 和 std/sys 提供
-// 支持在 _start 阶段捕获 dyld 传入的 argc (x0) 与 argv (x1)
+// 跨平台运行时入口与进程控制外观层 (Target PAL Facade)
+// 底层 _start / mirelia_rt_init / exit / panic 由当前目标的 targets/<triple>/rt.mirs 提供
 
-import { exit as sys_exit } from "std/sys/darwin_arm64";
-import { eprint, eprintln } from "std/io";
-
-var g_argc: i64 = 0;
-var g_argv: i64 = 0;
-
-export(link_name = "mirelia_rt_init")
-fn rt_init(argc_val: i64, argv_val: i64) -> void {
-    g_argc = argc_val;
-    g_argv = argv_val;
-}
+import * as tgt_rt from "target/rt";
 
 export fn argc() -> i64 {
-    return g_argc;
+    return tgt_rt.argc();
 }
 
 export fn argv() -> i64 {
-    return g_argv;
-}
-
-export(link_name = "_start")
-naked fn _start() -> never {
-    asm volatile {
-        "bl _mirelia_rt_init"
-        "bl _mirelia_main"
-        "mov x16, #1"
-        "svc #0x80"
-    }
+    return tgt_rt.argv();
 }
 
 export fn exit(code: i64) -> never {
-    sys_exit(code);
+    tgt_rt.exit(code);
 }
 
 export fn panic(msg: []u8) -> never {
-    eprint("[Mirelia PANIC] ");
-    eprintln(msg);
-    sys_exit(101);
+    tgt_rt.panic(msg);
 }

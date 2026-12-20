@@ -1,0 +1,21 @@
+// targets/x86_64-linux/pal_time.mirs
+// Linux x86_64 时间平台原语 (gettimeofday)
+
+import { gettimeofday } from "./sys";
+import { load_u64, store_u8 } from "./cpu";
+import { pal_alloc_pages, pal_free_pages, PAGE_SIZE } from "./pal_mem";
+
+export fn pal_now_us() -> i64 {
+    let tv: i64 = pal_alloc_pages(PAGE_SIZE);
+    var i: i64 = 0;
+    while i < 16 { store_u8(tv + i, 0); i = i + 1; }
+    gettimeofday(tv, 0);
+    let sec: i64 = load_u64(tv + 0);
+    let usec: i64 = load_u64(tv + 8);
+    pal_free_pages(tv, PAGE_SIZE);
+    return sec * 1000000 + usec;
+}
+
+export fn pal_now_ms() -> i64 {
+    return pal_now_us() / 1000;
+}

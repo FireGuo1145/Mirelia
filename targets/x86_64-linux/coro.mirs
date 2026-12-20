@@ -1,0 +1,66 @@
+// targets/x86_64-linux/coro.mirs
+// Linux x86_64 SysV ABI 有栈协程硬件上下文切换 (rbx, rbp, r12..r15, rsp, rip)
+
+import { store_u64, store_u8 } from "./cpu";
+
+export const CTX_SIZE: i64 = 64;
+
+export(link_name = "mirelia_coro_switch")
+naked fn coro_switch(old_ctx: i64, new_ctx: i64) -> void {
+    asm volatile {
+        "mov [rdi + 0], rbx"
+        "mov [rdi + 8], rbp"
+        "mov [rdi + 16], r12"
+        "mov [rdi + 24], r13"
+        "mov [rdi + 32], r14"
+        "mov [rdi + 40], r15"
+        "mov [rdi + 48], rsp"
+        "mov rbx, [rsi + 0]"
+        "mov rbp, [rsi + 8]"
+        "mov r12, [rsi + 16]"
+        "mov r13, [rsi + 24]"
+        "mov r14, [rsi + 32]"
+        "mov r15, [rsi + 40]"
+        "mov rsp, [rsi + 48]"
+        "ret"
+    }
+}
+
+export(link_name = "mirelia_coro_trampoline")
+naked fn coro_trampoline() -> never {
+    asm volatile {
+        "mov rdi, r13"
+        "call r12"
+        "ud2"
+    }
+}
+
+export fn trampoline_addr() -> i64 {
+    var addr: i64 = 0;
+    asm {
+        "lea rax, [rip + mirelia_coro_trampoline]"
+        : out("rax") addr
+    }
+    return addr;
+}
+
+export fn call_fn2(fn_addr: i64, a0: i64, a1: i64) -> void {
+    asm volatile {
+        "call rax"
+        :
+        : in("rax") fn_addr,
+          in("rdi") a0,
+          in("rsi") a1
+        : clobber("rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc")
+    }
+}
+
+export fn ctx_init(ctx_ptr: i64, stack_base: i64, stack_size: i64, runner_addr: i64, task_id: i64) -> void {
+    var i: i64 = 0;
+    while i < CTX_SIZE { store_u8(ctx_ptr + i, 0); i = i + 1; }
+    let sp_top: i64 = ((stack_base + stack_size - 16) & (-16)) - 8;
+    store_u64(sp_top, trampoline_addr());
+    store_u64(ctx_ptr + 16, runner_addr); // r12 = runner
+    store_u64(ctx_ptr + 24, task_id);     // r13 = task_id
+    store_u64(ctx_ptr + 48, sp_top);      // rsp
+}

@@ -1,0 +1,10 @@
+{
+  "name": "aarch64-macos",
+  "arch": "aarch64",
+  "os": "macos",
+  "abi": "darwin",
+  "llvm_triple": "arm64-apple-darwin",
+  "obj_format": "macho64",
+  "page_size": 16384,
+  "syscall_mechanism": "svc #0x80"
+}

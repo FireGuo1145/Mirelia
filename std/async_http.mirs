@@ -7,7 +7,7 @@ import { Promise, EventLoop } from "std/async";
 import { StringBuilder } from "std/str";
 import { Error } from "std/err";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
-import { close } from "std/sys/darwin_arm64";
+import { pal_sock_close } from "target/pal_net";
 
 const DARWIN_EAGAIN: i64 = 35;
 
@@ -22,7 +22,7 @@ export class AsyncHttpServer {
         }
         let nberr: Error = EventLoop.set_nonblocking(ln.fd);
         if nberr.is_err() {
-            close(ln.fd);
+            pal_sock_close(ln.fd);
             return (AsyncHttpServer { listener_fd: -1, port: port }, nberr);
         }
         return (AsyncHttpServer { listener_fd: ln.fd, port: port }, Error.ok());
@@ -84,7 +84,7 @@ export class AsyncHttpServer {
 
     fn close(self) -> i64 {
         if self.listener_fd >= 0 {
-            let rc: i64 = close(self.listener_fd);
+            let rc: i64 = pal_sock_close(self.listener_fd);
             self.listener_fd = -1;
             return rc;
         }

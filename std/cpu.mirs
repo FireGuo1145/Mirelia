@@ -1,86 +1,37 @@
 // std/cpu.mirs
-// CPU 底层硬件原语模块 (AArch64)
-// 零内置函数：内存读写、屏障、位计数全部以汇编嵌入实现
+// 跨平台 CPU 硬件原语外观层 (Target PAL Facade)
+// 底层汇编实现由当前目标的 targets/<triple>/cpu.mirs 提供
+
+import * as tgt_cpu from "target/cpu";
 
 export fn nop() -> void {
-    asm volatile {
-        "nop"
-    }
+    tgt_cpu.nop();
 }
 
 export fn memory_barrier() -> void {
-    asm volatile {
-        "dmb ish"
-        :
-        :
-        : clobber("memory")
-    }
+    tgt_cpu.memory_barrier();
 }
 
-// 从指定内存地址读取 1 字节 (无符号 0..255)
 export fn load_u8(addr: i64) -> i64 {
-    var val: i64 = 0;
-    asm volatile {
-        "ldrb w0, [x1]"
-        : out("x0") val
-        : in("x1") addr
-        : clobber("memory")
-    }
-    return val;
+    return tgt_cpu.load_u8(addr);
 }
 
-// 向指定内存地址写入 1 字节
 export fn store_u8(addr: i64, byte_val: i64) -> void {
-    asm volatile {
-        "strb w1, [x0]"
-        :
-        : in("x0") addr,
-          in("x1") byte_val
-        : clobber("memory")
-    }
+    tgt_cpu.store_u8(addr, byte_val);
 }
 
-// 从指定内存地址读取 64 位整数
 export fn load_u64(addr: i64) -> i64 {
-    var val: i64 = 0;
-    asm volatile {
-        "ldr x0, [x1]"
-        : out("x0") val
-        : in("x1") addr
-        : clobber("memory")
-    }
-    return val;
+    return tgt_cpu.load_u64(addr);
 }
 
-// 向指定内存地址写入 64 位整数
 export fn store_u64(addr: i64, val: i64) -> void {
-    asm volatile {
-        "str x1, [x0]"
-        :
-        : in("x0") addr,
-          in("x1") val
-        : clobber("memory")
-    }
+    tgt_cpu.store_u64(addr, val);
 }
 
-// 硬件前导零计数 (Count Leading Zeros)
 export fn clz64(x: i64) -> i64 {
-    var res: i64 = 0;
-    asm {
-        "clz x0, x1"
-        : out("x0") res
-        : in("x1") x
-    }
-    return res;
+    return tgt_cpu.clz64(x);
 }
 
-// 硬件 64 位位反转 (Reverse Bits)
 export fn bitrev64(x: i64) -> i64 {
-    var res: i64 = 0;
-    asm {
-        "rbit x0, x1"
-        : out("x0") res
-        : in("x1") x
-    }
-    return res;
+    return tgt_cpu.bitrev64(x);
 }

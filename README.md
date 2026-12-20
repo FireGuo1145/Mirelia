@@ -12,7 +12,8 @@
 - **外部库交互（FFI）**：支持 `extern "C" fn ...;`、`export(link_name = "...")` 双向 C ABI 互操作与外部 `.o` / `-l` 链接。
 - **双模式内联汇编**：结构化 `asm [volatile] { ... : out(...) : in(...) : clobber(...) }` 与零序言/尾声的 `naked fn`。
 - **双后端支持（`--backend asm` / `--backend llvm`）**：默认直出原生汇编以获得极速编译与零黑盒控制；可选 `--backend llvm --opt O2` 生成带 `nobuiltin` 属性的纯文本 LLVM IR（`.ll`），在不破坏“零内置函数”的前提下获得 LLVM `-O2/-O3` 工业级优化。
-- **完全自举（Self-Hosting）**：[compiler_mirs/mireliac.mirs](compiler_mirs/mireliac.mirs) 已通过 Stage 0 → Stage 1 → Stage 2 → Stage 3 固定点等价验证。
+- **可插拔目标平台架构（Per-Target PAL，`targets/<triple>/`）**：所有 OS / CPU 底层差异（syscall vs Win32 API、BSD/Linux/Winsock `sockaddr_in`、页内存、进程、协程上下文）全部隔离在独立的 `targets/<triple>/` 目录中；上层 `std/` 通过 `"target/..."` 语义化原语导入，同一份业务代码（乃至编译器自身）无需修改即可跨平台编译，并支持 `mireliac target list` / `mireliac target check <triple>` 管理已安装目标（为后续 Windows `x86_64-windows` 与目标安装/卸载铺路）。
+- **完全自举（Self-Hosting）**：[compiler_mirs/mireliac.mirs](compiler_mirs/mireliac.mirs) 已通过内置 ARM64 Mach-O `.o` 汇编器固定点等价验证，且可直接交叉编译自身为 Linux `x86_64` ELF64 目标文件。
 
 ## 目录结构
 
@@ -22,7 +23,10 @@
   - `compiler_mirs/token.mirs`：词法分析器（带行号跟踪）
   - `compiler_mirs/asm_arm64.mirs`：内置 ARM64 汇编器 + Apple Mach-O 64-bit `.o` 目标文件生成器
   - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / LLVM IR 双后端与 `--build` 驱动
-- `std/`（零内置函数标准库）：
+- `targets/`（可插拔目标平台文件夹，每个目标自包含 PAL 实现与 `target.json`）：
+  - `targets/aarch64-macos/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`
+  - `targets/x86_64-linux/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`
+- `std/`（跨平台、零内置函数标准库，底层统一委托给 `"target/..."` PAL）：
   - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间/套接字/kqueue/epoll）
   - `std/cpu.mirs` & `std/cpu_x86_64.mirs`：AArch64 与 x86_64 CPU 硬件原语
   - `std/rt.mirs` & `std/rt_linux.mirs`：macOS ARM64 与 Linux x86_64 的 `naked fn _start`（捕获 `argc`/`argv`）
@@ -70,7 +74,14 @@ clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/m
 ./build/mireliac_self1 compiler_mirs/mireliac.mirs -o build/mireliac_self2.o
 diff -q build/mireliac_self1.o build/mireliac_self2.o
 
-# 交叉编译 Linux x86_64 目标（原生 Intel 汇编 / LLVM IR 双后端）
-./build/mireliac examples/hello_linux.mirs --target x86_64-linux -o build/hello_linux.s
-./build/mireliac examples/hello_linux.mirs --target x86_64-linux --backend llvm -o build/hello_linux.ll
+# 查看 / 检查已安装的目标平台
+./build/mireliac target list
+./build/mireliac target check aarch64-macos
+./build/mireliac target check x86_64-linux
+
+# 同一份跨平台代码（乃至自举编译器自身）直接交叉编译为 Linux x86_64 ELF64！
+./build/mireliac examples/hello.mirs --target x86_64-linux -o build/hello_linux.s
+./build/mireliac examples/oop_demo.mirs --target x86_64-linux --backend llvm -o build/oop_linux.ll
+./build/mireliac compiler_mirs/mireliac.mirs --target x86_64-linux --backend llvm -o build/mireliac_linux.ll
+clang -target x86_64-unknown-linux-gnu -O2 -c build/mireliac_linux.ll -o build/mireliac_linux.o
 ```

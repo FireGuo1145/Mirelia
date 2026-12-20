@@ -1,0 +1,14 @@
+// targets/aarch64-macos/pal_mem.mirs
+// macOS ARM64 页内存平台原语 (mmap / munmap)
+
+import { mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON } from "./sys";
+
+export const PAGE_SIZE: i64 = 16384;
+
+export fn pal_alloc_pages(size: i64) -> i64 {
+    return mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
+
+export fn pal_free_pages(addr: i64, size: i64) -> i64 {
+    return munmap(addr, size);
+}

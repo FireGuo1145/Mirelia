@@ -1,0 +1,95 @@
+// targets/aarch64-macos/pal_net.mirs
+// macOS ARM64 网络套接字平台原语 (Darwin BSD sockaddr_in 布局)
+
+import {
+    socket, bind, listen, accept, connect, sendto, recvfrom, setsockopt, shutdown,
+    read, write, close,
+    AF_INET, SOCK_STREAM, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SHUT_WR
+} from "./sys";
+import { store_u8 } from "./cpu";
+import { pal_alloc_pages, pal_free_pages, PAGE_SIZE } from "./pal_mem";
+
+fn fill_sockaddr_in(buf: i64, a: i64, b: i64, c: i64, d: i64, port: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 { store_u8(buf + i, 0); i = i + 1; }
+    store_u8(buf + 0, 16);                  // Darwin sin_len = 16
+    store_u8(buf + 1, AF_INET);             // sin_family = AF_INET
+    store_u8(buf + 2, (port >> 8) & 255);
+    store_u8(buf + 3, port & 255);
+    store_u8(buf + 4, a & 255);
+    store_u8(buf + 5, b & 255);
+    store_u8(buf + 6, c & 255);
+    store_u8(buf + 7, d & 255);
+}
+
+fn set_reuseaddr(fd: i64) -> void {
+    let opt: i64 = pal_alloc_pages(PAGE_SIZE);
+    var i: i64 = 0;
+    while i < 8 { store_u8(opt + i, 0); i = i + 1; }
+    store_u8(opt, 1);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, opt, 4);
+    pal_free_pages(opt, PAGE_SIZE);
+}
+
+export fn pal_tcp_bind_listen(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+    if fd < 0 { return fd; }
+    set_reuseaddr(fd);
+    let addr: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in(addr, a, b, c, d, port);
+    let rc: i64 = bind(fd, addr, 16);
+    pal_free_pages(addr, PAGE_SIZE);
+    if rc < 0 { close(fd); return rc; }
+    let lrc: i64 = listen(fd, 64);
+    if lrc < 0 { close(fd); return lrc; }
+    return fd;
+}
+
+export fn pal_tcp_accept(ln_fd: i64) -> i64 {
+    return accept(ln_fd, 0, 0);
+}
+
+export fn pal_tcp_connect(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+    if fd < 0 { return fd; }
+    let addr: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in(addr, a, b, c, d, port);
+    let rc: i64 = connect(fd, addr, 16);
+    pal_free_pages(addr, PAGE_SIZE);
+    if rc < 0 { close(fd); return rc; }
+    return fd;
+}
+
+export fn pal_udp_open() -> i64 {
+    return socket(AF_INET, SOCK_DGRAM, 0);
+}
+
+export fn pal_udp_bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+    if fd < 0 { return fd; }
+    set_reuseaddr(fd);
+    let addr: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in(addr, a, b, c, d, port);
+    let rc: i64 = bind(fd, addr, 16);
+    pal_free_pages(addr, PAGE_SIZE);
+    if rc < 0 { close(fd); return rc; }
+    return fd;
+}
+
+export fn pal_sock_read(fd: i64, buf: i64, len: i64) -> i64 { return read(fd, buf, len); }
+export fn pal_sock_write(fd: i64, buf: i64, len: i64) -> i64 { return write(fd, buf, len); }
+
+export fn pal_sock_sendto(fd: i64, a: i64, b: i64, c: i64, d: i64, port: i64, ptr: i64, len: i64) -> i64 {
+    let addr: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in(addr, a, b, c, d, port);
+    let n: i64 = sendto(fd, ptr, len, 0, addr, 16);
+    pal_free_pages(addr, PAGE_SIZE);
+    return n;
+}
+
+export fn pal_sock_recvfrom(fd: i64, buf: i64, len: i64) -> i64 {
+    return recvfrom(fd, buf, len, 0, 0, 0);
+}
+
+export fn pal_sock_shutdown_write(fd: i64) -> i64 { return shutdown(fd, SHUT_WR); }
+export fn pal_sock_close(fd: i64) -> i64 { return close(fd); }

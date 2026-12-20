@@ -1,24 +1,16 @@
 // std/time.mirs
-// 时间戳与计时器标准库（基于 Darwin gettimeofday 纯汇编系统调用）
+// 跨平台时间戳与计时器标准库
+// 底层由当前目标的 target/pal_time 提供 (macOS/Linux: gettimeofday, Windows: GetSystemTimeAsFileTime)
 
-import { gettimeofday } from "std/sys/darwin_arm64";
-import { load_u64 } from "std/cpu";
-import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { pal_now_us, pal_now_ms } from "target/pal_time";
 
 export class Time {
-    // 返回当前 Unix 微秒时间戳 (Darwin struct timeval: tv_sec: i64, tv_usec: i32)
     static fn now_us() -> i64 {
-        let tv: i64 = alloc_pages(PAGE_SIZE);
-        memset(tv, 0, 16);
-        gettimeofday(tv, 0);
-        let sec: i64 = load_u64(tv + 0);
-        let usec: i64 = load_u64(tv + 8) & 4294967295;
-        free_pages(tv, PAGE_SIZE);
-        return sec * 1000000 + usec;
+        return pal_now_us();
     }
 
     static fn now_ms() -> i64 {
-        return Time.now_us() / 1000;
+        return pal_now_ms();
     }
 }
 

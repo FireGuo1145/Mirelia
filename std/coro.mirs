@@ -1,76 +1,19 @@
 // std/coro.mirs
-// Mirelia 有栈协程底层硬件上下文切换模块 (AArch64)
-// 零内置函数、零隐藏运行时：完全用 naked fn + 内联汇编保存/恢复 x19..x30 与 sp
+// 跨平台有栈协程上下文切换外观层 (Target PAL Facade)
+// 底层寄存器保存/恢复与跳板由当前目标的 targets/<triple>/coro.mirs 提供
 
-import { store_u64 } from "std/cpu";
-import { memset } from "std/mem";
+import * as tgt_coro from "target/coro";
 
-export const CTX_SIZE: i64 = 112; // 14 * 8 bytes: x19..x28, x29, x30, sp, pad
+export const CTX_SIZE: i64 = 112;
 
-// 硬件级上下文切换：保存当前协程寄存器到 old_ctx，从 new_ctx 恢复并跳转
-export(link_name = "mirelia_coro_switch")
-naked fn coro_switch(old_ctx: i64, new_ctx: i64) -> void {
-    asm volatile {
-        "stp x19, x20, [x0, #0]"
-        "stp x21, x22, [x0, #16]"
-        "stp x23, x24, [x0, #32]"
-        "stp x25, x26, [x0, #48]"
-        "stp x27, x28, [x0, #64]"
-        "stp x29, x30, [x0, #80]"
-        "mov x9, sp"
-        "str x9, [x0, #96]"
-        "ldp x19, x20, [x1, #0]"
-        "ldp x21, x22, [x1, #16]"
-        "ldp x23, x24, [x1, #32]"
-        "ldp x25, x26, [x1, #48]"
-        "ldp x27, x28, [x1, #64]"
-        "ldp x29, x30, [x1, #80]"
-        "ldr x9, [x1, #96]"
-        "mov sp, x9"
-        "ret"
-    }
+export fn coro_switch(old_ctx: i64, new_ctx: i64) -> void {
+    tgt_coro.coro_switch(old_ctx, new_ctx);
 }
 
-// 协程首次启动跳板：x19 = runner 函数地址, x20 = task_id
-export(link_name = "mirelia_coro_trampoline")
-naked fn coro_trampoline() -> never {
-    asm volatile {
-        "mov x0, x20"
-        "blr x19"
-        "brk #0"
-    }
-}
-
-export fn trampoline_addr() -> i64 {
-    var addr: i64 = 0;
-    asm {
-        "adrp x0, _mirelia_coro_trampoline@PAGE"
-        "add x0, x0, _mirelia_coro_trampoline@PAGEOFF"
-        : out("x0") addr
-    }
-    return addr;
-}
-
-// 动态调用函数指针 fn(a0: i64, a1: i64) -> void
 export fn call_fn2(fn_addr: i64, a0: i64, a1: i64) -> void {
-    asm volatile {
-        "mov x9, x10"
-        "blr x9"
-        :
-        : in("x10") fn_addr,
-          in("x0") a0,
-          in("x1") a1
-        : clobber("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc")
-    }
+    tgt_coro.call_fn2(fn_addr, a0, a1);
 }
 
-// 初始化新协程上下文：设置入口 runner、task_id 和 16 字节对齐栈顶
 export fn ctx_init(ctx_ptr: i64, stack_base: i64, stack_size: i64, runner_addr: i64, task_id: i64) -> void {
-    memset(ctx_ptr, 0, CTX_SIZE);
-    store_u64(ctx_ptr + 0, runner_addr);            // x19 = runner_addr
-    store_u64(ctx_ptr + 8, task_id);                // x20 = task_id
-    store_u64(ctx_ptr + 80, 0);                     // x29 (fp) = 0
-    store_u64(ctx_ptr + 88, trampoline_addr());     // x30 (lr) = coro_trampoline
-    let sp_top: i64 = (stack_base + stack_size - 16) & (-16);
-    store_u64(ctx_ptr + 96, sp_top);                // sp = top of coroutine stack
+    tgt_coro.ctx_init(ctx_ptr, stack_base, stack_size, runner_addr, task_id);
 }

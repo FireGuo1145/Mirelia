@@ -1,14 +1,14 @@
 // std/net.mirs
-// Mirelia 网络套接字标准库：TCP (TcpListener / TcpStream) 与 UDP (UdpSocket)
-// 全部采用 Go 风格双返回值 (T, Error) 错误处理，零内置函数、零 libc
+// 跨平台网络套接字标准库：TCP (TcpListener / TcpStream) 与 UDP (UdpSocket)
+// 全部采用 Go 风格双返回值 (T, Error) 错误处理，底层由 target/pal_net 屏蔽 OS 差异
+// (macOS BSD sin_len / Linux sockaddr_in / Windows Winsock2)
 
 import {
-    socket, bind, listen, accept, connect, sendto, recvfrom, setsockopt, shutdown,
-    read, write, close,
-    AF_INET, SOCK_STREAM, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SHUT_WR
-} from "std/sys/darwin_arm64";
-import { store_u8 } from "std/cpu";
-import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+    pal_tcp_bind_listen, pal_tcp_accept, pal_tcp_connect,
+    pal_udp_open, pal_udp_bind,
+    pal_sock_read, pal_sock_write, pal_sock_sendto, pal_sock_recvfrom,
+    pal_sock_shutdown_write, pal_sock_close
+} from "target/pal_net";
 import { Error } from "std/err";
 
 export struct IpAddrV4 {
@@ -26,26 +26,6 @@ export struct IpAddrV4 {
     }
 }
 
-fn fill_sockaddr_in(buf: i64, a: i64, b: i64, c: i64, d: i64, port: i64) -> void {
-    memset(buf, 0, 16);
-    store_u8(buf + 0, 16);
-    store_u8(buf + 1, AF_INET);
-    store_u8(buf + 2, (port >> 8) & 255);
-    store_u8(buf + 3, port & 255);
-    store_u8(buf + 4, a & 255);
-    store_u8(buf + 5, b & 255);
-    store_u8(buf + 6, c & 255);
-    store_u8(buf + 7, d & 255);
-}
-
-fn enable_reuseaddr(fd: i64) -> void {
-    let opt_buf: i64 = alloc_pages(PAGE_SIZE);
-    memset(opt_buf, 0, 8);
-    store_u8(opt_buf, 1);
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, opt_buf, 4);
-    free_pages(opt_buf, PAGE_SIZE);
-}
-
 // =============================================================================
 // TCP 流 (TcpStream)
 // =============================================================================
@@ -58,17 +38,9 @@ export class TcpStream {
     }
 
     static fn connect(a: i64, b: i64, c: i64, d: i64, port: i64) -> (TcpStream, Error) {
-        let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+        let fd: i64 = pal_tcp_connect(a, b, c, d, port);
         if fd < 0 {
-            return (TcpStream { fd: -1 }, Error.from_errno(fd, "TcpStream.socket failed"));
-        }
-        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
-        fill_sockaddr_in(addr_buf, a, b, c, d, port);
-        let rc: i64 = connect(fd, addr_buf, 16);
-        free_pages(addr_buf, PAGE_SIZE);
-        if rc < 0 {
-            close(fd);
-            return (TcpStream { fd: -1 }, Error.from_errno(rc, "TcpStream.connect failed"));
+            return (TcpStream { fd: -1 }, Error.from_errno(fd, "TcpStream.connect failed"));
         }
         return (TcpStream { fd: fd }, Error.ok());
     }
@@ -78,7 +50,7 @@ export class TcpStream {
     }
 
     fn read(self, buf: i64, len: i64) -> (i64, Error) {
-        let n: i64 = read(self.fd, buf, len);
+        let n: i64 = pal_sock_read(self.fd, buf, len);
         if n < 0 {
             return (0, Error.from_errno(n, "TcpStream.read failed"));
         }
@@ -88,7 +60,7 @@ export class TcpStream {
     fn write_raw(self, ptr: i64, len: i64) -> (i64, Error) {
         var total: i64 = 0;
         while total < len {
-            let n: i64 = write(self.fd, ptr + total, len - total);
+            let n: i64 = pal_sock_write(self.fd, ptr + total, len - total);
             if n < 0 {
                 return (total, Error.from_errno(n, "TcpStream.write failed"));
             }
@@ -105,12 +77,12 @@ export class TcpStream {
     }
 
     fn shutdown_write(self) -> i64 {
-        return shutdown(self.fd, SHUT_WR);
+        return pal_sock_shutdown_write(self.fd);
     }
 
     fn close(self) -> i64 {
         if self.fd >= 0 {
-            let rc: i64 = close(self.fd);
+            let rc: i64 = pal_sock_close(self.fd);
             self.fd = -1;
             return rc;
         }
@@ -127,23 +99,9 @@ export class TcpListener {
     port: i64,
 
     static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> (TcpListener, Error) {
-        let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+        let fd: i64 = pal_tcp_bind_listen(a, b, c, d, port);
         if fd < 0 {
-            return (TcpListener { fd: -1, port: port }, Error.from_errno(fd, "TcpListener.socket failed"));
-        }
-        enable_reuseaddr(fd);
-        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
-        fill_sockaddr_in(addr_buf, a, b, c, d, port);
-        let rc: i64 = bind(fd, addr_buf, 16);
-        free_pages(addr_buf, PAGE_SIZE);
-        if rc < 0 {
-            close(fd);
-            return (TcpListener { fd: -1, port: port }, Error.from_errno(rc, "TcpListener.bind failed"));
-        }
-        let lrc: i64 = listen(fd, 64);
-        if lrc < 0 {
-            close(fd);
-            return (TcpListener { fd: -1, port: port }, Error.from_errno(lrc, "TcpListener.listen failed"));
+            return (TcpListener { fd: -1, port: port }, Error.from_errno(fd, "TcpListener.bind failed"));
         }
         return (TcpListener { fd: fd, port: port }, Error.ok());
     }
@@ -153,7 +111,7 @@ export class TcpListener {
     }
 
     fn accept(self) -> (TcpStream, Error) {
-        let client_fd: i64 = accept(self.fd, 0, 0);
+        let client_fd: i64 = pal_tcp_accept(self.fd);
         if client_fd < 0 {
             return (TcpStream { fd: -1 }, Error.from_errno(client_fd, "TcpListener.accept failed"));
         }
@@ -162,7 +120,7 @@ export class TcpListener {
 
     fn close(self) -> i64 {
         if self.fd >= 0 {
-            let rc: i64 = close(self.fd);
+            let rc: i64 = pal_sock_close(self.fd);
             self.fd = -1;
             return rc;
         }
@@ -179,26 +137,17 @@ export class UdpSocket {
     port: i64,
 
     static fn unbound() -> (UdpSocket, Error) {
-        let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+        let fd: i64 = pal_udp_open();
         if fd < 0 {
-            return (UdpSocket { fd: -1, port: 0 }, Error.from_errno(fd, "UdpSocket.socket failed"));
+            return (UdpSocket { fd: -1, port: 0 }, Error.from_errno(fd, "UdpSocket.open failed"));
         }
         return (UdpSocket { fd: fd, port: 0 }, Error.ok());
     }
 
     static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> (UdpSocket, Error) {
-        let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+        let fd: i64 = pal_udp_bind(a, b, c, d, port);
         if fd < 0 {
-            return (UdpSocket { fd: -1, port: port }, Error.from_errno(fd, "UdpSocket.socket failed"));
-        }
-        enable_reuseaddr(fd);
-        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
-        fill_sockaddr_in(addr_buf, a, b, c, d, port);
-        let rc: i64 = bind(fd, addr_buf, 16);
-        free_pages(addr_buf, PAGE_SIZE);
-        if rc < 0 {
-            close(fd);
-            return (UdpSocket { fd: -1, port: port }, Error.from_errno(rc, "UdpSocket.bind failed"));
+            return (UdpSocket { fd: -1, port: port }, Error.from_errno(fd, "UdpSocket.bind failed"));
         }
         return (UdpSocket { fd: fd, port: port }, Error.ok());
     }
@@ -208,10 +157,7 @@ export class UdpSocket {
     }
 
     fn send_to_raw(self, a: i64, b: i64, c: i64, d: i64, port: i64, ptr: i64, len: i64) -> (i64, Error) {
-        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
-        fill_sockaddr_in(addr_buf, a, b, c, d, port);
-        let n: i64 = sendto(self.fd, ptr, len, 0, addr_buf, 16);
-        free_pages(addr_buf, PAGE_SIZE);
+        let n: i64 = pal_sock_sendto(self.fd, a, b, c, d, port, ptr, len);
         if n < 0 {
             return (0, Error.from_errno(n, "UdpSocket.send_to failed"));
         }
@@ -223,7 +169,7 @@ export class UdpSocket {
     }
 
     fn recv_from(self, buf: i64, len: i64) -> (i64, Error) {
-        let n: i64 = recvfrom(self.fd, buf, len, 0, 0, 0);
+        let n: i64 = pal_sock_recvfrom(self.fd, buf, len);
         if n < 0 {
             return (0, Error.from_errno(n, "UdpSocket.recv_from failed"));
         }
@@ -232,7 +178,7 @@ export class UdpSocket {
 
     fn close(self) -> i64 {
         if self.fd >= 0 {
-            let rc: i64 = close(self.fd);
+            let rc: i64 = pal_sock_close(self.fd);
             self.fd = -1;
             return rc;
         }

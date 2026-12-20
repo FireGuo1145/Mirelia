@@ -3,7 +3,7 @@
 
 import { load_u8, store_u8 } from "std/cpu";
 import { memcmp, memcpy, alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
-import { write } from "std/sys/darwin_arm64";
+import { pal_write } from "target/pal_fs";
 
 export fn len(s: []u8) -> i64 {
     return s.len as i64;
@@ -143,7 +143,7 @@ export class StringBuilder {
     }
 
     fn write_to(self, fd: i64) -> i64 {
-        return write(fd, self.buf, self.len);
+        return pal_write(fd, self.buf, self.len);
     }
 
     fn destroy(self) -> void {

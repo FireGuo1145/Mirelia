@@ -1,12 +1,12 @@
 // std/mem.mirs
-// 标准内存操作、PageBlock 结构体与 Arena 分配器类
-// 零内置函数：底层建立在 std/cpu 汇编原语与 std/sys 的 mmap/munmap 系统调用之上
+// 跨平台内存操作、PageBlock 结构体、Arena 与 HeapAllocator
+// 底层页分配由当前目标的 target/pal_mem 提供 (macOS/Linux: mmap, Windows: VirtualAlloc)
 
 import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
-import { mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON } from "std/sys/darwin_arm64";
+import { pal_alloc_pages, pal_free_pages } from "target/pal_mem";
 import { Error, ERR_INVALID } from "std/err";
 
-export const PAGE_SIZE: i64 = 16384; // Apple Silicon macOS 默认页大小 16KB
+export const PAGE_SIZE: i64 = 16384; // 16KB 通用页块 (4KB 的整数倍，兼容 macOS/Linux/Windows)
 
 export fn memset(dst: i64, byte_val: i64, len: i64) -> i64 {
     var i: i64 = 0;
@@ -41,13 +41,11 @@ export fn memcmp(a: i64, b: i64, len: i64) -> i64 {
 }
 
 export fn alloc_pages(size: i64) -> i64 {
-    let prot: i64 = PROT_READ | PROT_WRITE;
-    let flags: i64 = MAP_PRIVATE | MAP_ANON;
-    return mmap(0, size, prot, flags, -1, 0);
+    return pal_alloc_pages(size);
 }
 
 export fn free_pages(addr: i64, size: i64) -> i64 {
-    return munmap(addr, size);
+    return pal_free_pages(addr, size);
 }
 
 // 结构体：描述一段向内核申请的页内存块

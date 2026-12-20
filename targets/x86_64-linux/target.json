@@ -1,0 +1,10 @@
+{
+  "name": "x86_64-linux",
+  "arch": "x86_64",
+  "os": "linux",
+  "abi": "sysv",
+  "llvm_triple": "x86_64-unknown-linux-gnu",
+  "obj_format": "elf64",
+  "page_size": 4096,
+  "syscall_mechanism": "syscall"
+}

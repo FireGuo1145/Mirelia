@@ -1,8 +1,8 @@
 // std/io.mirs
-// 标准输入输出模块：提供面向对象的 File 类抽象 + 顶层便捷函数
-// 所有成员与方法均使用点号 . 访问，底层 100% 为汇编系统调用
+// 跨平台标准输入输出模块：面向对象的 File 类抽象 + 顶层便捷函数
+// 底层 I/O 由当前目标的 target/pal_fs 提供 (macOS/Linux: syscall, Windows: Win32 HANDLE)
 
-import { read, write, close } from "std/sys/darwin_arm64";
+import { pal_stdin, pal_stdout, pal_stderr, pal_read, pal_write, pal_close } from "target/pal_fs";
 import { store_u8 } from "std/cpu";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 
@@ -14,15 +14,15 @@ export class File {
     fd: i64,
 
     static fn stdin() -> File {
-        return File { fd: STDIN };
+        return File { fd: pal_stdin() };
     }
 
     static fn stdout() -> File {
-        return File { fd: STDOUT };
+        return File { fd: pal_stdout() };
     }
 
     static fn stderr() -> File {
-        return File { fd: STDERR };
+        return File { fd: pal_stderr() };
     }
 
     static fn from_fd(fd: i64) -> File {
@@ -30,15 +30,15 @@ export class File {
     }
 
     fn read_raw(self, buf_addr: i64, len: i64) -> i64 {
-        return read(self.fd, buf_addr, len);
+        return pal_read(self.fd, buf_addr, len);
     }
 
     fn write_raw(self, ptr_addr: i64, len: i64) -> i64 {
-        return write(self.fd, ptr_addr, len);
+        return pal_write(self.fd, ptr_addr, len);
     }
 
     fn write(self, msg: []u8) -> i64 {
-        return write(self.fd, msg.ptr as i64, msg.len as i64);
+        return pal_write(self.fd, msg.ptr as i64, msg.len as i64);
     }
 
     fn writeln(self, msg: []u8) -> i64 {
@@ -86,7 +86,7 @@ export class File {
     }
 
     fn close(self) -> i64 {
-        return close(self.fd);
+        return pal_close(self.fd);
     }
 }
 

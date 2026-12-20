@@ -6,7 +6,7 @@ import {
     kqueue, kevent, fcntl, close,
     F_GETFL, F_SETFL, O_NONBLOCK,
     EVFILT_READ, EVFILT_TIMER, EV_ADD, EV_ENABLE, EV_ONESHOT
-} from "std/sys/darwin_arm64";
+} from "target/sys";
 import { load_u64, store_u64, store_u8 } from "std/cpu";
 import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
 import { coro_switch, ctx_init, call_fn2, CTX_SIZE } from "std/coro";
