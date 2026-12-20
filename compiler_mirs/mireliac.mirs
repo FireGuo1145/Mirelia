@@ -4426,8 +4426,8 @@ fn x64_gen_call(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
                 reg_slots.push(reg_idx + 1);
                 reg_idx = reg_idx + 2;
             } else {
-                emit_line("    push rdx");
                 emit_line("    push rax");
+                emit_line("    push rdx");
                 extra_words = extra_words + 2;
             }
         } else if ptid >= 100 {
@@ -4460,6 +4460,9 @@ fn x64_gen_call(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
     // If extra_words == 1: pop r11 (arg6), pop r9..rdi (args 5..0), push r11 back on stack before call!
     if extra_words == 1 {
         emit_line("    pop r11");
+    } else if extra_words == 2 {
+        emit_line("    pop rax");
+        emit_line("    pop r11");
     }
     var ri: i64 = reg_slots.len - 1;
     while ri >= 0 {
@@ -4470,6 +4473,9 @@ fn x64_gen_call(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
         emit_line("    mov r10, [rsp]");
     }
     if extra_words == 1 {
+        emit_line("    push r11");
+    } else if extra_words == 2 {
+        emit_line("    push rax");
         emit_line("    push r11");
     }
     reg_slots.destroy();
@@ -4976,6 +4982,78 @@ fn x64_gen_stmt() -> void {
         g_loop_depth = g_loop_depth - 1;
         return;
     }
+    if accept(tk.TK_FOR) {
+        let np: i64 = cur_ptr(); let nl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_IDENT); // 'in'
+        let li: i64 = find_local(np, nl);
+        let loff: i64 = arr_get(g_loc_off, li);
+        x64_gen_expr();
+        emit_s("    mov [rbp - "); emit_i64(loff); emit_line("], rax");
+        expect(tk.TK_DOTDOT);
+        x64_gen_expr();
+        emit_line("    sub rsp, 16");
+        emit_line("    mov [rsp], rax");
+        let cond_l: i64 = new_lbl();
+        let step_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        arr_set(g_loop_cont, g_loop_depth, step_l);
+        arr_set(g_loop_brk, g_loop_depth, end_l);
+        g_loop_depth = g_loop_depth + 1;
+        emit_lbl(cond_l); emit_line(":");
+        emit_s("    mov rax, [rbp - "); emit_i64(loff); emit_line("]");
+        emit_line("    cmp rax, [rsp]");
+        emit_s("    jge "); emit_lbl(end_l); emit_nl();
+        x64_gen_block();
+        emit_lbl(step_l); emit_line(":");
+        emit_s("    mov rax, [rbp - "); emit_i64(loff); emit_line("]");
+        emit_line("    add rax, 1");
+        emit_s("    mov [rbp - "); emit_i64(loff); emit_line("], rax");
+        emit_s("    jmp "); emit_lbl(cond_l); emit_nl();
+        emit_lbl(end_l); emit_line(":");
+        emit_line("    add rsp, 16");
+        g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+    if accept(tk.TK_SWITCH) {
+        x64_gen_expr();
+        emit_line("    sub rsp, 16");
+        emit_line("    mov [rsp], rax");
+        expect(tk.TK_LBRACE);
+        let end_l: i64 = new_lbl();
+        while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+            if accept(tk.TK_CASE) {
+                let next_l: i64 = new_lbl();
+                x64_gen_expr();
+                expect(tk.TK_COLON);
+                emit_line("    cmp [rsp], rax");
+                emit_s("    jne "); emit_lbl(next_l); emit_nl();
+                x64_gen_block();
+                emit_s("    jmp "); emit_lbl(end_l); emit_nl();
+                emit_lbl(next_l); emit_line(":");
+            } else if accept(tk.TK_DEFAULT) {
+                expect(tk.TK_COLON);
+                x64_gen_block();
+                emit_s("    jmp "); emit_lbl(end_l); emit_nl();
+            } else {
+                compile_error("x86_64: expected case or default inside switch");
+            }
+        }
+        expect(tk.TK_RBRACE);
+        emit_lbl(end_l); emit_line(":");
+        emit_line("    add rsp, 16");
+        return;
+    }
+    if accept(tk.TK_STAR) {
+        x64_gen_unary();
+        emit_line("    push rax");
+        expect(tk.TK_EQ);
+        x64_gen_expr();
+        emit_line("    pop rcx");
+        emit_line("    mov [rcx], rax");
+        expect(tk.TK_SEMI);
+        return;
+    }
     if accept(tk.TK_BREAK) { expect(tk.TK_SEMI); emit_s("    jmp "); emit_lbl(arr_get(g_loop_brk, g_loop_depth - 1)); emit_nl(); return; }
     if accept(tk.TK_CONTINUE) { expect(tk.TK_SEMI); emit_s("    jmp "); emit_lbl(arr_get(g_loop_cont, g_loop_depth - 1)); emit_nl(); return; }
     if cur_k() == tk.TK_ASM { x64_gen_asm_stmt(); return; }
@@ -5067,9 +5145,11 @@ fn gen_all_x86_64() -> void {
         var pi: i64 = 0;
         while pi < pcount {
             let ptid: i64 = arr_get(g_param_tid, pstart + pi);
-            let psz: i64 = type_size_of(ptid);
+            var psz: i64 = type_size_of(ptid);
+            var p_is_ptr: i64 = 0;
+            if ptid >= 100 { psz = 8; p_is_ptr = 1; }
             off = off + psz;
-            add_local(arr_get(g_param_nptr, pstart + pi), arr_get(g_param_nlen, pstart + pi), ptid, off, psz, 0);
+            add_local(arr_get(g_param_nptr, pstart + pi), arr_get(g_param_nlen, pstart + pi), ptid, off, psz, p_is_ptr);
             pi = pi + 1;
         }
         let frame_size: i64 = prescan_locals(mid, g_pos, off);
@@ -5091,9 +5171,18 @@ fn gen_all_x86_64() -> void {
             let ptid: i64 = arr_get(g_param_tid, pstart + pi);
             let loff: i64 = arr_get(g_loc_off, loc_i);
             if ptid == 1 {
-                emit_s("    mov [rbp - "); emit_i64(loff); emit_s("], "); emit_line(x64_arg_reg(arg_i));
-                emit_s("    mov [rbp - "); emit_i64(loff - 8); emit_s("], "); emit_line(x64_arg_reg(arg_i + 1));
-                arg_i = arg_i + 2;
+                if arg_i + 1 < 6 {
+                    emit_s("    mov [rbp - "); emit_i64(loff); emit_s("], "); emit_line(x64_arg_reg(arg_i));
+                    emit_s("    mov [rbp - "); emit_i64(loff - 8); emit_s("], "); emit_line(x64_arg_reg(arg_i + 1));
+                    arg_i = arg_i + 2;
+                } else {
+                    let s0: i64 = 16 + (arg_i - 6) * 8;
+                    emit_s("    mov rax, [rbp + "); emit_i64(s0); emit_line("]");
+                    emit_s("    mov [rbp - "); emit_i64(loff); emit_line("], rax");
+                    emit_s("    mov rax, [rbp + "); emit_i64(s0 + 8); emit_line("]");
+                    emit_s("    mov [rbp - "); emit_i64(loff - 8); emit_line("], rax");
+                    arg_i = arg_i + 2;
+                }
             } else if arg_i < 6 {
                 emit_s("    mov [rbp - "); emit_i64(loff); emit_s("], "); emit_line(x64_arg_reg(arg_i));
                 arg_i = arg_i + 1;
