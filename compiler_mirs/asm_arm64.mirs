@@ -1,0 +1,938 @@
+// compiler_mirs/asm_arm64.mirs
+// Mirelia 内置 ARM64 (AArch64) 汇编器 + Apple Mach-O 64-bit 目标文件 (.o) 生成器
+// 100% 纯 Mirelia 编写，零外部汇编器依赖，直接将汇编文本编码为 32 位 ARM64 机器码与 Mach-O .o
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, memcpy, PAGE_SIZE } from "std/mem";
+import { raw_eq } from "std/str";
+import { Fs } from "std/fs";
+import { Error } from "std/err";
+import * as rt from "std/rt";
+import { File } from "std/io";
+
+// 内部页内存分配
+var a_arena: i64 = 0;
+var a_arena_off: i64 = 0;
+
+fn a_alloc(bytes: i64) -> i64 {
+    let al: i64 = ((bytes + 7) / 8) * 8;
+    if a_arena == 0 {
+        a_arena = alloc_pages(16777216); // 16MB demand-paged
+        a_arena_off = 0;
+    }
+    let p: i64 = a_arena + a_arena_off;
+    a_arena_off = a_arena_off + al;
+    return p;
+}
+
+fn a_get(base: i64, idx: i64) -> i64 { return load_u64(base + idx * 8); }
+fn a_set(base: i64, idx: i64, v: i64) -> void { store_u64(base + idx * 8, v); }
+
+fn put_u16(buf: i64, off: i64, v: i64) -> void {
+    store_u8(buf + off, v & 255);
+    store_u8(buf + off + 1, (v >> 8) & 255);
+}
+
+fn put_u32(buf: i64, off: i64, v: i64) -> void {
+    store_u8(buf + off, v & 255);
+    store_u8(buf + off + 1, (v >> 8) & 255);
+    store_u8(buf + off + 2, (v >> 16) & 255);
+    store_u8(buf + off + 3, (v >> 24) & 255);
+}
+
+fn put_u64(buf: i64, off: i64, v: i64) -> void {
+    put_u32(buf, off, v);
+    put_u32(buf, off + 4, (v >> 32) & 4294967295);
+}
+
+// Section buffers
+var g_text_buf: i64 = 0;
+var g_text_len: i64 = 0;
+var g_const_buf: i64 = 0;
+var g_const_len: i64 = 0;
+var g_data_buf: i64 = 0;
+var g_data_len: i64 = 0;
+
+// Symbol table: [nptr, nlen, sect (0=undef, 1=text, 2=const, 3=data), off, is_globl]
+var g_sym_cnt: i64 = 0;
+var g_sym_nptr: i64 = 0;
+var g_sym_nlen: i64 = 0;
+var g_sym_sect: i64 = 0;
+var g_sym_off: i64 = 0;
+var g_sym_globl: i64 = 0;
+
+// Numeric local labels (1:, 2:, ...): [num, text_off]
+var g_numlbl_cnt: i64 = 0;
+var g_numlbl_num: i64 = 0;
+var g_numlbl_off: i64 = 0;
+
+// Branch fixups: [text_off, kind (0=b, 1=bl, 2=cbz, 3=b.cond), cond_or_reg, is_numlbl (0=sym, 1=fwd, 2=bwd), target_ptr_or_num, target_len]
+var g_fix_cnt: i64 = 0;
+var g_fix_off: i64 = 0;
+var g_fix_kind: i64 = 0;
+var g_fix_extra: i64 = 0;
+var g_fix_isnum: i64 = 0;
+var g_fix_tptr: i64 = 0;
+var g_fix_tlen: i64 = 0;
+
+// Mach-O text relocations: [r_addr, r_symidx, r_pcrel, r_len, r_ext, r_type]
+var g_rel_cnt: i64 = 0;
+var g_rel_addr: i64 = 0;
+var g_rel_sym: i64 = 0;
+var g_rel_pcrel: i64 = 0;
+var g_rel_type: i64 = 0;
+
+fn asm_init() -> void {
+    a_arena = 0;
+    a_arena_off = 0;
+    g_text_buf = a_alloc(4194304);
+    g_text_len = 0;
+    g_const_buf = a_alloc(1048576);
+    g_const_len = 0;
+    g_data_buf = a_alloc(262144);
+    g_data_len = 0;
+
+    g_sym_cnt = 0;
+    g_sym_nptr = a_alloc(8192 * 8);
+    g_sym_nlen = a_alloc(8192 * 8);
+    g_sym_sect = a_alloc(8192 * 8);
+    g_sym_off = a_alloc(8192 * 8);
+    g_sym_globl = a_alloc(8192 * 8);
+
+    g_numlbl_cnt = 0;
+    g_numlbl_num = a_alloc(4096 * 8);
+    g_numlbl_off = a_alloc(4096 * 8);
+
+    g_fix_cnt = 0;
+    g_fix_off = a_alloc(16384 * 8);
+    g_fix_kind = a_alloc(16384 * 8);
+    g_fix_extra = a_alloc(16384 * 8);
+    g_fix_isnum = a_alloc(16384 * 8);
+    g_fix_tptr = a_alloc(16384 * 8);
+    g_fix_tlen = a_alloc(16384 * 8);
+
+    g_rel_cnt = 0;
+    g_rel_addr = a_alloc(16384 * 8);
+    g_rel_sym = a_alloc(16384 * 8);
+    g_rel_pcrel = a_alloc(16384 * 8);
+    g_rel_type = a_alloc(16384 * 8);
+}
+
+fn find_or_add_sym(ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_sym_cnt {
+        if raw_eq(a_get(g_sym_nptr, i), a_get(g_sym_nlen, i), ptr, len) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let idx: i64 = g_sym_cnt;
+    g_sym_cnt = g_sym_cnt + 1;
+    a_set(g_sym_nptr, idx, ptr);
+    a_set(g_sym_nlen, idx, len);
+    a_set(g_sym_sect, idx, 0);
+    a_set(g_sym_off, idx, 0);
+    a_set(g_sym_globl, idx, 0);
+    return idx;
+}
+
+fn add_reloc(addr: i64, sym_idx: i64, pcrel: i64, rtype: i64) -> void {
+    let i: i64 = g_rel_cnt;
+    g_rel_cnt = g_rel_cnt + 1;
+    a_set(g_rel_addr, i, addr);
+    a_set(g_rel_sym, i, sym_idx);
+    a_set(g_rel_pcrel, i, pcrel);
+    a_set(g_rel_type, i, rtype);
+}
+
+fn emit_insn(word: i64) -> void {
+    put_u32(g_text_buf, g_text_len, word);
+    g_text_len = g_text_len + 4;
+}
+
+fn add_fixup(kind: i64, extra: i64, isnum: i64, tptr: i64, tlen: i64) -> void {
+    let i: i64 = g_fix_cnt;
+    g_fix_cnt = g_fix_cnt + 1;
+    a_set(g_fix_off, i, g_text_len);
+    a_set(g_fix_kind, i, kind);
+    a_set(g_fix_extra, i, extra);
+    a_set(g_fix_isnum, i, isnum);
+    a_set(g_fix_tptr, i, tptr);
+    a_set(g_fix_tlen, i, tlen);
+}
+
+// =============================================================================
+// Line parsing helpers (using module cursor g_lp)
+// =============================================================================
+
+var g_lp: i64 = 0;
+
+fn is_ws(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\r'; }
+
+fn skip_ws(buf: i64, end: i64) -> void {
+    while g_lp < end && is_ws(load_u8(buf + g_lp)) { g_lp = g_lp + 1; }
+}
+
+fn parse_int(buf: i64, end: i64) -> i64 {
+    skip_ws(buf, end);
+    if g_lp < end && load_u8(buf + g_lp) == '#' { g_lp = g_lp + 1; }
+    var neg: i64 = 0;
+    if g_lp < end && load_u8(buf + g_lp) == '-' { neg = 1; g_lp = g_lp + 1; }
+    var val: i64 = 0;
+    if g_lp + 1 < end && load_u8(buf + g_lp) == '0' && (load_u8(buf + g_lp + 1) == 'x' || load_u8(buf + g_lp + 1) == 'X') {
+        g_lp = g_lp + 2;
+        while g_lp < end {
+            let c: i64 = load_u8(buf + g_lp);
+            if c >= '0' && c <= '9' { val = val * 16 + (c - '0'); g_lp = g_lp + 1; }
+            else if c >= 'a' && c <= 'f' { val = val * 16 + 10 + (c - 'a'); g_lp = g_lp + 1; }
+            else if c >= 'A' && c <= 'F' { val = val * 16 + 10 + (c - 'A'); g_lp = g_lp + 1; }
+            else { break; }
+        }
+    } else {
+        while g_lp < end {
+            let c: i64 = load_u8(buf + g_lp);
+            if c >= '0' && c <= '9' { val = val * 10 + (c - '0'); g_lp = g_lp + 1; }
+            else { break; }
+        }
+    }
+    if neg == 1 { val = -val; }
+    return val;
+}
+
+fn parse_reg(buf: i64, end: i64) -> i64 {
+    skip_ws(buf, end);
+    if g_lp + 1 < end && load_u8(buf + g_lp) == 's' && load_u8(buf + g_lp + 1) == 'p' {
+        g_lp = g_lp + 2;
+        return 31;
+    }
+    if g_lp + 2 < end && load_u8(buf + g_lp) == 'x' && load_u8(buf + g_lp + 1) == 'z' && load_u8(buf + g_lp + 2) == 'r' {
+        g_lp = g_lp + 3;
+        return 31;
+    }
+    if g_lp < end && (load_u8(buf + g_lp) == 'x' || load_u8(buf + g_lp) == 'w') {
+        g_lp = g_lp + 1;
+        return parse_int(buf, end);
+    }
+    return -1;
+}
+
+fn skip_comma(buf: i64, end: i64) -> void {
+    skip_ws(buf, end);
+    if g_lp < end && load_u8(buf + g_lp) == ',' { g_lp = g_lp + 1; }
+    skip_ws(buf, end);
+}
+
+fn cond_code(ptr: i64, len: i64) -> i64 {
+    if raw_eq(ptr, len, "eq".ptr as i64, 2) { return 0; }
+    if raw_eq(ptr, len, "ne".ptr as i64, 2) { return 1; }
+    if raw_eq(ptr, len, "cs".ptr as i64, 2) || raw_eq(ptr, len, "hs".ptr as i64, 2) { return 2; }
+    if raw_eq(ptr, len, "cc".ptr as i64, 2) || raw_eq(ptr, len, "lo".ptr as i64, 2) { return 3; }
+    if raw_eq(ptr, len, "ge".ptr as i64, 2) { return 10; }
+    if raw_eq(ptr, len, "lt".ptr as i64, 2) { return 11; }
+    if raw_eq(ptr, len, "gt".ptr as i64, 2) { return 12; }
+    if raw_eq(ptr, len, "le".ptr as i64, 2) { return 13; }
+    return 14;
+}
+
+fn find_char(buf: i64, pos: i64, end: i64, ch: i64) -> i64 {
+    var p: i64 = pos;
+    while p < end {
+        if load_u8(buf + p) == ch { return p; }
+        p = p + 1;
+    }
+    return -1;
+}
+
+fn assemble_line(buf: i64, start: i64, end_raw: i64, cur_sect: i64) -> i64 {
+    // Strip // comments
+    var end: i64 = end_raw;
+    var k: i64 = start;
+    while k + 1 < end {
+        if load_u8(buf + k) == '/' && load_u8(buf + k + 1) == '/' {
+            end = k;
+            break;
+        }
+        k = k + 1;
+    }
+    g_lp = start;
+    skip_ws(buf, end);
+    while end > g_lp && is_ws(load_u8(buf + end - 1)) { end = end - 1; }
+    if g_lp >= end { return cur_sect; }
+
+    // Label: ends with ':'
+    if load_u8(buf + end - 1) == ':' {
+        let llen: i64 = end - 1 - g_lp;
+        let c0: i64 = load_u8(buf + g_lp);
+        if c0 >= '0' && c0 <= '9' {
+            let lnum: i64 = parse_int(buf, end - 1);
+            let idx: i64 = g_numlbl_cnt;
+            g_numlbl_cnt = g_numlbl_cnt + 1;
+            a_set(g_numlbl_num, idx, lnum);
+            a_set(g_numlbl_off, idx, g_text_len);
+            return cur_sect;
+        }
+        let si: i64 = find_or_add_sym(buf + g_lp, llen);
+        a_set(g_sym_sect, si, cur_sect);
+        if cur_sect == 1 { a_set(g_sym_off, si, g_text_len); }
+        else if cur_sect == 2 { a_set(g_sym_off, si, g_const_len); }
+        else if cur_sect == 3 { a_set(g_sym_off, si, g_data_len); }
+        return cur_sect;
+    }
+
+    // Read mnemonic / directive
+    let mstart: i64 = g_lp;
+    while g_lp < end && !is_ws(load_u8(buf + g_lp)) { g_lp = g_lp + 1; }
+    let mptr: i64 = buf + mstart;
+    let mlen: i64 = g_lp - mstart;
+    skip_ws(buf, end);
+
+    // Directives
+    if raw_eq(mptr, mlen, ".section".ptr as i64, 8) {
+        if find_char(buf, g_lp, end, 'c') >= 0 && raw_eq(buf + g_lp, 14, "__TEXT,__const".ptr as i64, 14) { return 2; }
+        if raw_eq(buf + g_lp, 13, "__DATA,__data".ptr as i64, 13) { return 3; }
+        return 1;
+    }
+    if raw_eq(mptr, mlen, ".p2align".ptr as i64, 8) {
+        let pw: i64 = parse_int(buf, end);
+        let align: i64 = 1 << pw;
+        if cur_sect == 2 {
+            while (g_const_len % align) != 0 { store_u8(g_const_buf + g_const_len, 0); g_const_len = g_const_len + 1; }
+        } else if cur_sect == 3 {
+            while (g_data_len % align) != 0 { store_u8(g_data_buf + g_data_len, 0); g_data_len = g_data_len + 1; }
+        }
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, ".globl".ptr as i64, 6) {
+        let si: i64 = find_or_add_sym(buf + g_lp, end - g_lp);
+        a_set(g_sym_globl, si, 1);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, ".quad".ptr as i64, 5) {
+        let qv: i64 = parse_int(buf, end);
+        put_u64(g_data_buf, g_data_len, qv);
+        g_data_len = g_data_len + 8;
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, ".byte".ptr as i64, 5) {
+        while g_lp < end {
+            let bv: i64 = parse_int(buf, end);
+            store_u8(g_const_buf + g_const_len, bv & 255);
+            g_const_len = g_const_len + 1;
+            skip_comma(buf, end);
+        }
+        return cur_sect;
+    }
+
+    // Simple zero-operand instructions
+    if raw_eq(mptr, mlen, "ret".ptr as i64, 3) { emit_insn(0xD65F03C0); return cur_sect; }
+    if raw_eq(mptr, mlen, "nop".ptr as i64, 3) { emit_insn(0xD503201F); return cur_sect; }
+    if raw_eq(mptr, mlen, "dmb".ptr as i64, 3) { emit_insn(0xD5033BBF); return cur_sect; }
+    if raw_eq(mptr, mlen, "svc".ptr as i64, 3) {
+        let imm: i64 = parse_int(buf, end);
+        emit_insn(0xD4000001 | ((imm & 65535) << 5));
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "brk".ptr as i64, 3) {
+        let imm: i64 = parse_int(buf, end);
+        emit_insn(0xD4200000 | ((imm & 65535) << 5));
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "blr".ptr as i64, 3) {
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0xD63F0000 | (rn << 5));
+        return cur_sect;
+    }
+
+    // Branches: b, bl, b.<cond>, cbz
+    if raw_eq(mptr, mlen, "b".ptr as i64, 1) || raw_eq(mptr, mlen, "bl".ptr as i64, 2) {
+        var kind: i64 = 0;
+        if mlen == 2 { kind = 1; }
+        let last_ch: i64 = load_u8(buf + end - 1);
+        let c0: i64 = load_u8(buf + g_lp);
+        if c0 >= '0' && c0 <= '9' && (last_ch == 'f' || last_ch == 'b') {
+            let lnum: i64 = parse_int(buf, end - 1);
+            var dir: i64 = 1;
+            if last_ch == 'b' { dir = 2; }
+            add_fixup(kind, 0, dir, lnum, 0);
+        } else {
+            add_fixup(kind, 0, 0, buf + g_lp, end - g_lp);
+        }
+        if kind == 1 { emit_insn(0x94000000); } else { emit_insn(0x14000000); }
+        return cur_sect;
+    }
+    if mlen >= 3 && load_u8(mptr) == 'b' && load_u8(mptr + 1) == '.' {
+        let cc: i64 = cond_code(mptr + 2, mlen - 2);
+        let last_ch: i64 = load_u8(buf + end - 1);
+        let c0: i64 = load_u8(buf + g_lp);
+        if c0 >= '0' && c0 <= '9' && (last_ch == 'f' || last_ch == 'b') {
+            let lnum: i64 = parse_int(buf, end - 1);
+            var dir: i64 = 1;
+            if last_ch == 'b' { dir = 2; }
+            add_fixup(3, cc, dir, lnum, 0);
+        } else {
+            add_fixup(3, cc, 0, buf + g_lp, end - g_lp);
+        }
+        emit_insn(0x54000000 | cc);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "cbz".ptr as i64, 3) {
+        let rt_r: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let last_ch: i64 = load_u8(buf + end - 1);
+        let c0: i64 = load_u8(buf + g_lp);
+        if c0 >= '0' && c0 <= '9' && (last_ch == 'f' || last_ch == 'b') {
+            let lnum: i64 = parse_int(buf, end - 1);
+            var dir: i64 = 1;
+            if last_ch == 'b' { dir = 2; }
+            add_fixup(2, rt_r, dir, lnum, 0);
+        } else {
+            add_fixup(2, rt_r, 0, buf + g_lp, end - g_lp);
+        }
+        emit_insn(0xB4000000 | rt_r);
+        return cur_sect;
+    }
+
+    // adrp xd, sym@PAGE
+    if raw_eq(mptr, mlen, "adrp".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let at_pos: i64 = find_char(buf, g_lp, end, '@');
+        let si: i64 = find_or_add_sym(buf + g_lp, at_pos - g_lp);
+        add_reloc(g_text_len, si, 1, 3); // ARM64_RELOC_PAGE21 = 3
+        emit_insn(0x90000000 | rd);
+        return cur_sect;
+    }
+
+    // mov / movz / movk
+    if raw_eq(mptr, mlen, "mov".ptr as i64, 3) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        if load_u8(buf + g_lp) == '#' {
+            let imm: i64 = parse_int(buf, end);
+            emit_insn(0xD2800000 | ((imm & 65535) << 5) | rd);
+            return cur_sect;
+        }
+        let rm: i64 = parse_reg(buf, end);
+        if rd == 31 || rm == 31 {
+            emit_insn(0x91000000 | (rm << 5) | rd);
+        } else {
+            emit_insn(0xAA0003E0 | (rm << 16) | rd);
+        }
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "movz".ptr as i64, 4) || raw_eq(mptr, mlen, "movk".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let imm: i64 = parse_int(buf, end);
+        var shift: i64 = 0;
+        skip_comma(buf, end);
+        if g_lp < end {
+            g_lp = g_lp + 3; // skip "lsl"
+            let sh: i64 = parse_int(buf, end);
+            shift = sh / 16;
+        }
+        var op_base: i64 = 0xD2800000;
+        if load_u8(mptr + 3) == 'k' { op_base = 0xF2800000; }
+        emit_insn(op_base | ((shift & 3) << 21) | ((imm & 65535) << 5) | rd);
+        return cur_sect;
+    }
+
+    // add / sub
+    if raw_eq(mptr, mlen, "add".ptr as i64, 3) || raw_eq(mptr, mlen, "sub".ptr as i64, 3) {
+        var sub_flag: i64 = 0;
+        if load_u8(mptr) == 's' { sub_flag = 1; }
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let at_pos: i64 = find_char(buf, g_lp, end, '@');
+        if at_pos >= 0 {
+            let si: i64 = find_or_add_sym(buf + g_lp, at_pos - g_lp);
+            add_reloc(g_text_len, si, 0, 4); // ARM64_RELOC_PAGEOFF12 = 4
+            emit_insn(0x91000000 | (rn << 5) | rd);
+            return cur_sect;
+        }
+        if load_u8(buf + g_lp) == '#' {
+            let imm: i64 = parse_int(buf, end);
+            var base_op: i64 = 0x91000000;
+            if sub_flag == 1 { base_op = 0xD1000000; }
+            emit_insn(base_op | ((imm & 4095) << 10) | (rn << 5) | rd);
+            return cur_sect;
+        }
+        let rm: i64 = parse_reg(buf, end);
+        var r_op: i64 = 0x8B000000;
+        if sub_flag == 1 { r_op = 0xCB000000; }
+        emit_insn(r_op | (rm << 16) | (rn << 5) | rd);
+        return cur_sect;
+    }
+
+    // neg / clz / rbit
+    if raw_eq(mptr, mlen, "neg".ptr as i64, 3) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rm: i64 = parse_reg(buf, end);
+        emit_insn(0xCB0003E0 | (rm << 16) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "clz".ptr as i64, 3) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0xDAC01000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "rbit".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0xDAC00000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+
+    // 3-reg ALU: mul, sdiv, and, orr, eor, lsl, asr
+    if raw_eq(mptr, mlen, "mul".ptr as i64, 3) || raw_eq(mptr, mlen, "sdiv".ptr as i64, 4) ||
+       raw_eq(mptr, mlen, "and".ptr as i64, 3) || raw_eq(mptr, mlen, "orr".ptr as i64, 3) ||
+       raw_eq(mptr, mlen, "eor".ptr as i64, 3) || raw_eq(mptr, mlen, "lsl".ptr as i64, 3) ||
+       raw_eq(mptr, mlen, "asr".ptr as i64, 3) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rm: i64 = parse_reg(buf, end);
+        var op: i64 = 0x9B007C00; // mul
+        if raw_eq(mptr, mlen, "sdiv".ptr as i64, 4) { op = 0x9AC00C00; }
+        else if raw_eq(mptr, mlen, "and".ptr as i64, 3) { op = 0x8A000000; }
+        else if raw_eq(mptr, mlen, "orr".ptr as i64, 3) { op = 0xAA000000; }
+        else if raw_eq(mptr, mlen, "eor".ptr as i64, 3) { op = 0xCA000000; }
+        else if raw_eq(mptr, mlen, "lsl".ptr as i64, 3) { op = 0x9AC02000; }
+        else if raw_eq(mptr, mlen, "asr".ptr as i64, 3) { op = 0x9AC02800; }
+        emit_insn(op | (rm << 16) | (rn << 5) | rd);
+        return cur_sect;
+    }
+
+    // msub rd, rn, rm, ra
+    if raw_eq(mptr, mlen, "msub".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rm: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let ra: i64 = parse_reg(buf, end);
+        emit_insn(0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+        return cur_sect;
+    }
+
+    // cmp rn, rm / #imm
+    if raw_eq(mptr, mlen, "cmp".ptr as i64, 3) {
+        let rn: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        if load_u8(buf + g_lp) == '#' {
+            let imm: i64 = parse_int(buf, end);
+            emit_insn(0xF100001F | ((imm & 4095) << 10) | (rn << 5));
+        } else {
+            let rm: i64 = parse_reg(buf, end);
+            emit_insn(0xEB00001F | (rm << 16) | (rn << 5));
+        }
+        return cur_sect;
+    }
+
+    // cset rd, cond
+    if raw_eq(mptr, mlen, "cset".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let cc: i64 = cond_code(buf + g_lp, end - g_lp);
+        emit_insn(0x9A9F07E0 | ((cc ^ 1) << 12) | rd);
+        return cur_sect;
+    }
+
+    // stp / ldp
+    if raw_eq(mptr, mlen, "stp".ptr as i64, 3) || raw_eq(mptr, mlen, "ldp".ptr as i64, 3) {
+        var is_ldp: i64 = 0;
+        if load_u8(mptr) == 'l' { is_ldp = 1; }
+        let rt1: i64 = parse_reg(buf, end);
+        skip_comma(buf, end);
+        let rt2: i64 = parse_reg(buf, end);
+        let lb: i64 = find_char(buf, g_lp, end, '[');
+        let rb: i64 = find_char(buf, lb + 1, end, ']');
+        g_lp = lb + 1;
+        let rn: i64 = parse_reg(buf, rb);
+        let has_bang: bool = (rb + 1 < end && load_u8(buf + rb + 1) == '!');
+        var imm: i64 = 0;
+        var mode_op: i64 = 0xA9000000;
+        if rb + 1 < end && !has_bang {
+            g_lp = rb + 1;
+            skip_comma(buf, end);
+            imm = parse_int(buf, end);
+            if is_ldp == 1 { mode_op = 0xA8C00000; } else { mode_op = 0xA8800000; }
+        } else {
+            let cm: i64 = find_char(buf, g_lp, rb, ',');
+            if cm >= 0 {
+                g_lp = cm + 1;
+                imm = parse_int(buf, rb);
+            }
+            if has_bang {
+                if is_ldp == 1 { mode_op = 0xA9C00000; } else { mode_op = 0xA9800000; }
+            } else {
+                if is_ldp == 1 { mode_op = 0xA9400000; } else { mode_op = 0xA9000000; }
+            }
+        }
+        let imm7: i64 = (imm / 8) & 127;
+        emit_insn(mode_op | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
+        return cur_sect;
+    }
+
+    // ldrb / strb
+    if raw_eq(mptr, mlen, "ldrb".ptr as i64, 4) || raw_eq(mptr, mlen, "strb".ptr as i64, 4) {
+        var is_ld: i64 = 0;
+        if load_u8(mptr) == 'l' { is_ld = 1; }
+        let rt_reg: i64 = parse_reg(buf, end);
+        let lb: i64 = find_char(buf, g_lp, end, '[');
+        let rb: i64 = find_char(buf, lb + 1, end, ']');
+        g_lp = lb + 1;
+        let rn: i64 = parse_reg(buf, rb);
+        let cm: i64 = find_char(buf, g_lp, rb, ',');
+        if cm >= 0 {
+            g_lp = cm + 1;
+            let rm: i64 = parse_reg(buf, rb);
+            if is_ld == 1 { emit_insn(0x38606800 | (rm << 16) | (rn << 5) | rt_reg); }
+            else { emit_insn(0x38206800 | (rm << 16) | (rn << 5) | rt_reg); }
+        } else {
+            if is_ld == 1 { emit_insn(0x39400000 | (rn << 5) | rt_reg); }
+            else { emit_insn(0x39000000 | (rn << 5) | rt_reg); }
+        }
+        return cur_sect;
+    }
+
+    // ldr / str (64-bit)
+    if raw_eq(mptr, mlen, "ldr".ptr as i64, 3) || raw_eq(mptr, mlen, "str".ptr as i64, 3) {
+        var is_ld: i64 = 0;
+        if load_u8(mptr) == 'l' { is_ld = 1; }
+        let rt_reg: i64 = parse_reg(buf, end);
+        let lb: i64 = find_char(buf, g_lp, end, '[');
+        let rb: i64 = find_char(buf, lb + 1, end, ']');
+        g_lp = lb + 1;
+        let rn: i64 = parse_reg(buf, rb);
+        let has_bang: bool = (rb + 1 < end && load_u8(buf + rb + 1) == '!');
+
+        // Post-index: [rn], #imm
+        if rb + 1 < end && !has_bang {
+            g_lp = rb + 1;
+            skip_comma(buf, end);
+            let imm: i64 = parse_int(buf, end);
+            var op_po: i64 = 0xF8000400;
+            if is_ld == 1 { op_po = 0xF8400400; }
+            emit_insn(op_po | ((imm & 511) << 12) | (rn << 5) | rt_reg);
+            return cur_sect;
+        }
+
+        let cm: i64 = find_char(buf, g_lp, rb, ',');
+        if cm < 0 {
+            var op_z: i64 = 0xF9000000;
+            if is_ld == 1 { op_z = 0xF9400000; }
+            emit_insn(op_z | (rn << 5) | rt_reg);
+            return cur_sect;
+        }
+
+        g_lp = cm + 1;
+        skip_ws(buf, rb);
+        // sym@PAGEOFF
+        let at_pos: i64 = find_char(buf, g_lp, rb, '@');
+        if at_pos >= 0 {
+            let si: i64 = find_or_add_sym(buf + g_lp, at_pos - g_lp);
+            add_reloc(g_text_len, si, 0, 4); // ARM64_RELOC_PAGEOFF12 = 4
+            var op_pg: i64 = 0xF9000000;
+            if is_ld == 1 { op_pg = 0xF9400000; }
+            emit_insn(op_pg | (rn << 5) | rt_reg);
+            return cur_sect;
+        }
+
+        // Register-indexed: [rn, rm, lsl #3]
+        if load_u8(buf + g_lp) == 'x' {
+            let rm: i64 = parse_reg(buf, rb);
+            if is_ld == 1 { emit_insn(0xF8607800 | (rm << 16) | (rn << 5) | rt_reg); }
+            else { emit_insn(0xF8207800 | (rm << 16) | (rn << 5) | rt_reg); }
+            return cur_sect;
+        }
+
+        // Immediate offset: [rn, #imm] or [rn, #imm]!
+        let imm: i64 = parse_int(buf, rb);
+        if has_bang {
+            var op_pre: i64 = 0xF8000C00;
+            if is_ld == 1 { op_pre = 0xF8400C00; }
+            emit_insn(op_pre | ((imm & 511) << 12) | (rn << 5) | rt_reg);
+            return cur_sect;
+        }
+        if imm < 0 {
+            var op_un: i64 = 0xF8000000; // STUR
+            if is_ld == 1 { op_un = 0xF8400000; } // LDUR
+            emit_insn(op_un | ((imm & 511) << 12) | (rn << 5) | rt_reg);
+            return cur_sect;
+        }
+        var op_sc: i64 = 0xF9000000;
+        if is_ld == 1 { op_sc = 0xF9400000; }
+        emit_insn(op_sc | (((imm / 8) & 4095) << 10) | (rn << 5) | rt_reg);
+        return cur_sect;
+    }
+
+    let err: File = File.stderr();
+    err.write("[asm_arm64] Unsupported instruction: ");
+    err.write_raw(buf + start, end - start);
+    err.writeln("");
+    rt.exit(1);
+}
+
+fn resolve_fixups() -> void {
+    var i: i64 = 0;
+    while i < g_fix_cnt {
+        let foff: i64 = a_get(g_fix_off, i);
+        let kind: i64 = a_get(g_fix_kind, i);
+        let extra: i64 = a_get(g_fix_extra, i);
+        let isnum: i64 = a_get(g_fix_isnum, i);
+        let tptr: i64 = a_get(g_fix_tptr, i);
+        let tlen: i64 = a_get(g_fix_tlen, i);
+
+        var target_off: i64 = -1;
+        if isnum == 1 {
+            // Forward numeric label: first label with num == tptr and off > foff
+            var j: i64 = 0;
+            while j < g_numlbl_cnt {
+                if a_get(g_numlbl_num, j) == tptr && a_get(g_numlbl_off, j) > foff {
+                    target_off = a_get(g_numlbl_off, j);
+                    break;
+                }
+                j = j + 1;
+            }
+        } else if isnum == 2 {
+            // Backward numeric label
+            var j: i64 = g_numlbl_cnt - 1;
+            while j >= 0 {
+                if a_get(g_numlbl_num, j) == tptr && a_get(g_numlbl_off, j) <= foff {
+                    target_off = a_get(g_numlbl_off, j);
+                    break;
+                }
+                j = j - 1;
+            }
+        } else {
+            let si: i64 = find_or_add_sym(tptr, tlen);
+            if a_get(g_sym_sect, si) == 1 {
+                target_off = a_get(g_sym_off, si);
+            } else {
+                // External function symbol -> emit ARM64_RELOC_BRANCH26 (2)
+                add_reloc(foff, si, 1, 2);
+                i = i + 1;
+                continue;
+            }
+        }
+
+        let rel_words: i64 = (target_off - foff) / 4;
+        if kind == 0 {
+            put_u32(g_text_buf, foff, 0x14000000 | (rel_words & 67108863));
+        } else if kind == 1 {
+            put_u32(g_text_buf, foff, 0x94000000 | (rel_words & 67108863));
+        } else if kind == 2 {
+            put_u32(g_text_buf, foff, 0xB4000000 | ((rel_words & 524287) << 5) | extra);
+        } else if kind == 3 {
+            put_u32(g_text_buf, foff, 0x54000000 | ((rel_words & 524287) << 5) | extra);
+        }
+        i = i + 1;
+    }
+}
+
+fn write_sect_name(buf: i64, off: i64, s: []u8) -> void {
+    memset(buf + off, 0, 16);
+    memcpy(buf + off, s.ptr as i64, s.len as i64);
+}
+
+// =============================================================================
+// Public API: Assemble ARM64 text buffer -> Mach-O 64-bit .o file
+// =============================================================================
+
+export fn assemble_to_macho_o(asm_ptr: i64, asm_len: i64, out_cstr: i64) -> (i64, Error) {
+    asm_init();
+
+    // Pass 1: Assemble line by line
+    var cur_sect: i64 = 1;
+    var i: i64 = 0;
+    while i < asm_len {
+        let lstart: i64 = i;
+        while i < asm_len && load_u8(asm_ptr + i) != 10 {
+            i = i + 1;
+        }
+        cur_sect = assemble_line(asm_ptr, lstart, i, cur_sect);
+        if i < asm_len { i = i + 1; }
+    }
+
+    // Pass 2: Resolve branch fixups & external relocations
+    resolve_fixups();
+
+    // Align section sizes
+    let text_sz: i64 = g_text_len;
+    let const_sz: i64 = ((g_const_len + 3) / 4) * 4;
+    let data_sz: i64 = ((g_data_len + 7) / 8) * 8;
+
+    // Build string table (starts with 1 zero byte)
+    let strtab: i64 = a_alloc(262144);
+    var strtab_len: i64 = 1;
+    store_u8(strtab, 0);
+    let sym_strx: i64 = a_alloc(g_sym_cnt * 8 + 8);
+    var si: i64 = 0;
+    while si < g_sym_cnt {
+        a_set(sym_strx, si, strtab_len);
+        let sp: i64 = a_get(g_sym_nptr, si);
+        let sl: i64 = a_get(g_sym_nlen, si);
+        memcpy(strtab + strtab_len, sp, sl);
+        store_u8(strtab + strtab_len + sl, 0);
+        strtab_len = strtab_len + sl + 1;
+        si = si + 1;
+    }
+    let strtab_aligned: i64 = ((strtab_len + 7) / 8) * 8;
+
+    // Mach-O layout offsets:
+    // Header: 32
+    // LC_SEGMENT_64 (72 + 3 * 80 = 312) + LC_BUILD_VERSION (24) + LC_SYMTAB (24) = 360
+    let sizeofcmds: i64 = 360;
+    let file_data_off: i64 = 32 + sizeofcmds; // 392 (8-byte aligned!)
+
+    let text_file_off: i64 = file_data_off;
+    let const_file_off: i64 = text_file_off + text_sz;
+    let data_file_off: i64 = ((const_file_off + const_sz + 7) / 8) * 8;
+    let reloc_file_off: i64 = ((data_file_off + data_sz + 7) / 8) * 8;
+    let symtab_file_off: i64 = reloc_file_off + g_rel_cnt * 8;
+    let strtab_file_off: i64 = symtab_file_off + g_sym_cnt * 16;
+    let total_size: i64 = strtab_file_off + strtab_aligned;
+
+    let out: i64 = alloc_pages(((total_size + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE);
+    memset(out, 0, total_size);
+
+    // 1. mach_header_64 (32 bytes)
+    put_u32(out, 0, 0xFEEDFACF);      // MH_MAGIC_64
+    put_u32(out, 4, 0x0100000C);      // CPU_TYPE_ARM64
+    put_u32(out, 8, 0);               // CPU_SUBTYPE_ARM64_ALL
+    put_u32(out, 12, 1);              // MH_OBJECT
+    put_u32(out, 16, 3);              // ncmds = 3
+    put_u32(out, 20, sizeofcmds);     // sizeofcmds
+    put_u32(out, 24, 0x2000);         // MH_SUBSECTIONS_VIA_SYMBOLS
+    put_u32(out, 28, 0);
+
+    // 2. LC_SEGMENT_64 (off 32, size 312)
+    let seg: i64 = 32;
+    let vm_text: i64 = 0;
+    let vm_const: i64 = text_sz;
+    let vm_data: i64 = ((vm_const + const_sz + 7) / 8) * 8;
+    let vmsize: i64 = vm_data + data_sz;
+    let filesize: i64 = (data_file_off + data_sz) - file_data_off;
+
+    put_u32(out, seg + 0, 0x19);      // LC_SEGMENT_64
+    put_u32(out, seg + 4, 312);       // cmdsize
+    put_u64(out, seg + 24, 0);        // vmaddr
+    put_u64(out, seg + 32, vmsize);   // vmsize
+    put_u64(out, seg + 40, file_data_off);
+    put_u64(out, seg + 48, filesize);
+    put_u32(out, seg + 56, 7);        // maxprot RWX
+    put_u32(out, seg + 60, 7);        // initprot RWX
+    put_u32(out, seg + 64, 3);        // nsects = 3
+    put_u32(out, seg + 68, 0);
+
+    // Section 1: __TEXT, __text (off 104, size 80)
+    let s1: i64 = seg + 72;
+    write_sect_name(out, s1 + 0, "__text");
+    write_sect_name(out, s1 + 16, "__TEXT");
+    put_u64(out, s1 + 32, vm_text);
+    put_u64(out, s1 + 40, text_sz);
+    put_u32(out, s1 + 48, text_file_off);
+    put_u32(out, s1 + 52, 2);         // align 2^2 = 4
+    put_u32(out, s1 + 56, reloc_file_off);
+    put_u32(out, s1 + 60, g_rel_cnt);
+    put_u32(out, s1 + 64, 0x80000400); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+    // Section 2: __TEXT, __const (off 184, size 80)
+    let s2: i64 = s1 + 80;
+    write_sect_name(out, s2 + 0, "__const");
+    write_sect_name(out, s2 + 16, "__TEXT");
+    put_u64(out, s2 + 32, vm_const);
+    put_u64(out, s2 + 40, const_sz);
+    put_u32(out, s2 + 48, const_file_off);
+    put_u32(out, s2 + 52, 2);
+    put_u32(out, s2 + 64, 0);
+
+    // Section 3: __DATA, __data (off 264, size 80)
+    let s3: i64 = s2 + 80;
+    write_sect_name(out, s3 + 0, "__data");
+    write_sect_name(out, s3 + 16, "__DATA");
+    put_u64(out, s3 + 32, vm_data);
+    put_u64(out, s3 + 40, data_sz);
+    put_u32(out, s3 + 48, data_file_off);
+    put_u32(out, s3 + 52, 3);         // align 2^3 = 8
+    put_u32(out, s3 + 64, 0);
+
+    // 3. LC_BUILD_VERSION (off 344, size 24)
+    let bv: i64 = seg + 312;
+    put_u32(out, bv + 0, 0x32);       // LC_BUILD_VERSION
+    put_u32(out, bv + 4, 24);
+    put_u32(out, bv + 8, 1);          // PLATFORM_MACOS
+    put_u32(out, bv + 12, 0x000E0000); // minos 14.0.0
+    put_u32(out, bv + 16, 0x000E0000); // sdk 14.0.0
+    put_u32(out, bv + 20, 0);          // ntools = 0
+
+    // 4. LC_SYMTAB (off 368, size 24)
+    let st: i64 = bv + 24;
+    put_u32(out, st + 0, 0x02);       // LC_SYMTAB
+    put_u32(out, st + 4, 24);
+    put_u32(out, st + 8, symtab_file_off);
+    put_u32(out, st + 12, g_sym_cnt);
+    put_u32(out, st + 16, strtab_file_off);
+    put_u32(out, st + 20, strtab_aligned);
+
+    // 5. Copy section payloads
+    if text_sz > 0 { memcpy(out + text_file_off, g_text_buf, text_sz); }
+    if g_const_len > 0 { memcpy(out + const_file_off, g_const_buf, g_const_len); }
+    if g_data_len > 0 { memcpy(out + data_file_off, g_data_buf, g_data_len); }
+
+    // 6. Write relocations (8 bytes each)
+    var ri: i64 = 0;
+    while ri < g_rel_cnt {
+        let roff: i64 = reloc_file_off + ri * 8;
+        let raddr: i64 = a_get(g_rel_addr, ri);
+        let rsym: i64 = a_get(g_rel_sym, ri);
+        let rpcrel: i64 = a_get(g_rel_pcrel, ri);
+        let rtype: i64 = a_get(g_rel_type, ri);
+        // r_info: symnum[0..23] | pcrel[24] | length=2[25..26] | extern=1[27] | type[28..31]
+        let rinfo: i64 = (rsym & 16777215) | (rpcrel << 24) | (2 << 25) | (1 << 27) | ((rtype & 15) << 28);
+        put_u32(out, roff, raddr);
+        put_u32(out, roff + 4, rinfo);
+        ri = ri + 1;
+    }
+
+    // 7. Write nlist_64 symbol table (16 bytes each)
+    si = 0;
+    while si < g_sym_cnt {
+        let noff: i64 = symtab_file_off + si * 16;
+        let sect: i64 = a_get(g_sym_sect, si);
+        let soff: i64 = a_get(g_sym_off, si);
+        let is_g: i64 = a_get(g_sym_globl, si);
+        put_u32(out, noff + 0, a_get(sym_strx, si));
+        var n_type: i64 = 0;
+        var n_val: i64 = 0;
+        if sect == 0 {
+            n_type = 1; // N_UNDF | N_EXT
+        } else {
+            n_type = 14 | is_g; // N_SECT (0x0e) | N_EXT (0x01 if global)
+            if sect == 1 { n_val = vm_text + soff; }
+            else if sect == 2 { n_val = vm_const + soff; }
+            else { n_val = vm_data + soff; }
+        }
+        store_u8(out + noff + 4, n_type);
+        store_u8(out + noff + 5, sect);
+        put_u16(out, noff + 6, 0);
+        put_u64(out, noff + 8, n_val);
+        si = si + 1;
+    }
+
+    // 8. Write string table
+    memcpy(out + strtab_file_off, strtab, strtab_len);
+
+    let (written, werr): (i64, Error) = Fs.write_all_cstr(out_cstr, out, total_size);
+    free_pages(out, ((total_size + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE);
+    return (written, werr);
+}

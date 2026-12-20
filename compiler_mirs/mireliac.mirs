@@ -13,6 +13,7 @@ import { StringBuilder, raw_eq, cstr_len } from "std/str";
 import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
 import { alloc_pages, memcpy, PAGE_SIZE } from "std/mem";
 import * as tk from "./token.mirs";
+import * as asm_arm64 from "./asm_arm64.mirs";
 
 // =============================================================================
 // 1. 全局表与辅助函数（基于 mmap 按需分页，零隐式堆分配）
@@ -4367,6 +4368,7 @@ fn main() -> i64 {
     var input_cstr: i64 = 0;
     var output_cstr: i64 = 0;
     var build_cstr: i64 = 0;
+    var emit_obj: i64 = 0;
     var opt_flag: i64 = make_cstr("-O2");
     var extra_links: Vec = Vec.create(16);
 
@@ -4375,6 +4377,9 @@ fn main() -> i64 {
         if args.eq(i, "-o") && i + 1 < args.count() {
             output_cstr = args.get_cstr(i + 1);
             i = i + 2;
+        } else if args.eq(i, "--emit-obj") {
+            emit_obj = 1;
+            i = i + 1;
         } else if args.eq(i, "--backend") && i + 1 < args.count() {
             if args.eq(i + 1, "llvm") {
                 g_backend_llvm = 1;
@@ -4409,6 +4414,12 @@ fn main() -> i64 {
         return 1;
     }
 
+    // Auto-enable built-in assembler when -o ends with ".o"
+    let out_len_chk: i64 = cstr_len(output_cstr);
+    if out_len_chk >= 2 && load_u8(output_cstr + out_len_chk - 2) == '.' && load_u8(output_cstr + out_len_chk - 1) == 'o' {
+        emit_obj = 1;
+    }
+
     load_module(input_cstr);
     if g_backend_llvm == 1 {
         gen_all_llvm();
@@ -4416,21 +4427,36 @@ fn main() -> i64 {
         gen_all_functions();
     }
 
-    let (_, werr): (i64, Error) = Fs.write_all_cstr(output_cstr, g_asm_buf, g_asm_len);
-    if werr.is_err() {
-        err.write("Error: ");
-        err.writeln(werr.msg);
-        return 1;
-    }
-
-    out.write("[mireliac-mirs] Compiled ");
-    out.write_i64(g_mod_count);
-    out.write(" module(s) -> ");
-    out.write_raw(output_cstr, cstr_len(output_cstr));
-    if g_backend_llvm == 1 {
-        out.writeln(" (llvm/aarch64-macos)");
+    if emit_obj == 1 && g_backend_llvm == 0 {
+        let (obj_sz, oerr): (i64, Error) = asm_arm64.assemble_to_macho_o(g_asm_buf, g_asm_len, output_cstr);
+        if oerr.is_err() {
+            err.write("Error: ");
+            err.writeln(oerr.msg);
+            return 1;
+        }
+        out.write("[mireliac-mirs] Assembled ");
+        out.write_i64(g_mod_count);
+        out.write(" module(s) via built-in ARM64 assembler -> ");
+        out.write_raw(output_cstr, out_len_chk);
+        out.write(" (");
+        out.write_i64(obj_sz);
+        out.writeln(" bytes Mach-O .o)");
     } else {
-        out.writeln(" (asm/aarch64-macos)");
+        let (_, werr): (i64, Error) = Fs.write_all_cstr(output_cstr, g_asm_buf, g_asm_len);
+        if werr.is_err() {
+            err.write("Error: ");
+            err.writeln(werr.msg);
+            return 1;
+        }
+        out.write("[mireliac-mirs] Compiled ");
+        out.write_i64(g_mod_count);
+        out.write(" module(s) -> ");
+        out.write_raw(output_cstr, out_len_chk);
+        if g_backend_llvm == 1 {
+            out.writeln(" (llvm/aarch64-macos)");
+        } else {
+            out.writeln(" (asm/aarch64-macos)");
+        }
     }
 
     if build_cstr != 0 {

@@ -19,8 +19,9 @@
 - `docs/SPEC.md`：Mirelia 语言设计规范文档
 - `compiler/mireliac.py`：Stage-0 引导编译器（Python，支持 `aarch64-macos` 与 `x86_64-linux`）
 - `compiler_mirs/`：Mirelia 自举编译器（纯 `.mirs` 实现，零 libc 调用）
-  - `compiler_mirs/token.mirs`：词法分析器
-  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表与 ARM64 代码生成器
+  - `compiler_mirs/token.mirs`：词法分析器（带行号跟踪）
+  - `compiler_mirs/asm_arm64.mirs`：内置 ARM64 汇编器 + Apple Mach-O 64-bit `.o` 目标文件生成器
+  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / LLVM IR 双后端与 `--build` 驱动
 - `std/`（零内置函数标准库）：
   - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间）
   - `std/cpu.mirs`：CPU 硬件原语（`load_u8`/`store_u8`、`load_u64`/`store_u64`、`memory_barrier`、`clz64`、`bitrev64`）
@@ -63,9 +64,8 @@ diff -q build/mireliac_stage2.s build/mireliac_stage3.s
 clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/m_oop.ll -o build/m_oop
 ./build/m_oop
 
-# 使用 LLVM IR 后端自举编译编译器自身（-O2 优化 + 固定点验证）
-./build/mireliac compiler_mirs/mireliac.mirs --backend llvm -o build/self_llvm1.ll
-clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/self_llvm1.ll -o build/mireliac_llvm_self
-./build/mireliac_llvm_self compiler_mirs/mireliac.mirs --backend llvm -o build/self_llvm2.ll
-diff -q build/self_llvm1.ll build/self_llvm2.ll
+# 使用内置 ARM64 汇编器直接生成 Mach-O .o 并自举（无需外部汇编器！）
+./build/mireliac compiler_mirs/mireliac.mirs -o build/mireliac_self1.o --build build/mireliac_self1
+./build/mireliac_self1 compiler_mirs/mireliac.mirs -o build/mireliac_self2.o
+diff -q build/mireliac_self1.o build/mireliac_self2.o
 ```
