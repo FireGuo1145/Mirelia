@@ -1,0 +1,51 @@
+// examples/ffi_demo.mirs
+// 演示 Mirelia 的外部 C 库 FFI 交互 (extern "C") 与进程 argc/argv 读取
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { load_u64 } from "std/cpu";
+
+// 声明外部 C 函数（来自外部 .o / .a / .dylib）
+extern "C" fn c_multiply_add(a: i64, b: i64, c: i64) -> i64;
+extern "C" fn c_cstr_len(s: i64) -> i64;
+
+// 也可以直接导出给 C 调用的 Mirelia 函数
+export(link_name = "mirelia_exported_square")
+fn square(x: i64) -> i64 {
+    return x * x;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia FFI & Args Demo ===");
+
+    // 1. 调用外部 C 目标文件中的函数
+    let res: i64 = c_multiply_add(6, 7, 10); // 6*7+10 = 52
+    out.write("FFI c_multiply_add(6, 7, 10) = ");
+    out.writeln_i64(res);
+    if res != 52 {
+        rt.panic("FFI c_multiply_add failed");
+    }
+
+    // 2. 读取 _start 捕获的 argc / argv
+    let n: i64 = rt.argc();
+    let argv_ptr: i64 = rt.argv();
+    out.write("argc = ");
+    out.writeln_i64(n);
+
+    var i: i64 = 0;
+    while i < n {
+        let arg_cstr: i64 = load_u64(argv_ptr + i * 8);
+        let arg_len: i64 = c_cstr_len(arg_cstr);
+        out.write("  argv[");
+        out.write_i64(i);
+        out.write("] = ");
+        out.write_raw(arg_cstr, arg_len);
+        out.writeln("");
+        i = i + 1;
+    }
+
+    out.writeln("=== FFI & Args PASSED! ===");
+    return 0;
+}

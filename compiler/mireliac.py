@@ -27,10 +27,10 @@ from typing import Dict, List, Optional, Tuple
 # =============================================================================
 
 KEYWORDS = {
-    "import", "export", "from", "as",
+    "import", "export", "from", "as", "extern",
     "fn", "naked", "static", "self", "let", "var", "const",
     "struct", "class",
-    "if", "else", "while", "return",
+    "if", "else", "while", "break", "continue", "return",
     "asm", "volatile",
     "mut", "true", "false", "void", "never",
 }
@@ -39,9 +39,12 @@ TOKEN_SPEC = [
     ("COMMENT_LINE", r"//[^\n]*"),
     ("COMMENT_BLOCK", r"/\*[\s\S]*?\*/"),
     ("STRING", r'"(?:\\.|[^"\\])*"'),
+    ("CHAR", r"'(?:\\.|[^'\\])'"),
     ("HEX", r"0[xX][0-9a-fA-F_]+"),
     ("INT", r"[0-9][0-9_]*"),
     ("ARROW", r"->"),
+    ("SHL", r"<<"),
+    ("SHR", r">>"),
     ("EQEQ", r"=="),
     ("NEQ", r"!="),
     ("LE", r"<="),
@@ -66,6 +69,7 @@ TOKEN_SPEC = [
     ("PERCENT", r"%"),
     ("AMP", r"&"),
     ("PIPE", r"\|"),
+    ("CARET", r"\^"),
     ("BANG", r"!"),
     ("LT", r"<"),
     ("GT", r">"),
@@ -167,11 +171,25 @@ class ImportDecl:
     line: int = 0
 
 
+def decode_char_literal(raw: str) -> int:
+    b = decode_string_literal('"' + raw[1:-1].replace("\\'", "'") + '"')
+    return b[0] if b else 0
+
+
 @dataclass
 class ConstDecl:
     name: str
     type_ref: TypeRef
     value: "Expr"
+    exported: bool
+    line: int = 0
+
+
+@dataclass
+class GlobalVarDecl:
+    name: str
+    type_ref: TypeRef
+    init: "Expr"
     exported: bool
     line: int = 0
 
@@ -194,6 +212,8 @@ class FuncDecl:
     is_static: bool = False
     has_self: bool = False
     owner_type: Optional[str] = None
+    is_extern: bool = False
+    extern_abi: Optional[str] = None
     line: int = 0
 
 
@@ -218,6 +238,7 @@ class ModuleAST:
     path: str
     imports: List[ImportDecl] = field(default_factory=list)
     consts: List[ConstDecl] = field(default_factory=list)
+    globals: List[GlobalVarDecl] = field(default_factory=list)
     types: List[TypeDecl] = field(default_factory=list)
     funcs: List[FuncDecl] = field(default_factory=list)
 
@@ -269,6 +290,16 @@ class IfStmt(Stmt):
 class WhileStmt(Stmt):
     cond: "Expr"
     body: List[Stmt]
+    line: int = 0
+
+
+@dataclass
+class BreakStmt(Stmt):
+    line: int = 0
+
+
+@dataclass
+class ContinueStmt(Stmt):
     line: int = 0
 
 
@@ -407,6 +438,10 @@ class Parser:
                 self.parse_export_item(mod)
             elif tok.kind == "CONST":
                 mod.consts.append(self.parse_const(exported=False))
+            elif tok.kind == "VAR":
+                mod.globals.append(self.parse_global_var(exported=False))
+            elif tok.kind == "EXTERN":
+                mod.funcs.append(self.parse_extern_func(exported=False, link_name=None))
             elif tok.kind in ("STRUCT", "CLASS"):
                 mod.types.append(self.parse_type_decl(exported=False))
             elif tok.kind in ("FN", "NAKED"):
@@ -456,6 +491,10 @@ class Parser:
 
         if self.cur().kind == "CONST":
             mod.consts.append(self.parse_const(exported=True))
+        elif self.cur().kind == "VAR":
+            mod.globals.append(self.parse_global_var(exported=True))
+        elif self.cur().kind == "EXTERN":
+            mod.funcs.append(self.parse_extern_func(exported=True, link_name=link_name))
         elif self.cur().kind in ("STRUCT", "CLASS"):
             mod.types.append(self.parse_type_decl(exported=True))
         elif self.cur().kind in ("FN", "NAKED"):
@@ -463,7 +502,7 @@ class Parser:
         else:
             tok = self.cur()
             raise SyntaxError(
-                f"{self.filename}:{tok.line}:{tok.col}: Expected fn, naked fn, const, struct, or class after export"
+                f"{self.filename}:{tok.line}:{tok.col}: Expected fn, naked fn, extern, const, var, struct, or class after export"
             )
 
     def parse_type(self) -> TypeRef:
@@ -501,6 +540,56 @@ class Parser:
         val = self.parse_expr()
         self.expect("SEMI")
         return ConstDecl(name=name, type_ref=tref, value=val, exported=exported, line=tok.line)
+
+    def parse_global_var(self, exported: bool) -> GlobalVarDecl:
+        tok = self.expect("VAR")
+        name = self.expect("IDENT").value
+        self.expect("COLON")
+        tref = self.parse_type()
+        self.expect("EQ")
+        val = self.parse_expr()
+        self.expect("SEMI")
+        return GlobalVarDecl(name=name, type_ref=tref, init=val, exported=exported, line=tok.line)
+
+    def parse_extern_func(self, exported: bool, link_name: Optional[str]) -> FuncDecl:
+        tok = self.expect("EXTERN")
+        abi = "C"
+        if self.cur().kind == "STRING":
+            abi = decode_string_literal(self.expect("STRING").value).decode("utf-8")
+        if self.match("LPAREN"):
+            attr = self.expect("IDENT").value
+            if attr != "link_name":
+                raise SyntaxError(f"{self.filename}:{tok.line}: Unknown extern attribute {attr!r}")
+            self.expect("EQ")
+            link_name = decode_string_literal(self.expect("STRING").value).decode("utf-8")
+            self.expect("RPAREN")
+        self.expect("FN")
+        name = self.expect("IDENT").value
+        self.expect("LPAREN")
+        params: List[Param] = []
+        while self.cur().kind != "RPAREN":
+            pname = self.expect("IDENT").value
+            self.expect("COLON")
+            ptype = self.parse_type()
+            params.append(Param(name=pname, type_ref=ptype))
+            if not self.match("COMMA"):
+                break
+        self.expect("RPAREN")
+        ret_type = TypeRef("void")
+        if self.match("ARROW"):
+            ret_type = self.parse_type()
+        self.expect("SEMI")
+        return FuncDecl(
+            name=name,
+            params=params,
+            ret_type=ret_type,
+            body=[],
+            exported=exported,
+            link_name=link_name or name,
+            is_extern=True,
+            extern_abi=abi,
+            line=tok.line,
+        )
 
     def parse_type_decl(self, exported: bool) -> TypeDecl:
         tok = self.cur()
@@ -627,6 +716,16 @@ class Parser:
             body = self.parse_block()
             return WhileStmt(cond=cond, body=body, line=tok.line)
 
+        if tok.kind == "BREAK":
+            self.pos += 1
+            self.expect("SEMI")
+            return BreakStmt(line=tok.line)
+
+        if tok.kind == "CONTINUE":
+            self.pos += 1
+            self.expect("SEMI")
+            return ContinueStmt(line=tok.line)
+
         if tok.kind == "ASM":
             return self.parse_asm()
 
@@ -750,7 +849,7 @@ class Parser:
 
     def parse_bitwise(self) -> Expr:
         expr = self.parse_comparison()
-        while self.cur().kind in ("AMP", "PIPE"):
+        while self.cur().kind in ("AMP", "PIPE", "CARET"):
             op = self.cur().value
             self.pos += 1
             right = self.parse_comparison()
@@ -758,8 +857,17 @@ class Parser:
         return expr
 
     def parse_comparison(self) -> Expr:
-        expr = self.parse_additive()
+        expr = self.parse_shift()
         while self.cur().kind in ("EQEQ", "NEQ", "LT", "LE", "GT", "GE"):
+            op = self.cur().value
+            self.pos += 1
+            right = self.parse_shift()
+            expr = BinaryExpr(op=op, left=expr, right=right)
+        return expr
+
+    def parse_shift(self) -> Expr:
+        expr = self.parse_additive()
+        while self.cur().kind in ("SHL", "SHR"):
             op = self.cur().value
             self.pos += 1
             right = self.parse_additive()
@@ -857,6 +965,9 @@ class Parser:
         if tok.kind == "STRING":
             self.pos += 1
             return StrLit(decode_string_literal(tok.value))
+        if tok.kind == "CHAR":
+            self.pos += 1
+            return IntLit(decode_char_literal(tok.value))
         if tok.kind == "TRUE":
             self.pos += 1
             return BoolLit(True)
@@ -883,10 +994,12 @@ class ResolvedModule:
     mod_id: str
     ast: ModuleAST
     consts: Dict[str, Tuple[int, bool]] = field(default_factory=dict)
+    globals: Dict[str, Tuple[int, bool, str]] = field(default_factory=dict)  # name -> (init_val, exported, asm_sym)
     funcs: Dict[str, Tuple[FuncDecl, str]] = field(default_factory=dict)
     types: Dict[str, TypeDecl] = field(default_factory=dict)
     method_syms: Dict[Tuple[str, str], Tuple[FuncDecl, str]] = field(default_factory=dict)
     imported_consts: Dict[str, int] = field(default_factory=dict)
+    imported_globals: Dict[str, str] = field(default_factory=dict)  # alias -> asm_sym
     imported_funcs: Dict[str, Tuple[FuncDecl, str]] = field(default_factory=dict)
     imported_types: Dict[str, Tuple[TypeDecl, "ResolvedModule"]] = field(default_factory=dict)
     namespaces: Dict[str, "ResolvedModule"] = field(default_factory=dict)
@@ -988,6 +1101,13 @@ class ModuleLoader:
                                 f"{abs_path}:{imp.line}: Symbol '{item.name}' is private in '{imp.path}'"
                             )
                         rmod.imported_consts[item.alias] = val
+                    elif item.name in dep_mod.globals:
+                        _, is_exp, gsym = dep_mod.globals[item.name]
+                        if not is_exp:
+                            raise PermissionError(
+                                f"{abs_path}:{imp.line}: Global '{item.name}' is private in '{imp.path}'"
+                            )
+                        rmod.imported_globals[item.alias] = gsym
                     elif item.name in dep_mod.funcs:
                         fdecl, fsym = dep_mod.funcs[item.name]
                         if not fdecl.exported:
@@ -1012,6 +1132,12 @@ class ModuleLoader:
             val = eval_const_expr(c.value, const_env)
             rmod.consts[c.name] = (val, c.exported)
             const_env[c.name] = val
+
+        for g in ast.globals:
+            init_val = eval_const_expr(g.init, const_env)
+            gsym_base = f"mirelia_g__{mod_id}__{g.name}"
+            gsym = ("_" + gsym_base) if self.target == "aarch64-macos" else gsym_base
+            rmod.globals[g.name] = (init_val, g.exported, gsym)
 
         for tdecl in ast.types:
             rmod.types[tdecl.name] = tdecl
@@ -1048,6 +1174,7 @@ class BaseCodegen:
         self.lines: List[str] = []
         self.strings: List[Tuple[str, bytes]] = []
         self.label_counter = 0
+        self.loop_stack: List[Tuple[str, str]] = []  # (continue_lbl, break_lbl)
 
     def new_label(self, prefix: str = "L") -> str:
         self.label_counter += 1
@@ -1256,8 +1383,22 @@ class AArch64MacOSCodegen(BaseCodegen):
                     _, sym = mod.method_syms[(tdecl.name, m.name)]
                     self.gen_func(mod, m, sym)
             for fn in mod.ast.funcs:
+                if fn.is_extern:
+                    continue
                 _, sym = mod.funcs[fn.name]
                 self.gen_func(mod, fn, sym)
+
+        has_globals = any(mod.globals for mod in self.modules)
+        if has_globals:
+            self.emit(".section __DATA,__data")
+            self.emit(".p2align 3")
+            for mod in self.modules:
+                for gname, (init_val, is_exp, gsym) in mod.globals.items():
+                    if is_exp:
+                        self.emit(f".globl {gsym}")
+                    self.emit(f"{gsym}:")
+                    self.emit(f"    .quad {init_val}")
+            self.emit()
 
         if self.strings:
             self.emit(".section __TEXT,__const")
@@ -1418,20 +1559,30 @@ class AArch64MacOSCodegen(BaseCodegen):
             return
 
         if isinstance(stmt, AssignStmt):
-            if stmt.name not in locals_map:
-                raise NameError(f"{mod.abs_path}:{stmt.line}: Unknown variable '{stmt.name}'")
-            lv = locals_map[stmt.name]
-            if self.is_aggregate_type(mod, lv.type_ref):
-                self.emit(f"    sub x8, x29, #{lv.offset}")
-                self.gen_aggregate_into(mod, locals_map, stmt.value, "x8")
-            elif lv.type_ref.is_slice():
+            if stmt.name in locals_map:
+                lv = locals_map[stmt.name]
+                if self.is_aggregate_type(mod, lv.type_ref):
+                    self.emit(f"    sub x8, x29, #{lv.offset}")
+                    self.gen_aggregate_into(mod, locals_map, stmt.value, "x8")
+                elif lv.type_ref.is_slice():
+                    self.gen_expr(mod, locals_map, stmt.value)
+                    self.emit(f"    str x0, [x29, #-{lv.offset}]")
+                    self.emit(f"    str x1, [x29, #-{lv.offset - 8}]")
+                else:
+                    self.gen_expr(mod, locals_map, stmt.value)
+                    self.emit(f"    str x0, [x29, #-{lv.offset}]")
+                return
+            gsym = None
+            if stmt.name in mod.globals:
+                gsym = mod.globals[stmt.name][2]
+            elif stmt.name in mod.imported_globals:
+                gsym = mod.imported_globals[stmt.name]
+            if gsym is not None:
                 self.gen_expr(mod, locals_map, stmt.value)
-                self.emit(f"    str x0, [x29, #-{lv.offset}]")
-                self.emit(f"    str x1, [x29, #-{lv.offset - 8}]")
-            else:
-                self.gen_expr(mod, locals_map, stmt.value)
-                self.emit(f"    str x0, [x29, #-{lv.offset}]")
-            return
+                self.emit(f"    adrp x14, {gsym}@PAGE")
+                self.emit(f"    str x0, [x14, {gsym}@PAGEOFF]")
+                return
+            raise NameError(f"{mod.abs_path}:{stmt.line}: Unknown variable '{stmt.name}'")
 
         if isinstance(stmt, FieldAssignStmt):
             if stmt.target_name not in locals_map:
@@ -1482,6 +1633,7 @@ class AArch64MacOSCodegen(BaseCodegen):
         if isinstance(stmt, WhileStmt):
             cond_lbl = self.new_label("L_while_cond")
             end_lbl = self.new_label("L_while_end")
+            self.loop_stack.append((cond_lbl, end_lbl))
             self.emit(f"{cond_lbl}:")
             self.gen_expr(mod, locals_map, stmt.cond)
             self.emit(f"    cbz x0, {end_lbl}")
@@ -1489,6 +1641,19 @@ class AArch64MacOSCodegen(BaseCodegen):
                 self.gen_stmt(mod, locals_map, s, epilogue_lbl, sret_offset)
             self.emit(f"    b {cond_lbl}")
             self.emit(f"{end_lbl}:")
+            self.loop_stack.pop()
+            return
+
+        if isinstance(stmt, BreakStmt):
+            if not self.loop_stack:
+                raise SyntaxError(f"{mod.abs_path}:{stmt.line}: 'break' outside of loop")
+            self.emit(f"    b {self.loop_stack[-1][1]}")
+            return
+
+        if isinstance(stmt, ContinueStmt):
+            if not self.loop_stack:
+                raise SyntaxError(f"{mod.abs_path}:{stmt.line}: 'continue' outside of loop")
+            self.emit(f"    b {self.loop_stack[-1][0]}")
             return
 
         if isinstance(stmt, ExprStmt):
@@ -1629,6 +1794,16 @@ class AArch64MacOSCodegen(BaseCodegen):
             if expr.name in mod.imported_consts:
                 self.emit_mov_imm("x0", mod.imported_consts[expr.name])
                 return
+            if expr.name in mod.globals:
+                gsym = mod.globals[expr.name][2]
+                self.emit(f"    adrp x14, {gsym}@PAGE")
+                self.emit(f"    ldr x0, [x14, {gsym}@PAGEOFF]")
+                return
+            if expr.name in mod.imported_globals:
+                gsym = mod.imported_globals[expr.name]
+                self.emit(f"    adrp x14, {gsym}@PAGE")
+                self.emit(f"    ldr x0, [x14, {gsym}@PAGEOFF]")
+                return
             raise NameError(f"{mod.abs_path}: Undefined identifier '{expr.name}'")
 
         if isinstance(expr, FieldExpr):
@@ -1713,6 +1888,12 @@ class AArch64MacOSCodegen(BaseCodegen):
                 self.emit("    and x0, x0, x1")
             elif expr.op == "|":
                 self.emit("    orr x0, x0, x1")
+            elif expr.op == "^":
+                self.emit("    eor x0, x0, x1")
+            elif expr.op == "<<":
+                self.emit("    lsl x0, x0, x1")
+            elif expr.op == ">>":
+                self.emit("    asr x0, x0, x1")
             elif expr.op == "&&":
                 self.emit("    cmp x0, #0")
                 self.emit("    cset x0, ne")
@@ -1755,8 +1936,21 @@ class X86_64LinuxCodegen(BaseCodegen):
                     _, sym = mod.method_syms[(tdecl.name, m.name)]
                     self.gen_func(mod, m, sym)
             for fn in mod.ast.funcs:
+                if fn.is_extern:
+                    continue
                 _, sym = mod.funcs[fn.name]
                 self.gen_func(mod, fn, sym)
+
+        has_globals = any(mod.globals for mod in self.modules)
+        if has_globals:
+            self.emit(".section .data")
+            for mod in self.modules:
+                for gname, (init_val, is_exp, gsym) in mod.globals.items():
+                    if is_exp:
+                        self.emit(f".globl {gsym}")
+                    self.emit(f"{gsym}:")
+                    self.emit(f"    .quad {init_val}")
+            self.emit()
 
         if self.strings:
             self.emit(".section .rodata")
@@ -2204,6 +2398,9 @@ def main() -> int:
     )
     ap.add_argument("--std-dir", default=None, help="Path to Mirelia std directory")
     ap.add_argument("--build", default=None, help="Also assemble & link executable (aarch64-macos)")
+    ap.add_argument("--link", action="append", default=[], help="Extra object files or linker flags (e.g. foo.o)")
+    ap.add_argument("-L", dest="lib_dirs", action="append", default=[], help="Library search directory")
+    ap.add_argument("-l", dest="libs", action="append", default=[], help="External library to link (e.g. -lm)")
     args = ap.parse_args()
 
     compiler_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2229,7 +2426,14 @@ def main() -> int:
         if args.target != "aarch64-macos":
             print("[mireliac] --build is only configured for local aarch64-macos host", file=sys.stderr)
             return 1
-        cmd = ["clang", "-nostdlib", "-e", "_start", "-lSystem", args.output, "-o", args.build]
+        cmd = ["clang", "-nostdlib", "-e", "_start", "-lSystem", args.output]
+        for d in args.lib_dirs:
+            cmd.append(f"-L{d}")
+        for extra in args.link:
+            cmd.append(extra)
+        for lib in args.libs:
+            cmd.append(f"-l{lib}")
+        cmd.extend(["-o", args.build])
         print(f"[mireliac] Linking native binary: {' '.join(cmd)}")
         subprocess.run(cmd, check=True)
         print(f"[mireliac] Built executable -> {args.build}")
