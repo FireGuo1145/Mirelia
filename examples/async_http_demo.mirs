@@ -1,0 +1,106 @@
+// examples/async_http_demo.mirs
+// 单线程、零 fork、kqueue + 有栈协程并发 HTTP/1.1 服务器与多客户端协程实战！
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { AsyncHttpServer, AsyncHttpClient } from "std/async_http";
+import { HttpRequest, HttpResponse } from "std/http";
+import { Promise, EventLoop } from "std/async";
+import { Error } from "std/err";
+import { close } from "std/sys/darwin_arm64";
+
+var g_srv_fd: i64 = -1;
+
+fn server_coro(expected_reqs: i64, prom_id: i64) -> void {
+    var srv: AsyncHttpServer = AsyncHttpServer { listener_fd: g_srv_fd, port: 19890 };
+    var p: Promise = Promise.from_id(prom_id);
+
+    for i in 0..expected_reqs {
+        let (cfd, aerr): (i64, Error) = srv.accept_async();
+        if aerr.is_err() {
+            p.reject_with(aerr.code, aerr.msg);
+            return;
+        }
+        var (req, rerr): (HttpRequest, Error) = srv.read_request_async(cfd);
+        if rerr.is_err() {
+            close(cfd);
+            p.reject_with(rerr.code, rerr.msg);
+            return;
+        }
+        if req.path_is("/ping") {
+            let (_, _err1): (i64, Error) = HttpResponse.ok(cfd, "pong from single-thread async server");
+        } else {
+            let (_, _err2): (i64, Error) = HttpResponse.ok_json(cfd, "{\"async\":true}");
+        }
+        req.destroy();
+        close(cfd);
+    }
+    p.resolve_with(expected_reqs);
+}
+
+fn client_coro(id: i64, prom_id: i64) -> void {
+    let out: File = File.stdout();
+    var cli: AsyncHttpClient = AsyncHttpClient.target(127, 0, 0, 1, 19890);
+    var p: Promise = Promise.from_id(prom_id);
+
+    // 错开 10ms 让协程交替执行
+    let (_, _se): (i64, Error) = await EventLoop.sleep_ms(id * 10);
+
+    if id == 1 {
+        var (r, err): (HttpResponse, Error) = cli.get("/ping");
+        if err.is_err() || r.status != 200 || !r.body_eq("pong from single-thread async server") {
+            p.reject_with(1, "client 1 failed");
+            return;
+        }
+        out.write("  [client 1] GET /ping -> ");
+        out.write_raw(r.body_ptr, r.body_len);
+        out.writeln("");
+        r.destroy();
+        p.resolve_with(200);
+        return;
+    }
+
+    var (r2, err2): (HttpResponse, Error) = cli.get("/json");
+    if err2.is_err() || r2.status != 200 || !r2.body_eq("{\"async\":true}") {
+        p.reject_with(2, "client 2 failed");
+        return;
+    }
+    out.write("  [client 2] GET /json -> ");
+    out.write_raw(r2.body_ptr, r2.body_len);
+    out.writeln("");
+    r2.destroy();
+    p.resolve_with(200);
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Single-Thread Async HTTP Server (Zero fork, kqueue) ===");
+
+    var (srv, berr): (AsyncHttpServer, Error) = AsyncHttpServer.bind(127, 0, 0, 1, 19890);
+    if berr.is_err() {
+        out.writeln(berr.msg);
+        return 1;
+    }
+    g_srv_fd = srv.listener_fd;
+
+    // 同一单线程内同时 spawn 服务端协程和 2 个客户端协程！
+    let psrv: Promise = EventLoop.spawn(server_coro, 2);
+    let pc1: Promise = EventLoop.spawn(client_coro, 1);
+    let pc2: Promise = EventLoop.spawn(client_coro, 2);
+
+    let (c1, e1): (i64, Error) = await pc1;
+    let (c2, e2): (i64, Error) = await pc2;
+    let (handled, es): (i64, Error) = await psrv;
+
+    srv.close();
+    if e1.is_err() || e2.is_err() || es.is_err() || c1 != 200 || c2 != 200 || handled != 2 {
+        rt.panic("async HTTP check failed");
+    }
+
+    out.write("Single-thread server handled ");
+    out.write_i64(handled);
+    out.writeln(" requests concurrently!");
+    out.writeln("=== Async HTTP Server PASSED! ===");
+    return 0;
+}

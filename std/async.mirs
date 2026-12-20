@@ -3,8 +3,9 @@
 // 结合有栈协程 (std/coro) 与 Go 风格双返回值 (i64, Error)，零内置函数、零隐藏运行时
 
 import {
-    kqueue, kevent, close,
-    EVFILT_TIMER, EV_ADD, EV_ENABLE, EV_ONESHOT
+    kqueue, kevent, fcntl, close,
+    F_GETFL, F_SETFL, O_NONBLOCK,
+    EVFILT_READ, EVFILT_TIMER, EV_ADD, EV_ENABLE, EV_ONESHOT
 } from "std/sys/darwin_arm64";
 import { load_u64, store_u64, store_u8 } from "std/cpu";
 import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
@@ -282,6 +283,32 @@ export class EventLoop {
         let rc: i64 = kevent(g_kq_fd, chg, 1, 0, 0, 0);
         if rc < 0 {
             reject_promise_id(p.id, -rc, "kevent timer failed".ptr as i64, 19);
+            return p;
+        }
+        g_pending_timers = g_pending_timers + 1;
+        return p;
+    }
+
+    static fn set_nonblocking(fd: i64) -> Error {
+        let flags: i64 = fcntl(fd, F_GETFL, 0);
+        if flags < 0 {
+            return Error.from_errno(flags, "fcntl(F_GETFL) failed");
+        }
+        let rc: i64 = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        if rc < 0 {
+            return Error.from_errno(rc, "fcntl(F_SETFL) failed");
+        }
+        return Error.ok();
+    }
+
+    static fn wait_readable(fd: i64) -> Promise {
+        ensure_init();
+        let p: Promise = Promise.pending();
+        let chg: i64 = g_kev_buf;
+        fill_kevent(chg, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, p.id);
+        let rc: i64 = kevent(g_kq_fd, chg, 1, 0, 0, 0);
+        if rc < 0 {
+            reject_promise_id(p.id, -rc, "kevent read failed".ptr as i64, 18);
             return p;
         }
         g_pending_timers = g_pending_timers + 1;

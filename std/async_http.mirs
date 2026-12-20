@@ -1,0 +1,150 @@
+// std/async_http.mirs
+// 单线程、零 fork、kqueue + 有栈协程并发 HTTP/1.1 服务端
+
+import { TcpListener, TcpStream } from "std/net";
+import { HttpRequest, HttpResponse } from "std/http";
+import { Promise, EventLoop } from "std/async";
+import { StringBuilder } from "std/str";
+import { Error } from "std/err";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { close } from "std/sys/darwin_arm64";
+
+const DARWIN_EAGAIN: i64 = 35;
+
+export class AsyncHttpServer {
+    listener_fd: i64,
+    port: i64,
+
+    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> (AsyncHttpServer, Error) {
+        let (ln, err): (TcpListener, Error) = TcpListener.bind(a, b, c, d, port);
+        if err.is_err() {
+            return (AsyncHttpServer { listener_fd: -1, port: port }, err);
+        }
+        let nberr: Error = EventLoop.set_nonblocking(ln.fd);
+        if nberr.is_err() {
+            close(ln.fd);
+            return (AsyncHttpServer { listener_fd: -1, port: port }, nberr);
+        }
+        return (AsyncHttpServer { listener_fd: ln.fd, port: port }, Error.ok());
+    }
+
+    // 非阻塞 accept：若暂无连接则挂起当前协程等待 kqueue EVFILT_READ 唤醒
+    fn accept_async(self) -> (i64, Error) {
+        var ln: TcpListener = TcpListener { fd: self.listener_fd, port: self.port };
+        while true {
+            let (stream, err): (TcpStream, Error) = ln.accept();
+            if !err.is_err() {
+                let _nb: Error = EventLoop.set_nonblocking(stream.fd);
+                return (stream.fd, Error.ok());
+            }
+            if err.code == DARWIN_EAGAIN {
+                let (_, werr): (i64, Error) = await EventLoop.wait_readable(self.listener_fd);
+                if werr.is_err() {
+                    return (-1, werr);
+                }
+                continue;
+            }
+            return (-1, err);
+        }
+        return (-1, Error.ok());
+    }
+
+    // 非阻塞读取 HTTP 请求：若 socket 暂无数据则挂起等待 kqueue 唤醒
+    fn read_request_async(self, client_fd: i64) -> (HttpRequest, Error) {
+        let buf: i64 = alloc_pages(PAGE_SIZE);
+        var stream: TcpStream = TcpStream.from_fd(client_fd);
+        while true {
+            let (n, err): (i64, Error) = stream.read(buf, PAGE_SIZE);
+            if !err.is_err() {
+                return (HttpRequest.parse(buf, n), Error.ok());
+            }
+            if err.code == DARWIN_EAGAIN {
+                let (_, werr): (i64, Error) = await EventLoop.wait_readable(client_fd);
+                if werr.is_err() {
+                    free_pages(buf, PAGE_SIZE);
+                    return (HttpRequest {
+                        raw_buf: 0, raw_len: 0,
+                        method_ptr: 0, method_len: 0,
+                        path_ptr: 0, path_len: 0,
+                        body_ptr: 0, body_len: 0
+                    }, werr);
+                }
+                continue;
+            }
+            free_pages(buf, PAGE_SIZE);
+            return (HttpRequest {
+                raw_buf: 0, raw_len: 0,
+                method_ptr: 0, method_len: 0,
+                path_ptr: 0, path_len: 0,
+                body_ptr: 0, body_len: 0
+            }, err);
+        }
+        return (HttpRequest.parse(buf, 0), Error.ok());
+    }
+
+    fn close(self) -> i64 {
+        if self.listener_fd >= 0 {
+            let rc: i64 = close(self.listener_fd);
+            self.listener_fd = -1;
+            return rc;
+        }
+        return 0;
+    }
+}
+
+export class AsyncHttpClient {
+    host_a: i64,
+    host_b: i64,
+    host_c: i64,
+    host_d: i64,
+    port: i64,
+
+    static fn target(a: i64, b: i64, c: i64, d: i64, port: i64) -> AsyncHttpClient {
+        return AsyncHttpClient { host_a: a, host_b: b, host_c: c, host_d: d, port: port };
+    }
+
+    fn get(self, path: []u8) -> (HttpResponse, Error) {
+        var (stream, cerr): (TcpStream, Error) = TcpStream.connect(self.host_a, self.host_b, self.host_c, self.host_d, self.port);
+        if cerr.is_err() {
+            return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, cerr);
+        }
+        let _nb: Error = EventLoop.set_nonblocking(stream.fd);
+
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append("GET ");
+        sb.append(path);
+        sb.append(" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let (_, werr): (i64, Error) = stream.write_raw(sb.buf, sb.len);
+        sb.destroy();
+        if werr.is_err() {
+            stream.close();
+            return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, werr);
+        }
+
+        let rbuf: i64 = alloc_pages(PAGE_SIZE);
+        var total: i64 = 0;
+        while total < PAGE_SIZE {
+            let (n, rerr): (i64, Error) = stream.read(rbuf + total, PAGE_SIZE - total);
+            if rerr.is_err() {
+                if rerr.code == DARWIN_EAGAIN {
+                    let (_, werr2): (i64, Error) = await EventLoop.wait_readable(stream.fd);
+                    if werr2.is_err() {
+                        stream.close();
+                        free_pages(rbuf, PAGE_SIZE);
+                        return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, werr2);
+                    }
+                    continue;
+                }
+                stream.close();
+                free_pages(rbuf, PAGE_SIZE);
+                return (HttpResponse { status: 0, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 }, rerr);
+            }
+            if n == 0 {
+                break;
+            }
+            total = total + n;
+        }
+        stream.close();
+        return (HttpResponse.parse(rbuf, total), Error.ok());
+    }
+}
