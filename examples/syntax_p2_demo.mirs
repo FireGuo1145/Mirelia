@@ -1,0 +1,81 @@
+// examples/syntax_p2_demo.mirs
+// 端到端验证 P2 新增核心语法：s[i] 下标、&x/*p 指针、enum、for..in、switch/case/default
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+
+enum Status {
+    Ok = 200,
+    Created,
+    NotFound = 404,
+}
+
+fn inc_via_ptr(ptr: i64) -> void {
+    let cur: i64 = *ptr;
+    *ptr = cur + 10;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia P2 Syntax Demo ===");
+
+    // 1. 切片下标 s[i]
+    let word: []u8 = "Mirelia";
+    if word[0] != 'M' || word[6] != 'a' {
+        rt.panic("slice indexing s[i] failed");
+    }
+    out.write("word[0] ASCII = ");
+    out.writeln_i64(word[0]);
+
+    // 2. 取地址 &x 与指针解引用 *p / *p = v
+    var num: i64 = 32;
+    let p: i64 = &num;
+    inc_via_ptr(p);
+    if num != 42 || *p != 42 {
+        rt.panic("pointer &x / *p failed");
+    }
+    out.write("after inc_via_ptr(&num): num = ");
+    out.writeln_i64(num);
+
+    // 3. for i in start..end 循环（含 continue）
+    var sum: i64 = 0;
+    for i in 1..11 {
+        if i == 5 {
+            continue;
+        }
+        sum = sum + i;
+    }
+    // 1+2+3+4+6+7+8+9+10 = 50
+    if sum != 50 {
+        rt.panic("for..in loop check failed");
+    }
+    out.write("for 1..11 (skip 5) sum = ");
+    out.writeln_i64(sum);
+
+    // 4. enum + switch / case / default
+    let st: i64 = Status.Created; // 201
+    var matched: i64 = 0;
+    switch st {
+        case Status.Ok: {
+            matched = 1;
+        }
+        case Status.Created: {
+            matched = 2;
+        }
+        case Status.NotFound: {
+            matched = 3;
+        }
+        default: {
+            matched = 99;
+        }
+    }
+    if matched != 2 {
+        rt.panic("enum + switch check failed");
+    }
+    out.write("switch(Status.Created) matched = ");
+    out.writeln_i64(matched);
+
+    out.writeln("=== P2 Syntax Demo PASSED! ===");
+    return 0;
+}

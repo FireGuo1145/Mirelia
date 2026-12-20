@@ -150,6 +150,16 @@ var g_param_nptr: i64 = 0;
 var g_param_nlen: i64 = 0;
 var g_param_tid: i64 = 0;
 
+// 枚举成员表: [mod_id, enum_ptr, enum_len, variant_ptr, variant_len, val, exported]
+var g_enum_count: i64 = 0;
+var g_enum_mod: i64 = 0;
+var g_enum_eptr: i64 = 0;
+var g_enum_elen: i64 = 0;
+var g_enum_vptr: i64 = 0;
+var g_enum_vlen: i64 = 0;
+var g_enum_val: i64 = 0;
+var g_enum_exp: i64 = 0;
+
 // 字符串字面量池
 var g_str_count: i64 = 0;
 var g_str_ptr: i64 = 0;
@@ -269,6 +279,14 @@ fn init_tables() -> void {
 
     g_str_ptr = arr_alloc(4096);
     g_str_len = arr_alloc(4096);
+
+    g_enum_mod = arr_alloc(2048);
+    g_enum_eptr = arr_alloc(2048);
+    g_enum_elen = arr_alloc(2048);
+    g_enum_vptr = arr_alloc(2048);
+    g_enum_vlen = arr_alloc(2048);
+    g_enum_val = arr_alloc(2048);
+    g_enum_exp = arr_alloc(2048);
 
     g_loc_nptr = arr_alloc(512);
     g_loc_nlen = arr_alloc(512);
@@ -549,6 +567,55 @@ fn find_ns(mod_id: i64, ptr: i64, len: i64) -> i64 {
         i = i + 1;
     }
     return -1;
+}
+
+fn find_enum_val(mod_id: i64, eptr: i64, elen: i64, vptr: i64, vlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_enum_count {
+        if arr_get(g_enum_mod, i) == mod_id {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                if raw_eq(arr_get(g_enum_vptr, i), arr_get(g_enum_vlen, i), vptr, vlen) {
+                    return i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn has_enum_in_mod(mod_id: i64, eptr: i64, elen: i64) -> bool {
+    var i: i64 = 0;
+    while i < g_enum_count {
+        if arr_get(g_enum_mod, i) == mod_id {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn import_enum_into(dst_mod: i64, src_mod: i64, eptr: i64, elen: i64, aptr: i64, alen: i64) -> void {
+    let orig_cnt: i64 = g_enum_count;
+    var i: i64 = 0;
+    while i < orig_cnt {
+        if arr_get(g_enum_mod, i) == src_mod {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                let idx: i64 = g_enum_count;
+                arr_set(g_enum_mod, idx, dst_mod);
+                arr_set(g_enum_eptr, idx, aptr);
+                arr_set(g_enum_elen, idx, alen);
+                arr_set(g_enum_vptr, idx, arr_get(g_enum_vptr, i));
+                arr_set(g_enum_vlen, idx, arr_get(g_enum_vlen, i));
+                arr_set(g_enum_val, idx, arr_get(g_enum_val, i));
+                arr_set(g_enum_exp, idx, 0);
+                g_enum_count = g_enum_count + 1;
+            }
+        }
+        i = i + 1;
+    }
 }
 
 fn find_const(mod_id: i64, ptr: i64, len: i64) -> i64 {
@@ -1128,6 +1195,8 @@ fn load_module(path_cstr: i64) -> i64 {
                                 arr_set(g_tyimp_nlen, g_tyimp_count, al);
                                 arr_set(g_tyimp_tid, g_tyimp_count, ti);
                                 g_tyimp_count = g_tyimp_count + 1;
+                            } else if has_enum_in_mod(dep_id, np, nl) {
+                                import_enum_into(mod_id, dep_id, np, nl, ap, al);
                             } else {
                                 rt.panic("Import symbol not found in target module");
                             }
@@ -1260,6 +1329,32 @@ fn load_module(path_cstr: i64) -> i64 {
             else { arr_set(g_type_size, tid, foff); }
             arr_set(g_type_fstart, tid, fstart);
             arr_set(g_type_fcount, tid, g_field_count - fstart);
+        } else if accept(tk.TK_ENUM) {
+            let ep: i64 = cur_ptr();
+            let el: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_LBRACE);
+            var next_val: i64 = 0;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                let vp: i64 = cur_ptr();
+                let vl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                if accept(tk.TK_EQ) {
+                    next_val = eval_const_expr(mod_id);
+                }
+                let ei: i64 = g_enum_count;
+                arr_set(g_enum_mod, ei, mod_id);
+                arr_set(g_enum_eptr, ei, ep);
+                arr_set(g_enum_elen, ei, el);
+                arr_set(g_enum_vptr, ei, vp);
+                arr_set(g_enum_vlen, ei, vl);
+                arr_set(g_enum_val, ei, next_val);
+                arr_set(g_enum_exp, ei, exported);
+                g_enum_count = g_enum_count + 1;
+                next_val = next_val + 1;
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            expect(tk.TK_RBRACE);
         } else if cur_k() == tk.TK_NAKED || cur_k() == tk.TK_FN {
             var is_nk: i64 = 0;
             if accept(tk.TK_NAKED) { is_nk = 1; }
@@ -1307,6 +1402,13 @@ fn prescan_locals(mod_id: i64, start_tok: i64, start_off: i64) -> i64 {
         } else if cur_k() == tk.TK_RBRACE {
             depth = depth - 1;
             g_pos = g_pos + 1;
+        } else if cur_k() == tk.TK_FOR {
+            g_pos = g_pos + 1;
+            let np: i64 = cur_ptr();
+            let nl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            off = off + 8;
+            add_local(np, nl, 0, off, 8, 0);
         } else if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
             g_pos = g_pos + 1;
             if accept(tk.TK_LPAREN) {
@@ -1770,6 +1872,33 @@ fn gen_unary() -> void {
         emit_line("    cset x0, eq");
         return;
     }
+    if accept(tk.TK_AMP) {
+        let p: i64 = cur_ptr();
+        let l: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        let li: i64 = find_local(p, l);
+        if li >= 0 {
+            let loff: i64 = arr_get(g_loc_off, li);
+            if arr_get(g_loc_is_self, li) == 1 {
+                emit_ldr_fp("x0", loff);
+            } else {
+                emit_s("    sub x0, x29, #"); emit_i64(loff); emit_nl();
+            }
+            return;
+        }
+        let gi: i64 = find_glob(g_cur_mod, p, l);
+        if gi >= 0 {
+            emit_s("    adrp x0, "); emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi)); emit_line("@PAGE");
+            emit_s("    add x0, x0, "); emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi)); emit_line("@PAGEOFF");
+            return;
+        }
+        compile_error("Cannot take address of unknown identifier");
+    }
+    if accept(tk.TK_STAR) {
+        gen_unary();
+        emit_line("    ldr x0, [x0]");
+        return;
+    }
     gen_primary();
 }
 
@@ -1940,6 +2069,12 @@ fn gen_primary() -> void {
                 }
             }
 
+            let ei: i64 = find_enum_val(g_cur_mod, p1, l1, p2, l2);
+            if ei >= 0 {
+                emit_mov_imm("x0", arr_get(g_enum_val, ei));
+                return;
+            }
+
             if raw_eq(p2, l2, "size".ptr as i64, 4) {
                 let tid: i64 = find_type(g_cur_mod, p1, l1);
                 if tid >= 0 {
@@ -1950,11 +2085,24 @@ fn gen_primary() -> void {
             rt.panic("Unresolved dot field access");
         }
 
-        // Plain identifier: local, const, or global
+        // Plain identifier: local, const, or global (supports slice/ptr indexing s[i])
         let li: i64 = find_local(p1, l1);
         if li >= 0 {
             let ltid: i64 = arr_get(g_loc_tid, li);
             let loff: i64 = arr_get(g_loc_off, li);
+            if accept(tk.TK_LBRACKET) {
+                emit_ldr_fp("x0", loff);
+                emit_line("    str x0, [sp, #-16]!");
+                gen_expr();
+                expect(tk.TK_RBRACKET);
+                emit_line("    ldr x1, [sp], #16");
+                if ltid == 1 {
+                    emit_line("    ldrb w0, [x1, x0]");
+                } else {
+                    emit_line("    ldr x0, [x1, x0, lsl #3]");
+                }
+                return;
+            }
             if ltid == 1 {
                 emit_ldr_fp("x0", loff);
                 emit_ldr_fp("x1", loff - 8);
@@ -2244,7 +2392,191 @@ fn gen_stmt() -> void {
         return;
     }
 
+    // for i in start..end { ... }
+    if accept(tk.TK_FOR) {
+        let np: i64 = cur_ptr();
+        let nl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_IDENT); // contextual 'in'
+        let li: i64 = find_local(np, nl);
+        let loff: i64 = arr_get(g_loc_off, li);
+
+        gen_expr();
+        emit_str_fp("x0", loff);
+        expect(tk.TK_DOTDOT);
+        gen_expr();
+        emit_line("    str x0, [sp, #-16]!"); // save end bound on stack
+
+        let cond_l: i64 = new_lbl();
+        let step_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        arr_set(g_loop_cont, g_loop_depth, step_l);
+        arr_set(g_loop_brk, g_loop_depth, end_l);
+        g_loop_depth = g_loop_depth + 1;
+
+        emit_lbl(cond_l); emit_line(":");
+        emit_ldr_fp("x0", loff);
+        emit_line("    ldr x1, [sp]");
+        emit_line("    cmp x0, x1");
+        emit_s("    b.ge "); emit_lbl(end_l); emit_nl();
+        gen_block();
+        emit_lbl(step_l); emit_line(":");
+        emit_ldr_fp("x0", loff);
+        emit_line("    add x0, x0, #1");
+        emit_str_fp("x0", loff);
+        emit_s("    b "); emit_lbl(cond_l); emit_nl();
+        emit_lbl(end_l); emit_line(":");
+        emit_line("    add sp, sp, #16");
+        g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+
+    // switch expr { case val: { ... } default: { ... } }
+    if accept(tk.TK_SWITCH) {
+        gen_expr();
+        emit_line("    str x0, [sp, #-16]!");
+        expect(tk.TK_LBRACE);
+        let end_l: i64 = new_lbl();
+        while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+            if accept(tk.TK_CASE) {
+                let next_l: i64 = new_lbl();
+                gen_expr();
+                expect(tk.TK_COLON);
+                emit_line("    ldr x1, [sp]");
+                emit_line("    cmp x1, x0");
+                emit_s("    b.ne "); emit_lbl(next_l); emit_nl();
+                gen_block();
+                emit_s("    b "); emit_lbl(end_l); emit_nl();
+                emit_lbl(next_l); emit_line(":");
+            } else if accept(tk.TK_DEFAULT) {
+                expect(tk.TK_COLON);
+                gen_block();
+                emit_s("    b "); emit_lbl(end_l); emit_nl();
+            } else {
+                compile_error("Expected case or default inside switch");
+            }
+        }
+        expect(tk.TK_RBRACE);
+        emit_lbl(end_l); emit_line(":");
+        emit_line("    add sp, sp, #16");
+        return;
+    }
+
+    // Pointer deref store: *ptr_expr = val;
+    if accept(tk.TK_STAR) {
+        gen_unary();
+        emit_line("    str x0, [sp, #-16]!");
+        expect(tk.TK_EQ);
+        gen_expr();
+        emit_line("    ldr x1, [sp], #16");
+        emit_line("    str x0, [x1]");
+        expect(tk.TK_SEMI);
+        return;
+    }
+
     // break / continue
+    if accept(tk.TK_FOR) {
+        let np: i64 = cur_ptr();
+        let nl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_IDENT); // 'in'
+        let li: i64 = find_local(np, nl);
+        let start_v: i64 = ll_gen_expr();
+        emit_s("  store i64 "); ll_emit_tmp(start_v); emit_s(", ptr %v_"); emit_i64(li); emit_line(", align 8");
+        expect(tk.TK_DOTDOT);
+        let end_v: i64 = ll_gen_expr();
+
+        let cond_l: i64 = new_lbl();
+        let body_l: i64 = new_lbl();
+        let step_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        arr_set(g_loop_cont, g_loop_depth, step_l);
+        arr_set(g_loop_brk, g_loop_depth, end_l);
+        g_loop_depth = g_loop_depth + 1;
+
+        emit_s("  br label %"); emit_lbl(cond_l); emit_nl();
+        emit_lbl(cond_l); emit_line(":");
+        g_ll_term = 0;
+        let cur_v: i64 = ll_new_tmp();
+        let cmp_v: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(cur_v); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  "); ll_emit_tmp(cmp_v); emit_s(" = icmp slt i64 "); ll_emit_tmp(cur_v); emit_s(", "); ll_emit_tmp(end_v); emit_nl();
+        emit_s("  br i1 "); ll_emit_tmp(cmp_v); emit_s(", label %"); emit_lbl(body_l); emit_s(", label %"); emit_lbl(end_l); emit_nl();
+
+        emit_lbl(body_l); emit_line(":");
+        g_ll_term = 0;
+        ll_gen_block();
+        if g_ll_term == 0 {
+            emit_s("  br label %"); emit_lbl(step_l); emit_nl();
+        }
+
+        emit_lbl(step_l); emit_line(":");
+        g_ll_term = 0;
+        let sv: i64 = ll_new_tmp();
+        let nv: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(sv); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  "); ll_emit_tmp(nv); emit_s(" = add i64 "); ll_emit_tmp(sv); emit_line(", 1");
+        emit_s("  store i64 "); ll_emit_tmp(nv); emit_s(", ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  br label %"); emit_lbl(cond_l); emit_nl();
+
+        emit_lbl(end_l); emit_line(":");
+        g_ll_term = 0;
+        g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+
+    if accept(tk.TK_SWITCH) {
+        let scrut: i64 = ll_gen_expr();
+        expect(tk.TK_LBRACE);
+        let end_l: i64 = new_lbl();
+        while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+            if accept(tk.TK_CASE) {
+                let match_l: i64 = new_lbl();
+                let next_l: i64 = new_lbl();
+                let cv: i64 = ll_gen_expr();
+                expect(tk.TK_COLON);
+                let cmp: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(cmp); emit_s(" = icmp eq i64 "); ll_emit_tmp(scrut); emit_s(", "); ll_emit_tmp(cv); emit_nl();
+                emit_s("  br i1 "); ll_emit_tmp(cmp); emit_s(", label %"); emit_lbl(match_l); emit_s(", label %"); emit_lbl(next_l); emit_nl();
+                emit_lbl(match_l); emit_line(":");
+                g_ll_term = 0;
+                ll_gen_block();
+                if g_ll_term == 0 {
+                    emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+                }
+                emit_lbl(next_l); emit_line(":");
+                g_ll_term = 0;
+            } else if accept(tk.TK_DEFAULT) {
+                expect(tk.TK_COLON);
+                ll_gen_block();
+                if g_ll_term == 0 {
+                    emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+                }
+                g_ll_term = 0;
+            } else {
+                compile_error("LLVM: expected case or default inside switch");
+            }
+        }
+        expect(tk.TK_RBRACE);
+        if g_ll_term == 0 {
+            emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+        }
+        emit_lbl(end_l); emit_line(":");
+        g_ll_term = 0;
+        return;
+    }
+
+    if accept(tk.TK_STAR) {
+        let addr: i64 = ll_gen_unary();
+        expect(tk.TK_EQ);
+        let val: i64 = ll_gen_expr();
+        expect(tk.TK_SEMI);
+        let pt: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(pt); emit_s(" = inttoptr i64 "); ll_emit_tmp(addr); emit_line(" to ptr");
+        emit_s("  store i64 "); ll_emit_tmp(val); emit_s(", ptr "); ll_emit_tmp(pt); emit_line(", align 8");
+        return;
+    }
+
     if accept(tk.TK_BREAK) {
         expect(tk.TK_SEMI);
         emit_s("    b ");
@@ -3049,6 +3381,38 @@ fn ll_gen_unary() -> i64 {
         g_ll_last_slice = 0;
         return r;
     }
+    if accept(tk.TK_AMP) {
+        let p: i64 = cur_ptr();
+        let l: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        let li: i64 = find_local(p, l);
+        if li >= 0 {
+            let bp: i64 = ll_load_loc_ptr(li);
+            let r: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(r); emit_s(" = ptrtoint ptr "); ll_emit_tmp(bp); emit_line(" to i64");
+            g_ll_last_slice = 0;
+            return r;
+        }
+        let gi: i64 = find_glob(g_cur_mod, p, l);
+        if gi >= 0 {
+            let r: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(r); emit_s(" = ptrtoint ptr ");
+            ll_emit_sym(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi), 0);
+            emit_line(" to i64");
+            g_ll_last_slice = 0;
+            return r;
+        }
+        compile_error("LLVM: cannot take address of unknown identifier");
+    }
+    if accept(tk.TK_STAR) {
+        let addr: i64 = ll_gen_unary();
+        let pt: i64 = ll_new_tmp();
+        let r: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(pt); emit_s(" = inttoptr i64 "); ll_emit_tmp(addr); emit_line(" to ptr");
+        emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(pt); emit_line(", align 8");
+        g_ll_last_slice = 0;
+        return r;
+    }
     return ll_gen_primary();
 }
 
@@ -3191,6 +3555,8 @@ fn ll_gen_primary() -> i64 {
                 let ci: i64 = find_const(dep, p2, l2);
                 if ci >= 0 { return ll_imm(arr_get(g_const_val, ci)); }
             }
+            let ei: i64 = find_enum_val(g_cur_mod, p1, l1, p2, l2);
+            if ei >= 0 { return ll_imm(arr_get(g_enum_val, ei)); }
             if raw_eq(p2, l2, "size".ptr as i64, 4) {
                 let tid: i64 = find_type(g_cur_mod, p1, l1);
                 if tid >= 0 { return ll_imm(arr_get(g_type_size, tid)); }
@@ -3201,6 +3567,37 @@ fn ll_gen_primary() -> i64 {
         let li: i64 = find_local(p1, l1);
         if li >= 0 {
             let ltid: i64 = arr_get(g_loc_tid, li);
+            if accept(tk.TK_LBRACKET) {
+                let idx_v: i64 = ll_gen_expr();
+                expect(tk.TK_RBRACKET);
+                if ltid == 1 {
+                    let sv: i64 = ll_new_tmp();
+                    let bp_i: i64 = ll_new_tmp();
+                    let bp: i64 = ll_new_tmp();
+                    let ep: i64 = ll_new_tmp();
+                    let bv: i64 = ll_new_tmp();
+                    let r: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(sv); emit_s(" = load { i64, i64 }, ptr %v_"); emit_i64(li); emit_line(", align 8");
+                    emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = extractvalue { i64, i64 } "); ll_emit_tmp(sv); emit_line(", 0");
+                    emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(bv); emit_s(" = load i8, ptr "); ll_emit_tmp(ep); emit_line(", align 1");
+                    emit_s("  "); ll_emit_tmp(r); emit_s(" = zext i8 "); ll_emit_tmp(bv); emit_line(" to i64");
+                    g_ll_last_slice = 0;
+                    return r;
+                } else {
+                    let bp_i: i64 = ll_new_tmp();
+                    let bp: i64 = ll_new_tmp();
+                    let ep: i64 = ll_new_tmp();
+                    let r: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+                    emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(ep); emit_line(", align 8");
+                    g_ll_last_slice = 0;
+                    return r;
+                }
+            }
             let r: i64 = ll_new_tmp();
             if arr_get(g_loc_is_self, li) == 1 {
                 let sp_tmp: i64 = ll_new_tmp();
@@ -3547,6 +3944,108 @@ fn ll_gen_stmt() -> void {
         emit_lbl(end_l); emit_line(":");
         g_ll_term = 0;
         g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+
+    if accept(tk.TK_FOR) {
+        let np: i64 = cur_ptr();
+        let nl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_IDENT); // 'in'
+        let li: i64 = find_local(np, nl);
+        let start_v: i64 = ll_gen_expr();
+        emit_s("  store i64 "); ll_emit_tmp(start_v); emit_s(", ptr %v_"); emit_i64(li); emit_line(", align 8");
+        expect(tk.TK_DOTDOT);
+        let end_v: i64 = ll_gen_expr();
+
+        let cond_l: i64 = new_lbl();
+        let body_l: i64 = new_lbl();
+        let step_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        arr_set(g_loop_cont, g_loop_depth, step_l);
+        arr_set(g_loop_brk, g_loop_depth, end_l);
+        g_loop_depth = g_loop_depth + 1;
+
+        emit_s("  br label %"); emit_lbl(cond_l); emit_nl();
+        emit_lbl(cond_l); emit_line(":");
+        g_ll_term = 0;
+        let cur_v: i64 = ll_new_tmp();
+        let cmp_v: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(cur_v); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  "); ll_emit_tmp(cmp_v); emit_s(" = icmp slt i64 "); ll_emit_tmp(cur_v); emit_s(", "); ll_emit_tmp(end_v); emit_nl();
+        emit_s("  br i1 "); ll_emit_tmp(cmp_v); emit_s(", label %"); emit_lbl(body_l); emit_s(", label %"); emit_lbl(end_l); emit_nl();
+
+        emit_lbl(body_l); emit_line(":");
+        g_ll_term = 0;
+        ll_gen_block();
+        if g_ll_term == 0 {
+            emit_s("  br label %"); emit_lbl(step_l); emit_nl();
+        }
+
+        emit_lbl(step_l); emit_line(":");
+        g_ll_term = 0;
+        let sv: i64 = ll_new_tmp();
+        let nv: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(sv); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  "); ll_emit_tmp(nv); emit_s(" = add i64 "); ll_emit_tmp(sv); emit_line(", 1");
+        emit_s("  store i64 "); ll_emit_tmp(nv); emit_s(", ptr %v_"); emit_i64(li); emit_line(", align 8");
+        emit_s("  br label %"); emit_lbl(cond_l); emit_nl();
+
+        emit_lbl(end_l); emit_line(":");
+        g_ll_term = 0;
+        g_loop_depth = g_loop_depth - 1;
+        return;
+    }
+
+    if accept(tk.TK_SWITCH) {
+        let scrut: i64 = ll_gen_expr();
+        expect(tk.TK_LBRACE);
+        let end_l: i64 = new_lbl();
+        while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+            if accept(tk.TK_CASE) {
+                let match_l: i64 = new_lbl();
+                let next_l: i64 = new_lbl();
+                let cv: i64 = ll_gen_expr();
+                expect(tk.TK_COLON);
+                let cmp: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(cmp); emit_s(" = icmp eq i64 "); ll_emit_tmp(scrut); emit_s(", "); ll_emit_tmp(cv); emit_nl();
+                emit_s("  br i1 "); ll_emit_tmp(cmp); emit_s(", label %"); emit_lbl(match_l); emit_s(", label %"); emit_lbl(next_l); emit_nl();
+                emit_lbl(match_l); emit_line(":");
+                g_ll_term = 0;
+                ll_gen_block();
+                if g_ll_term == 0 {
+                    emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+                }
+                emit_lbl(next_l); emit_line(":");
+                g_ll_term = 0;
+            } else if accept(tk.TK_DEFAULT) {
+                expect(tk.TK_COLON);
+                ll_gen_block();
+                if g_ll_term == 0 {
+                    emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+                }
+                g_ll_term = 0;
+            } else {
+                compile_error("LLVM: expected case or default inside switch");
+            }
+        }
+        expect(tk.TK_RBRACE);
+        if g_ll_term == 0 {
+            emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+        }
+        emit_lbl(end_l); emit_line(":");
+        g_ll_term = 0;
+        return;
+    }
+
+    if accept(tk.TK_STAR) {
+        let addr: i64 = ll_gen_unary();
+        expect(tk.TK_EQ);
+        let val: i64 = ll_gen_expr();
+        expect(tk.TK_SEMI);
+        let pt: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(pt); emit_s(" = inttoptr i64 "); ll_emit_tmp(addr); emit_line(" to ptr");
+        emit_s("  store i64 "); ll_emit_tmp(val); emit_s(", ptr "); ll_emit_tmp(pt); emit_line(", align 8");
         return;
     }
 

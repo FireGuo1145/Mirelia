@@ -43,6 +43,11 @@ export const TK_FALSE: i64 = 34;
 export const TK_VOID: i64 = 35;
 export const TK_NEVER: i64 = 36;
 export const TK_AWAIT: i64 = 37;
+export const TK_ENUM: i64 = 38;
+export const TK_FOR: i64 = 39;
+export const TK_SWITCH: i64 = 40;
+export const TK_CASE: i64 = 41;
+export const TK_DEFAULT: i64 = 42;
 
 // Punctuation & Operators (50..99)
 export const TK_LBRACE: i64 = 50;
@@ -76,6 +81,7 @@ export const TK_ANDAND: i64 = 77;
 export const TK_OROR: i64 = 78;
 export const TK_SHL: i64 = 79;
 export const TK_SHR: i64 = 80;
+export const TK_DOTDOT: i64 = 81;
 
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -132,6 +138,11 @@ fn classify_ident(ptr: i64, len: i64) -> i64 {
     if match_kw(ptr, len, "void") { return TK_VOID; }
     if match_kw(ptr, len, "never") { return TK_NEVER; }
     if match_kw(ptr, len, "await") { return TK_AWAIT; }
+    if match_kw(ptr, len, "enum") { return TK_ENUM; }
+    if match_kw(ptr, len, "for") { return TK_FOR; }
+    if match_kw(ptr, len, "switch") { return TK_SWITCH; }
+    if match_kw(ptr, len, "case") { return TK_CASE; }
+    if match_kw(ptr, len, "default") { return TK_DEFAULT; }
     return TK_IDENT;
 }
 
@@ -331,6 +342,9 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         }
         if c == '>' && next_c == '>' {
             toks.push(TK_SHR); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '.' && next_c == '.' {
+            toks.push(TK_DOTDOT); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
 
         // Single-char punctuation & operators
