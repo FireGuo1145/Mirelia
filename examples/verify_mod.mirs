@@ -1,0 +1,37 @@
+// examples/verify_mod.mirs
+// 辅助模块：用于验证跨文件相对路径 import/export、常量、枚举、结构体与双返回值错误处理
+
+import { Error, ERR_INVALID } from "std/err";
+
+export const MAGIC_SEED: i64 = 1000;
+
+export enum Mode {
+    Fast = 1,
+    Safe = 2,
+    Strict = 3,
+}
+
+export struct Vec2D {
+    x: i64,
+    y: i64,
+
+    static fn create(x: i64, y: i64) -> Vec2D {
+        return Vec2D { x: x, y: y };
+    }
+
+    fn dot(self, ox: i64, oy: i64) -> i64 {
+        return self.x * ox + self.y * oy;
+    }
+
+    fn shift(self, dx: i64, dy: i64) -> void {
+        self.x = self.x + dx;
+        self.y = self.y + dy;
+    }
+}
+
+export fn safe_div(a: i64, b: i64) -> (i64, Error) {
+    if b == 0 {
+        return (0, Error.new(ERR_INVALID, "divide by zero"));
+    }
+    return (a / b, Error.ok());
+}

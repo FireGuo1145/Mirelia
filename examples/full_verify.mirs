@@ -1,0 +1,243 @@
+// examples/full_verify.mirs
+// Mirelia 全语法与跨平台标准库综合验证套件（macOS ARM64 & Linux x86_64 零改动通用）
+// 覆盖：模块 import/export、常量/全局/局部、运算符、控制流 (if/while/for/switch/break/continue)、
+//       enum/struct/class (统一 JS 点号 . 访问)、指针 (&x/*p/*p=v) 与切片索引 (s[i])、
+//       Go 风格双返回值 (T, Error)、CPU 汇编原语、Arena/HeapAllocator、Vec/StrMap/StringBuilder、
+//       Fs 文件读写、Time/Instant、JsonWriter/JsonParser、UDP 回环网络套接字
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Args } from "std/env";
+import * as cpu from "std/cpu";
+import { Arena, HeapAllocator, alloc_pages, free_pages, memcpy, memset, memcmp, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { Vec } from "std/vec";
+import { StrMap } from "std/map";
+import { Fs, ReadResult } from "std/fs";
+import { Time, Instant } from "std/time";
+import { JsonWriter, JsonParser } from "std/json";
+import { UdpSocket } from "std/net";
+import { Error } from "std/err";
+import { MAGIC_SEED, Mode, Vec2D, safe_div } from "./verify_mod";
+
+var g_pass_count: i64 = 0;
+
+class Accumulator {
+    total: i64,
+    steps: i64,
+
+    static fn create(init: i64) -> Accumulator {
+        return Accumulator { total: init, steps: 0 };
+    }
+
+    fn add(self, delta: i64) -> void {
+        self.total = self.total + delta;
+        self.steps = self.steps + 1;
+    }
+
+    fn value(self) -> i64 {
+        return self.total;
+    }
+}
+
+fn check(out: File, ok: bool, label: []u8) -> void {
+    if !ok {
+        out.write("[FAIL] ");
+        out.writeln(label);
+        rt.exit(1);
+    }
+    g_pass_count = g_pass_count + 1;
+    out.write("[PASS] ");
+    out.writeln(label);
+}
+
+fn test_core_syntax(out: File) -> void {
+    // 1. 算术、位运算、逻辑、比较与一元负号
+    let a: i64 = (10 + 20) * 3 - 6; // 84
+    let b: i64 = (a / 2) % 10;      // 2
+    let bits: i64 = ((1 << 5) | 3) ^ 1; // 34
+    let neg: i64 = -b;
+    check(out, a == 84 && b == 2 && bits == 34 && neg == -2 && MAGIC_SEED == 1000, "1. expressions, bitwise & exported const");
+
+    // 2. for i in start..end + break + continue
+    var sum: i64 = 0;
+    for i in 0..10 {
+        if i == 3 { continue; }
+        if i == 8 { break; }
+        sum = sum + i; // 0+1+2+4+5+6+7 = 25
+    }
+    // while 循环
+    var w: i64 = 0;
+    while w < 5 {
+        w = w + 1;
+    }
+    check(out, sum == 25 && w == 5, "2. for..range, while, break & continue");
+
+    // 3. enum + switch/case/default
+    var mode_score: i64 = 0;
+    let m: i64 = Mode.Safe;
+    switch m {
+        case Mode.Fast: {
+            mode_score = 10;
+        }
+        case Mode.Safe: {
+            mode_score = 20;
+        }
+        default: {
+            mode_score = 99;
+        }
+    }
+    var def_score: i64 = 0;
+    switch 777 {
+        case 1: {
+            def_score = 1;
+        }
+        default: {
+            def_score = 42;
+        }
+    }
+    check(out, mode_score == 20 && def_score == 42 && Mode.Strict == 3, "3. enum & switch/case/default");
+
+    // 4. struct & class (统一 JS 点号 . 访问与字段修改)
+    var v: Vec2D = Vec2D.create(3, 4);
+    v.shift(2, 1); // (5, 5)
+    let dot_val: i64 = v.dot(2, 3); // 25
+    var acc: Accumulator = Accumulator.create(10);
+    acc.add(5);
+    acc.add(7);
+    check(out, dot_val == 25 && acc.value() == 22 && acc.steps == 2, "4. struct & class with dot access");
+
+    // 5. 指针 (&x, *p, *p = v) 与字符串切片索引 (s[i])
+    var target_val: i64 = 123;
+    let ptr: i64 = &target_val;
+    let before: i64 = *ptr;
+    *ptr = 456;
+    let s: []u8 = "Mirelia";
+    check(out, before == 123 && target_val == 456 && s[0] == 'M' && s[6] == 'a' && s.len == 7, "5. pointers (&x, *p, *p=v), char literals & slice indexing s[i]");
+
+    // 6. Go 风格双返回值 (T, Error) 与 _ 忽略符
+    let (q, e_ok): (i64, Error) = safe_div(84, 2);
+    let (_, e_err): (i64, Error) = safe_div(84, 0);
+    check(out, e_ok.is_ok() && q == 42 && e_err.is_err() && e_err.code != 0, "6. Go-style dual return (T, Error) & _ discard");
+}
+
+fn test_cpu_and_mem(out: File) -> void {
+    // 7. CPU 汇编原语 (ARM64 / x86_64 Target PAL)
+    cpu.nop();
+    cpu.memory_barrier();
+    let page: i64 = alloc_pages(PAGE_SIZE);
+    memset(page, 0, 64);
+    cpu.store_u8(page + 0, 0x41);
+    cpu.store_u64(page + 8, 987654321);
+    let b0: i64 = cpu.load_u8(page + 0);
+    let u64v: i64 = cpu.load_u64(page + 8);
+    let lz: i64 = cpu.clz64(1);
+    let rev: i64 = cpu.bitrev64(1);
+    free_pages(page, PAGE_SIZE);
+    check(out, b0 == 65 && u64v == 987654321 && lz == 63 && rev != 0, "7. std/cpu inline-asm primitives (load/store/clz64/bitrev64)");
+
+    // 8. Arena & HeapAllocator
+    var arena: Arena = Arena.create(PAGE_SIZE);
+    let a1: i64 = arena.alloc(32);
+    let a2: i64 = arena.alloc(32);
+    memcpy(a1, "hello".ptr as i64, 5);
+    memcpy(a2, "hello".ptr as i64, 5);
+    let eq_mem: bool = memcmp(a1, a2, 5) == 0;
+    arena.destroy();
+
+    var heap: HeapAllocator = HeapAllocator.create(PAGE_SIZE);
+    let (h1, he1): (i64, Error) = heap.alloc(64);
+    let (h2, he2): (i64, Error) = heap.alloc(64);
+    heap.free(h1);
+    let (h3, he3): (i64, Error) = heap.alloc(64);
+    let reused: bool = he1.is_ok() && he2.is_ok() && he3.is_ok() && h3 == h1 && h2 != 0;
+    heap.destroy();
+    check(out, eq_mem && reused, "8. std/mem Arena & HeapAllocator reuse");
+}
+
+fn test_collections_fs_json(out: File) -> void {
+    // 9. StringBuilder, Vec & StrMap
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("Mirelia-");
+    sb.append_i64(2026);
+    let sb_ok: bool = raw_eq(sb.buf, sb.len, "Mirelia-2026".ptr as i64, 12);
+    sb.destroy();
+
+    var vec: Vec = Vec.create(8);
+    for i in 0..20 {
+        vec.push(i * i);
+    }
+    let vec_ok: bool = vec.len == 20 && vec.get(9) == 81;
+    vec.destroy();
+
+    var mp: StrMap = StrMap.create(32);
+    mp.put("lang".ptr as i64, 4, 100);
+    mp.put("ver".ptr as i64, 3, 2);
+    let mp_ok: bool = mp.has("lang".ptr as i64, 4) && mp.get("lang".ptr as i64, 4) == 100 && mp.get("ver".ptr as i64, 3) == 2;
+    mp.destroy();
+    check(out, sb_ok && vec_ok && mp_ok, "9. StringBuilder, Vec & StrMap");
+
+    // 10. Fs 文件读写与删除
+    let path: []u8 = "/tmp/mirelia_full_verify.txt\0";
+    let payload: []u8 = "Cross-platform Mirelia FS OK!";
+    let (wn, werr): (i64, Error) = Fs.write_all_cstr(path.ptr as i64, payload.ptr as i64, payload.len as i64);
+    let exists_before: bool = Fs.exists_cstr(path.ptr as i64);
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(path.ptr as i64);
+    let content_ok: bool = rerr.is_ok() && raw_eq(rd.buf, rd.len, payload.ptr as i64, payload.len as i64);
+    Fs.free_read_result(rd);
+    let (_, rmerr): (i64, Error) = Fs.remove_cstr(path.ptr as i64);
+    let exists_after: bool = Fs.exists_cstr(path.ptr as i64);
+    check(out, werr.is_ok() && wn == (payload.len as i64) && exists_before && content_ok && rmerr.is_ok() && !exists_after, "10. std/fs write/exists/read/remove");
+
+    // 11. Time & JSON
+    let t0: i64 = Time.now_ms();
+    let inst: Instant = Instant.now();
+    var jw: JsonWriter = JsonWriter.create();
+    jw.begin_obj();
+    jw.field_str("lang", "Mirelia");
+    jw.field_i64("year", 2026);
+    jw.field_bool("pal", true);
+    jw.end_obj();
+    let (jyear, jy_err): (i64, Error) = JsonParser.get_i64(jw.buf, jw.len, "year");
+    let jlang_ok: bool = JsonParser.get_str_eq(jw.buf, jw.len, "lang", "Mirelia");
+    jw.destroy();
+    let elapsed: i64 = inst.elapsed_ms();
+    check(out, t0 > 1700000000000 && elapsed >= 0 && jy_err.is_ok() && jyear == 2026 && jlang_ok, "11. std/time & std/json round-trip");
+}
+
+fn test_udp_and_args(out: File) -> void {
+    // 12. UDP 回环网络测试（同一进程内零 fork，验证 macOS BSD sin_len 与 Linux sockaddr_in）
+    let (srv, serr): (UdpSocket, Error) = UdpSocket.bind(127, 0, 0, 1, 19876);
+    let (cli, cerr): (UdpSocket, Error) = UdpSocket.unbound();
+    var net_ok: bool = false;
+    if serr.is_ok() && cerr.is_ok() {
+        let msg: []u8 = "PING_MIRELIA_PAL";
+        let (sn, send_err): (i64, Error) = cli.send_to(127, 0, 0, 1, 19876, msg);
+        let rbuf: i64 = alloc_pages(PAGE_SIZE);
+        let (rn, recv_err): (i64, Error) = srv.recv_from(rbuf, 64);
+        net_ok = send_err.is_ok() && recv_err.is_ok() && sn == rn && raw_eq(rbuf, rn, msg.ptr as i64, msg.len as i64);
+        free_pages(rbuf, PAGE_SIZE);
+    }
+    cli.close();
+    srv.close();
+    check(out, net_ok, "12. std/net UDP loopback (target/pal_net)");
+
+    // 13. 命令行参数 Args & rt.argc()
+    let args: Args = Args.load();
+    let argv0_len: i64 = cstr_len(args.get_cstr(0));
+    check(out, rt.argc() >= 1 && args.count() >= 1 && argv0_len > 0, "13. std/rt & std/env Args");
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia Cross-Platform Full Verification Suite ===");
+    test_core_syntax(out);
+    test_cpu_and_mem(out);
+    test_collections_fs_json(out);
+    test_udp_and_args(out);
+    out.write("=== ALL ");
+    out.write_i64(g_pass_count);
+    out.writeln(" CHECKS PASSED! ===");
+    return 0;
+}
