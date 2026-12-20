@@ -34,6 +34,7 @@ export const SYS_LSEEK: i64 = 199;
 // 网络套接字系统调用号 (macOS / Darwin BSD)
 export const SYS_RECVFROM: i64 = 29;
 export const SYS_ACCEPT: i64 = 30;
+export const SYS_FCNTL: i64 = 92;
 export const SYS_SOCKET: i64 = 97;
 export const SYS_CONNECT: i64 = 98;
 export const SYS_BIND: i64 = 104;
@@ -41,6 +42,22 @@ export const SYS_SETSOCKOPT: i64 = 105;
 export const SYS_LISTEN: i64 = 106;
 export const SYS_SENDTO: i64 = 133;
 export const SYS_SHUTDOWN: i64 = 134;
+export const SYS_KQUEUE: i64 = 362;
+export const SYS_KEVENT: i64 = 363;
+
+// fcntl / kqueue 常量 (Darwin)
+export const F_GETFL: i64 = 3;
+export const F_SETFL: i64 = 4;
+export const O_NONBLOCK: i64 = 4;
+
+export const EVFILT_READ: i64 = -1;
+export const EVFILT_WRITE: i64 = -2;
+export const EVFILT_TIMER: i64 = -7;
+
+export const EV_ADD: i64 = 1;
+export const EV_DELETE: i64 = 2;
+export const EV_ENABLE: i64 = 4;
+export const EV_ONESHOT: i64 = 16;
 
 // 套接字常量 (Darwin)
 export const AF_INET: i64 = 2;
@@ -364,4 +381,17 @@ export fn setsockopt(fd: i64, level: i64, optname: i64, optval_ptr: i64, optlen:
 
 export fn shutdown(fd: i64, how: i64) -> i64 {
     return syscall2(SYS_SHUTDOWN, fd, how);
+}
+
+// --- 事件多路复用 (kqueue / fcntl) ---
+export fn fcntl(fd: i64, cmd: i64, arg: i64) -> i64 {
+    return syscall3(SYS_FCNTL, fd, cmd, arg);
+}
+
+export fn kqueue() -> i64 {
+    return syscall0(SYS_KQUEUE);
+}
+
+export fn kevent(kq: i64, changelist: i64, nchanges: i64, eventlist: i64, nevents: i64, timeout: i64) -> i64 {
+    return syscall6(SYS_KEVENT, kq, changelist, nchanges, eventlist, nevents, timeout);
 }

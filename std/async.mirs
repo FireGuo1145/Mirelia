@@ -1,0 +1,340 @@
+// std/async.mirs
+// Mirelia 异步运行时标准库：JS 风格 Promise + kqueue 驱动的事件循环 EventLoop
+// 结合有栈协程 (std/coro) 与 Go 风格双返回值 (i64, Error)，零内置函数、零隐藏运行时
+
+import {
+    kqueue, kevent, close,
+    EVFILT_TIMER, EV_ADD, EV_ENABLE, EV_ONESHOT
+} from "std/sys/darwin_arm64";
+import { load_u64, store_u64, store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { coro_switch, ctx_init, call_fn2, CTX_SIZE } from "std/coro";
+import { Error } from "std/err";
+import * as rt from "std/rt";
+
+export const PROMISE_PENDING: i64 = 0;
+export const PROMISE_FULFILLED: i64 = 1;
+export const PROMISE_REJECTED: i64 = 2;
+
+const TASK_STACK_SIZE: i64 = 65536; // 64KB per coroutine (demand-paged)
+
+// 全局调度器状态
+var g_async_inited: i64 = 0;
+var g_kq_fd: i64 = -1;
+var g_sched_ctx: i64 = 0;
+var g_cur_task: i64 = -1;
+var g_pending_timers: i64 = 0;
+
+// Promise 池 (每条 48 字节: state, val, err_code, err_ptr, err_len, waiter_tid)
+var g_prom_pool: i64 = 0;
+var g_prom_count: i64 = 0;
+
+// Task 池 (每条 48 字节: ctx_ptr, stack_base, fn_addr, arg, prom_id, done)
+var g_task_pool: i64 = 0;
+var g_task_count: i64 = 0;
+
+// 环形就绪队列
+var g_ready_q: i64 = 0;
+var g_ready_head: i64 = 0;
+var g_ready_tail: i64 = 0;
+const READY_CAP: i64 = 1024;
+
+// kqueue 事件缓冲
+var g_kev_buf: i64 = 0;
+
+fn ensure_init() -> void {
+    if g_async_inited == 1 {
+        return;
+    }
+    g_async_inited = 1;
+    g_kq_fd = kqueue();
+    if g_kq_fd < 0 {
+        rt.panic("EventLoop: kqueue() failed");
+    }
+    g_sched_ctx = alloc_pages(PAGE_SIZE);
+    g_prom_pool = alloc_pages(PAGE_SIZE * 4);
+    g_task_pool = alloc_pages(PAGE_SIZE * 4);
+    g_ready_q = alloc_pages(PAGE_SIZE);
+    g_kev_buf = alloc_pages(PAGE_SIZE);
+    g_prom_count = 0;
+    g_task_count = 0;
+    g_ready_head = 0;
+    g_ready_tail = 0;
+    g_cur_task = -1;
+    g_pending_timers = 0;
+}
+
+fn prom_base(pid: i64) -> i64 { return g_prom_pool + pid * 48; }
+fn task_base(tid: i64) -> i64 { return g_task_pool + tid * 48; }
+
+fn ready_push(tid: i64) -> void {
+    store_u64(g_ready_q + (g_ready_tail % READY_CAP) * 8, tid);
+    g_ready_tail = g_ready_tail + 1;
+}
+
+fn ready_empty() -> bool {
+    return g_ready_head == g_ready_tail;
+}
+
+fn ready_pop() -> i64 {
+    let tid: i64 = load_u64(g_ready_q + (g_ready_head % READY_CAP) * 8);
+    g_ready_head = g_ready_head + 1;
+    return tid;
+}
+
+fn wake_waiter(pid: i64) -> void {
+    let pb: i64 = prom_base(pid);
+    let wt: i64 = load_u64(pb + 40);
+    if wt >= 0 {
+        store_u64(pb + 40, -1);
+        ready_push(wt);
+    }
+}
+
+fn resolve_promise_id(pid: i64, val: i64) -> void {
+    let pb: i64 = prom_base(pid);
+    if load_u64(pb + 0) != PROMISE_PENDING {
+        return;
+    }
+    store_u64(pb + 0, PROMISE_FULFILLED);
+    store_u64(pb + 8, val);
+    wake_waiter(pid);
+}
+
+fn reject_promise_id(pid: i64, code: i64, msg_ptr: i64, msg_len: i64) -> void {
+    let pb: i64 = prom_base(pid);
+    if load_u64(pb + 0) != PROMISE_PENDING {
+        return;
+    }
+    store_u64(pb + 0, PROMISE_REJECTED);
+    store_u64(pb + 16, code);
+    store_u64(pb + 24, msg_ptr);
+    store_u64(pb + 32, msg_len);
+    wake_waiter(pid);
+}
+
+// 写入 Darwin 32 字节 struct kevent
+fn fill_kevent(buf: i64, ident: i64, filter: i64, flags: i64, fflags: i64, data: i64, udata: i64) -> void {
+    memset(buf, 0, 32);
+    store_u64(buf + 0, ident);
+    // filter (i16, little-endian)
+    store_u8(buf + 8, filter & 255);
+    store_u8(buf + 9, (filter >> 8) & 255);
+    // flags (u16, little-endian)
+    store_u8(buf + 10, flags & 255);
+    store_u8(buf + 11, (flags >> 8) & 255);
+    // fflags (u32, little-endian)
+    store_u8(buf + 12, fflags & 255);
+    store_u8(buf + 13, (fflags >> 8) & 255);
+    store_u8(buf + 14, (fflags >> 16) & 255);
+    store_u8(buf + 15, (fflags >> 24) & 255);
+    store_u64(buf + 16, data);
+    store_u64(buf + 24, udata);
+}
+
+// 协程统一入口包装器（由 coro_trampoline 跳转进入）
+fn task_runner(tid: i64) -> void {
+    let tb: i64 = task_base(tid);
+    let fn_addr: i64 = load_u64(tb + 16);
+    let arg: i64 = load_u64(tb + 24);
+    let pid: i64 = load_u64(tb + 32);
+
+    // 调用用户任务函数 fn(arg: i64, promise_id: i64) -> void
+    call_fn2(fn_addr, arg, pid);
+
+    // 如果用户未手动 resolve/reject，则自动 resolve(0)
+    resolve_promise_id(pid, 0);
+    store_u64(tb + 40, 1); // done = 1
+
+    // 切回调度器
+    let my_ctx: i64 = load_u64(tb + 0);
+    g_cur_task = -1;
+    coro_switch(my_ctx, g_sched_ctx);
+}
+
+fn poll_kqueue_once(blocking: i64) -> void {
+    var timeout_ptr: i64 = 0;
+    if blocking == 0 {
+        // 非阻塞 poll: timespec { 0, 0 }
+        timeout_ptr = g_kev_buf + 2048;
+        memset(timeout_ptr, 0, 16);
+    }
+    let out_ev: i64 = g_kev_buf + 512;
+    let n: i64 = kevent(g_kq_fd, 0, 0, out_ev, 16, timeout_ptr);
+    var i: i64 = 0;
+    while i < n {
+        let ev: i64 = out_ev + i * 32;
+        let pid: i64 = load_u64(ev + 24);
+        if g_pending_timers > 0 {
+            g_pending_timers = g_pending_timers - 1;
+        }
+        resolve_promise_id(pid, 0);
+        i = i + 1;
+    }
+}
+
+fn run_one_step() -> void {
+    if !ready_empty() {
+        let tid: i64 = ready_pop();
+        let tb: i64 = task_base(tid);
+        if load_u64(tb + 40) == 1 {
+            return;
+        }
+        let ctx: i64 = load_u64(tb + 0);
+        g_cur_task = tid;
+        coro_switch(g_sched_ctx, ctx);
+        g_cur_task = -1;
+        return;
+    }
+    if g_pending_timers > 0 {
+        poll_kqueue_once(1);
+    }
+}
+
+// =============================================================================
+// Promise 类 (JS 风格状态对象 + Go 双返回值错误承载)
+// =============================================================================
+
+export class Promise {
+    id: i64,
+
+    static fn from_id(id: i64) -> Promise {
+        return Promise { id: id };
+    }
+
+    static fn pending() -> Promise {
+        ensure_init();
+        let pid: i64 = g_prom_count;
+        g_prom_count = g_prom_count + 1;
+        let pb: i64 = prom_base(pid);
+        store_u64(pb + 0, PROMISE_PENDING);
+        store_u64(pb + 8, 0);
+        store_u64(pb + 16, 0);
+        store_u64(pb + 24, 0);
+        store_u64(pb + 32, 0);
+        store_u64(pb + 40, -1);
+        return Promise { id: pid };
+    }
+
+    static fn resolve(val: i64) -> Promise {
+        let p: Promise = Promise.pending();
+        resolve_promise_id(p.id, val);
+        return p;
+    }
+
+    static fn reject(code: i64, msg: []u8) -> Promise {
+        let p: Promise = Promise.pending();
+        reject_promise_id(p.id, code, msg.ptr as i64, msg.len as i64);
+        return p;
+    }
+
+    fn resolve_with(self, val: i64) -> void {
+        resolve_promise_id(self.id, val);
+    }
+
+    fn reject_with(self, code: i64, msg: []u8) -> void {
+        reject_promise_id(self.id, code, msg.ptr as i64, msg.len as i64);
+    }
+
+    fn is_ready(self) -> bool {
+        let pb: i64 = prom_base(self.id);
+        return load_u64(pb + 0) != PROMISE_PENDING;
+    }
+
+    fn is_rejected(self) -> bool {
+        let pb: i64 = prom_base(self.id);
+        return load_u64(pb + 0) == PROMISE_REJECTED;
+    }
+}
+
+// =============================================================================
+// EventLoop 类 (kqueue 事件循环 + 协程调度 + await_promise)
+// =============================================================================
+
+export class EventLoop {
+    static fn spawn(fn_addr: i64, arg: i64) -> Promise {
+        ensure_init();
+        let p: Promise = Promise.pending();
+        let tid: i64 = g_task_count;
+        g_task_count = g_task_count + 1;
+
+        let ctx: i64 = alloc_pages(PAGE_SIZE);
+        let stack: i64 = alloc_pages(TASK_STACK_SIZE);
+        ctx_init(ctx, stack, TASK_STACK_SIZE, task_runner, tid);
+
+        let tb: i64 = task_base(tid);
+        store_u64(tb + 0, ctx);
+        store_u64(tb + 8, stack);
+        store_u64(tb + 16, fn_addr);
+        store_u64(tb + 24, arg);
+        store_u64(tb + 32, p.id);
+        store_u64(tb + 40, 0);
+
+        ready_push(tid);
+        return p;
+    }
+
+    static fn sleep_ms(ms: i64) -> Promise {
+        ensure_init();
+        let p: Promise = Promise.pending();
+        let chg: i64 = g_kev_buf;
+        fill_kevent(chg, p.id + 10000, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, ms, p.id);
+        let rc: i64 = kevent(g_kq_fd, chg, 1, 0, 0, 0);
+        if rc < 0 {
+            reject_promise_id(p.id, -rc, "kevent timer failed".ptr as i64, 19);
+            return p;
+        }
+        g_pending_timers = g_pending_timers + 1;
+        return p;
+    }
+
+    static fn yield_now() -> void {
+        if g_cur_task < 0 {
+            return;
+        }
+        let tid: i64 = g_cur_task;
+        let my_ctx: i64 = load_u64(task_base(tid) + 0);
+        ready_push(tid);
+        g_cur_task = -1;
+        coro_switch(my_ctx, g_sched_ctx);
+    }
+
+    // 供 `await expr` 语法糖调用：挂起等待 Promise 完成并返回 Go 风格 (i64, Error)
+    static fn await_promise(p: Promise) -> (i64, Error) {
+        ensure_init();
+        let pb: i64 = prom_base(p.id);
+
+        if g_cur_task >= 0 {
+            // 在协程内部：如果未就绪则挂起并切回调度器
+            while load_u64(pb + 0) == PROMISE_PENDING {
+                let tid: i64 = g_cur_task;
+                store_u64(pb + 40, tid);
+                let my_ctx: i64 = load_u64(task_base(tid) + 0);
+                g_cur_task = -1;
+                coro_switch(my_ctx, g_sched_ctx);
+            }
+        } else {
+            // 在主线程顶层：驱动事件循环直到目标 Promise 就绪
+            while load_u64(pb + 0) == PROMISE_PENDING {
+                run_one_step();
+            }
+        }
+
+        let st: i64 = load_u64(pb + 0);
+        if st == PROMISE_REJECTED {
+            let ecode: i64 = load_u64(pb + 16);
+            let eptr: i64 = load_u64(pb + 24);
+            let elen: i64 = load_u64(pb + 32);
+            // 构造返回 Error（保留精确 err_code 与 msg 切片）
+            return (0, make_error_from_raw(ecode, eptr, elen));
+        }
+        return (load_u64(pb + 8), Error.ok());
+    }
+}
+
+// 辅助：用原始 (ptr, len) 构造 Error（零拷贝，asm/llvm 双后端通用）
+fn make_error_from_raw(code: i64, ptr: i64, len: i64) -> Error {
+    var e: Error = Error { code: code, msg: "" };
+    e.set_raw_msg(ptr, len);
+    return e;
+}

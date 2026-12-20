@@ -1,0 +1,95 @@
+// examples/async_demo.mirs
+// 端到端验证 Mirelia 有栈协程 (std/coro) + kqueue 事件循环 + JS 风格 Promise/await + Go 风格 (i64, Error)
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Promise, EventLoop } from "std/async";
+import { Error } from "std/err";
+
+fn slow_task(arg: i64, prom_id: i64) -> void {
+    let out: File = File.stdout();
+    out.writeln("  [task 1] started, sleeping 60ms...");
+    let (_, serr): (i64, Error) = await EventLoop.sleep_ms(60);
+    if serr.is_err() {
+        rt.panic("task 1 sleep failed");
+    }
+    out.writeln("  [task 1] woke up after 60ms!");
+    var p: Promise = Promise.from_id(prom_id);
+    p.resolve_with(arg * 2);
+}
+
+fn fast_task(arg: i64, prom_id: i64) -> void {
+    let out: File = File.stdout();
+    out.writeln("  [task 2] started, sleeping 20ms...");
+    let (_, serr): (i64, Error) = await EventLoop.sleep_ms(20);
+    if serr.is_err() {
+        rt.panic("task 2 sleep failed");
+    }
+    out.writeln("  [task 2] woke up after 20ms (before task 1)!");
+    var p: Promise = Promise.from_id(prom_id);
+    p.resolve_with(arg + 100);
+}
+
+fn failing_task(arg: i64, prom_id: i64) -> void {
+    let (_, e_ign): (i64, Error) = await EventLoop.sleep_ms(10);
+    var p: Promise = Promise.from_id(prom_id);
+    p.reject_with(404, "async resource not found");
+}
+
+fn nested_parent_task(arg: i64, prom_id: i64) -> void {
+    let child_p: Promise = EventLoop.spawn(fast_task, arg);
+    let (v, err): (i64, Error) = await child_p;
+    var p: Promise = Promise.from_id(prom_id);
+    if err.is_err() {
+        p.reject_with(err.code, err.msg);
+        return;
+    }
+    p.resolve_with(v + 5);
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia Async Promise / await Demo ===");
+
+    // 1. 并发启动 3 个协程（60ms, 20ms, 10ms 失败任务）
+    let p1: Promise = EventLoop.spawn(slow_task, 21);
+    let p2: Promise = EventLoop.spawn(fast_task, 100);
+    let p3: Promise = EventLoop.spawn(failing_task, 0);
+
+    // 2. 用 JS 风格 await + Go 风格 (val, err) 双返回值等待结果
+    let (v1, e1): (i64, Error) = await p1;
+    let (v2, e2): (i64, Error) = await p2;
+    let (_, e3): (i64, Error) = await p3;
+
+    if e1.is_err() || e2.is_err() {
+        rt.panic("unexpected error in task 1 or 2");
+    }
+    out.write("await p1 = ");
+    out.write_i64(v1);
+    out.write(", await p2 = ");
+    out.writeln_i64(v2);
+    if v1 != 42 || v2 != 200 {
+        rt.panic("unexpected task values");
+    }
+
+    if !e3.is_err() || e3.code != 404 {
+        rt.panic("expected rejected promise error 404");
+    }
+    out.write("await p3 rejected cleanly: code=");
+    out.write_i64(e3.code);
+    out.write(", msg=");
+    out.writeln(e3.msg);
+
+    // 3. 嵌套协程 await（父协程 await 子协程）
+    let p4: Promise = EventLoop.spawn(nested_parent_task, 50);
+    let (v4, e4): (i64, Error) = await p4;
+    if e4.is_err() || v4 != 155 {
+        rt.panic("nested await failed");
+    }
+    out.write("nested await p4 = ");
+    out.writeln_i64(v4);
+
+    out.writeln("=== Async Promise / await PASSED! ===");
+    return 0;
+}

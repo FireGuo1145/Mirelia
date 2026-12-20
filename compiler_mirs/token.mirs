@@ -42,6 +42,7 @@ export const TK_TRUE: i64 = 33;
 export const TK_FALSE: i64 = 34;
 export const TK_VOID: i64 = 35;
 export const TK_NEVER: i64 = 36;
+export const TK_AWAIT: i64 = 37;
 
 // Punctuation & Operators (50..99)
 export const TK_LBRACE: i64 = 50;
@@ -130,6 +131,7 @@ fn classify_ident(ptr: i64, len: i64) -> i64 {
     if match_kw(ptr, len, "false") { return TK_FALSE; }
     if match_kw(ptr, len, "void") { return TK_VOID; }
     if match_kw(ptr, len, "never") { return TK_NEVER; }
+    if match_kw(ptr, len, "await") { return TK_AWAIT; }
     return TK_IDENT;
 }
 

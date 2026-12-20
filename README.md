@@ -6,7 +6,8 @@
 
 - **零内置函数（Zero Builtins）**：编译器不内置 `print`、`syscall`、`memcpy`、`alloc` 或任何隐式运行时函数，标准库最底层 100% 为内联汇编。
 - **模块化（`import` / `export`）**：文件即模块（`.mirs`），显式导入导出，默认符号私有。
-- **Go 风格双返回值错误处理（`-> (T, Error)`）**：支持 `return (val, err);` 与 `let/var (v, err): (T, Error) = ...;` 解构（含 `_` 忽略符），零异常开销，标准库 `std/err`、`std/fs`、`std/net`、`std/http` 全面采用双返回值错误处理。
+- **Go 风格双返回值错误处理（`-> (T, Error)`）**：支持 `return (val, err);` 与 `let/var (v, err): (T, Error) = ...;` 解构（含 `_` 忽略符），零异常开销，标准库 `std/err`、`std/fs`、`std/net`、`std/http`、`std/async` 全面采用双返回值错误处理。
+- **异步 `Promise` / `await` 与有栈协程**：基于 `naked fn` ARM64 硬件上下文切换（`std/coro`）与内核 `kqueue` 事件循环（`std/async`），支持 `let (v, err): (i64, Error) = await p;` 并发调度与非阻塞定时器。
 - **结构体与类（`struct` / `class`）**：支持字段、静态方法（`static fn`）与实例方法（`self`），**所有成员、方法、静态方法与命名空间访问统一使用 JS 风格点号 `.`（无 `::`）**。
 - **外部库交互（FFI）**：支持 `extern "C" fn ...;`、`export(link_name = "...")` 双向 C ABI 互操作与外部 `.o` / `-l` 链接。
 - **双模式内联汇编**：结构化 `asm [volatile] { ... : out(...) : in(...) : clobber(...) }` 与零序言/尾声的 `naked fn`。
@@ -33,9 +34,11 @@
   - `std/io.mirs`：`File` 类抽象与标准输入输出函数
   - `std/net.mirs`：网络套接字标准库（`IpAddrV4`、`TcpListener`、`TcpStream`、`UdpSocket`，返回 `(T, Error)`）
   - `std/http.mirs`：HTTP/1.1 协议标准库（`HttpServer`、`HttpClient`、`HttpRequest`、`HttpResponse`，返回 `(T, Error)`）
+  - `std/coro.mirs`：有栈协程底层 ARM64 硬件上下文切换（`naked fn coro_switch` / `coro_trampoline`）
+  - `std/async.mirs`：JS 风格 `Promise` 与 `kqueue` 驱动的 `EventLoop`（`spawn`、`sleep_ms`、`yield_now`、`await_promise`）
   - `std/math.mirs`：`Vec2` 结构体与整数数学函数
   - `std/rt.mirs`：`naked fn _start`（捕获 `argc`/`argv`）、`exit`、`panic`
-- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`error_demo.mirs`、`net_demo.mirs`、`http_demo.mirs`、`hello_linux.mirs`
+- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`error_demo.mirs`、`net_demo.mirs`、`http_demo.mirs`、`async_demo.mirs`、`hello_linux.mirs`
 
 ## 自举编译与验证（macOS ARM64）
 

@@ -1,6 +1,8 @@
 // std/err.mirs
 // Mirelia 标准错误值结构体（Go 风格双返回值错误处理，零堆分配、零异常开销）
 
+import { store_u64 } from "std/cpu";
+
 export const ERR_OK: i64 = 0;
 export const ERR_IO: i64 = 1;
 export const ERR_NET: i64 = 2;
@@ -32,5 +34,11 @@ export struct Error {
 
     fn is_err(self) -> bool {
         return self.code != 0;
+    }
+
+    fn set_raw_msg(self, ptr: i64, len: i64) -> void {
+        let base: i64 = self as i64;
+        store_u64(base + 8, ptr);
+        store_u64(base + 16, len);
     }
 }

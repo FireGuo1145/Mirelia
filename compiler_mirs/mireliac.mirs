@@ -1413,6 +1413,29 @@ fn gen_call_args_and_bl(fid: i64, recv_loc: i64, sret_on_stack: i64) -> void {
 
 // Evaluate aggregate expression directly into memory pointed by x8
 fn gen_agg_into_x8(expected_tid: i64) -> void {
+    // Case -1: `await <promise_expr>` -> desugars to EventLoop.await_promise(<promise_expr>)
+    if accept(tk.TK_AWAIT) {
+        let el_tid: i64 = find_type(g_cur_mod, "EventLoop".ptr as i64, 9);
+        if el_tid < 0 { rt.panic("await requires `import { EventLoop } from \"std/async\"`"); }
+        let fid: i64 = find_method(el_tid, "await_promise".ptr as i64, 13);
+        if fid < 0 { rt.panic("EventLoop.await_promise not found"); }
+        let pr_tid: i64 = find_type(g_cur_mod, "Promise".ptr as i64, 7);
+
+        // Save caller sret (x8), allocate 16-byte temp slot on stack for the Promise value
+        emit_line("    str x8, [sp, #-16]!");
+        emit_line("    sub sp, sp, #16");
+        emit_line("    mov x8, sp");
+        gen_agg_into_x8(100 + pr_tid);
+        // x0 = pointer to temp Promise, x8 = caller sret
+        emit_line("    mov x0, sp");
+        emit_line("    ldr x8, [sp, #16]");
+        emit_s("    bl ");
+        emit_raw(arr_get(g_fn_sptr, fid), arr_get(g_fn_slen, fid));
+        emit_nl();
+        emit_line("    add sp, sp, #32");
+        return;
+    }
+
     // Case 0: Tuple literal (e1, e2)
     if accept(tk.TK_LPAREN) {
         let tid: i64 = expected_tid - 100;
@@ -1929,6 +1952,17 @@ fn gen_primary() -> void {
             emit_s("    ldr x0, [x14, ");
             emit_raw(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi));
             emit_line("@PAGEOFF]");
+            return;
+        }
+        // First-class function address value (for EventLoop.spawn(fn_name, arg))
+        let fid_val: i64 = find_fn(g_cur_mod, p1, l1);
+        if fid_val >= 0 {
+            emit_s("    adrp x0, ");
+            emit_raw(arr_get(g_fn_sptr, fid_val), arr_get(g_fn_slen, fid_val));
+            emit_line("@PAGE");
+            emit_s("    add x0, x0, ");
+            emit_raw(arr_get(g_fn_sptr, fid_val), arr_get(g_fn_slen, fid_val));
+            emit_line("@PAGEOFF");
             return;
         }
         rt.panic("Undefined identifier in expression");
@@ -2705,6 +2739,29 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
 }
 
 fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
+    // `await <promise_expr>` -> EventLoop.await_promise(<promise_expr>)
+    if accept(tk.TK_AWAIT) {
+        let el_tid: i64 = find_type(g_cur_mod, "EventLoop".ptr as i64, 9);
+        if el_tid < 0 { rt.panic("LLVM: await requires EventLoop import"); }
+        let fid: i64 = find_method(el_tid, "await_promise".ptr as i64, 13);
+        let pr_tid: i64 = find_type(g_cur_mod, "Promise".ptr as i64, 7);
+
+        let tmp_p: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(tmp_p); emit_line(" = alloca [8 x i8], align 8");
+        ll_gen_agg_into(3, tmp_p, 100 + pr_tid);
+
+        emit_s("  call void ");
+        ll_emit_fn_sym(fid);
+        emit_s("(ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_s(", ptr ");
+        ll_emit_tmp(tmp_p);
+        emit_line(")");
+        return;
+    }
+
     // Tuple literal (e1, e2)
     if accept(tk.TK_LPAREN) {
         let tid: i64 = expected_tid - 100;
@@ -3121,7 +3178,12 @@ fn ll_gen_primary() -> i64 {
         if li >= 0 {
             let ltid: i64 = arr_get(g_loc_tid, li);
             let r: i64 = ll_new_tmp();
-            if ltid == 1 {
+            if arr_get(g_loc_is_self, li) == 1 {
+                let sp_tmp: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(sp_tmp); emit_s(" = load ptr, ptr %v_"); emit_i64(li); emit_line(", align 8");
+                emit_s("  "); ll_emit_tmp(r); emit_s(" = ptrtoint ptr "); ll_emit_tmp(sp_tmp); emit_line(" to i64");
+                g_ll_last_slice = 0;
+            } else if ltid == 1 {
                 emit_s("  "); ll_emit_tmp(r); emit_s(" = load { i64, i64 }, ptr %v_"); emit_i64(li); emit_line(", align 8");
                 g_ll_last_slice = 1;
             } else {
@@ -3138,6 +3200,15 @@ fn ll_gen_primary() -> i64 {
             emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr ");
             ll_emit_sym(arr_get(g_glob_sptr, gi), arr_get(g_glob_slen, gi), 0);
             emit_line(", align 8");
+            g_ll_last_slice = 0;
+            return r;
+        }
+        let fid_val: i64 = find_fn(g_cur_mod, p1, l1);
+        if fid_val >= 0 {
+            let r: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(r); emit_s(" = ptrtoint ptr ");
+            ll_emit_fn_sym(fid_val);
+            emit_line(" to i64");
             g_ll_last_slice = 0;
             return r;
         }
