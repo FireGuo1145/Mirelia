@@ -6,6 +6,7 @@ import * as rt from "std/rt";
 import { File } from "std/io";
 import { Args } from "std/env";
 import { Fs, ReadResult } from "std/fs";
+import { Process } from "std/proc";
 import { Error } from "std/err";
 import { Vec } from "std/vec";
 import { StringBuilder, raw_eq, cstr_len } from "std/str";
@@ -440,36 +441,59 @@ fn tok_kind_at(idx: i64) -> i64 {
     if idx >= g_tok_count {
         return tk.TK_EOF;
     }
-    return load_u64(g_tok_data + (idx * 4) * 8);
+    return load_u64(g_tok_data + (idx * 5) * 8);
 }
 
 fn tok_ptr_at(idx: i64) -> i64 {
-    return load_u64(g_tok_data + (idx * 4 + 1) * 8);
+    return load_u64(g_tok_data + (idx * 5 + 1) * 8);
 }
 
 fn tok_len_at(idx: i64) -> i64 {
-    return load_u64(g_tok_data + (idx * 4 + 2) * 8);
+    return load_u64(g_tok_data + (idx * 5 + 2) * 8);
 }
 
 fn tok_ival_at(idx: i64) -> i64 {
-    return load_u64(g_tok_data + (idx * 4 + 3) * 8);
+    return load_u64(g_tok_data + (idx * 5 + 3) * 8);
+}
+
+fn tok_line_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 5 + 4) * 8);
 }
 
 fn cur_k() -> i64 { return tok_kind_at(g_pos); }
 fn cur_ptr() -> i64 { return tok_ptr_at(g_pos); }
 fn cur_len() -> i64 { return tok_len_at(g_pos); }
 fn cur_ival() -> i64 { return tok_ival_at(g_pos); }
+fn cur_line() -> i64 { return tok_line_at(g_pos); }
 fn peek_k(off: i64) -> i64 { return tok_kind_at(g_pos + off); }
+
+fn compile_error(msg: []u8) -> never {
+    let err: File = File.stderr();
+    err.write("[mireliac] ");
+    if g_cur_mod >= 0 && g_cur_mod < g_mod_count {
+        err.write_raw(arr_get(g_mod_path_ptr, g_cur_mod), arr_get(g_mod_path_len, g_cur_mod));
+        err.write(":");
+        err.write_i64(cur_line());
+        err.write(": ");
+    }
+    err.writeln(msg);
+    rt.exit(1);
+}
 
 fn expect(k: i64) -> void {
     if cur_k() != k {
         let err: File = File.stderr();
-        err.write("[mireliac] Syntax error: expected token ");
+        err.write("[mireliac] ");
+        if g_cur_mod >= 0 && g_cur_mod < g_mod_count {
+            err.write_raw(arr_get(g_mod_path_ptr, g_cur_mod), arr_get(g_mod_path_len, g_cur_mod));
+            err.write(":");
+            err.write_i64(cur_line());
+            err.write(": ");
+        }
+        err.write("Syntax error: expected token ");
         err.write_i64(k);
         err.write(", got ");
-        err.write_i64(cur_k());
-        err.write(" at pos ");
-        err.writeln_i64(g_pos);
+        err.writeln_i64(cur_k());
         rt.exit(1);
     }
     g_pos = g_pos + 1;
@@ -1000,7 +1024,7 @@ fn load_module(path_cstr: i64) -> i64 {
     arr_set(g_mod_path_ptr, mod_id, saved_path);
     arr_set(g_mod_path_len, mod_id, plen);
     arr_set(g_mod_tok_data, mod_id, toks.data);
-    arr_set(g_mod_tok_count, mod_id, toks.len / 4);
+    arr_set(g_mod_tok_count, mod_id, toks.len / 5);
 
     // Save caller parser state
     let prev_mod: i64 = g_cur_mod;
@@ -1010,7 +1034,7 @@ fn load_module(path_cstr: i64) -> i64 {
 
     g_cur_mod = mod_id;
     g_tok_data = toks.data;
-    g_tok_count = toks.len / 4;
+    g_tok_count = toks.len / 5;
     g_pos = 0;
 
     // Pass 1a: Process imports first
@@ -3816,8 +3840,12 @@ fn gen_all_llvm() -> void {
     emit_line("attributes #1 = { naked noinline nounwind nobuiltin }");
 }
 
+fn make_cstr(s: []u8) -> i64 {
+    return alloc_str_copy(s.ptr as i64, s.len as i64);
+}
+
 // =============================================================================
-// 9. CLI Entry: mireliac <input.mirs> -o <out> [--backend asm|llvm] [--std-dir <dir>]
+// 9. CLI Entry: mireliac <input.mirs> -o <out> [--backend asm|llvm] [--opt O0..O3] [--build <exe>] [--link <obj>] [--std-dir <dir>]
 // =============================================================================
 
 export(link_name = "mirelia_main")
@@ -3827,7 +3855,7 @@ fn main() -> i64 {
     let err: File = File.stderr();
 
     if args.count() < 4 {
-        err.writeln("Usage: mireliac <input.mirs> -o <output> [--backend asm|llvm] [--std-dir <dir>]");
+        err.writeln("Usage: mireliac <input.mirs> -o <output> [--backend asm|llvm] [--opt O0..O3] [--build <exe>] [--link <obj>] [--std-dir <dir>]");
         return 1;
     }
 
@@ -3839,6 +3867,10 @@ fn main() -> i64 {
 
     var input_cstr: i64 = 0;
     var output_cstr: i64 = 0;
+    var build_cstr: i64 = 0;
+    var opt_flag: i64 = make_cstr("-O2");
+    var extra_links: Vec = Vec.create(16);
+
     var i: i64 = 1;
     while i < args.count() {
         if args.eq(i, "-o") && i + 1 < args.count() {
@@ -3850,6 +3882,18 @@ fn main() -> i64 {
             } else {
                 g_backend_llvm = 0;
             }
+            i = i + 2;
+        } else if args.eq(i, "--build") && i + 1 < args.count() {
+            build_cstr = args.get_cstr(i + 1);
+            i = i + 2;
+        } else if args.eq(i, "--opt") && i + 1 < args.count() {
+            if args.eq(i + 1, "O0") { opt_flag = make_cstr("-O0"); }
+            else if args.eq(i + 1, "O1") { opt_flag = make_cstr("-O1"); }
+            else if args.eq(i + 1, "O3") { opt_flag = make_cstr("-O3"); }
+            else { opt_flag = make_cstr("-O2"); }
+            i = i + 2;
+        } else if args.eq(i, "--link") && i + 1 < args.count() {
+            extra_links.push(args.get_cstr(i + 1));
             i = i + 2;
         } else if args.eq(i, "--std-dir") && i + 1 < args.count() {
             g_std_dir_ptr = args.get_cstr(i + 1);
@@ -3889,5 +3933,40 @@ fn main() -> i64 {
     } else {
         out.writeln(" (asm/aarch64-macos)");
     }
+
+    if build_cstr != 0 {
+        var argv: Vec = Vec.create(32);
+        let clang_path: i64 = make_cstr("/usr/bin/clang");
+        argv.push(clang_path);
+        argv.push(make_cstr("-nostdlib"));
+        argv.push(make_cstr("-e"));
+        argv.push(make_cstr("_start"));
+        argv.push(make_cstr("-lSystem"));
+        if g_backend_llvm == 1 {
+            argv.push(opt_flag);
+            argv.push(make_cstr("-fno-builtin"));
+            argv.push(make_cstr("-Wno-override-module"));
+        }
+        argv.push(output_cstr);
+        var li: i64 = 0;
+        while li < extra_links.len {
+            argv.push(extra_links.get(li));
+            li = li + 1;
+        }
+        argv.push(make_cstr("-o"));
+        argv.push(build_cstr);
+        argv.push(0);
+
+        let (rc, perr): (i64, Error) = Process.run_argv(clang_path, argv.data);
+        argv.destroy();
+        if perr.is_err() || rc != 0 {
+            err.writeln("[mireliac-mirs] Linker failed");
+            return 1;
+        }
+        out.write("[mireliac-mirs] Built executable -> ");
+        out.write_raw(build_cstr, cstr_len(build_cstr));
+        out.writeln("");
+    }
+    extra_links.destroy();
     return 0;
 }
