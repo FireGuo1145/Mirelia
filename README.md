@@ -9,6 +9,7 @@
 - **结构体与类（`struct` / `class`）**：支持字段、静态方法（`static fn`）与实例方法（`self`），**所有成员、方法、静态方法与命名空间访问统一使用 JS 风格点号 `.`（无 `::`）**。
 - **外部库交互（FFI）**：支持 `extern "C" fn ...;`、`export(link_name = "...")` 双向 C ABI 互操作与外部 `.o` / `-l` 链接。
 - **双模式内联汇编**：结构化 `asm [volatile] { ... : out(...) : in(...) : clobber(...) }` 与零序言/尾声的 `naked fn`。
+- **双后端支持（`--backend asm` / `--backend llvm`）**：默认直出原生汇编以获得极速编译与零黑盒控制；可选 `--backend llvm --opt O2` 生成带 `nobuiltin` 属性的纯文本 LLVM IR（`.ll`），在不破坏“零内置函数”的前提下获得 LLVM `-O2/-O3` 工业级优化。
 - **完全自举（Self-Hosting）**：[compiler_mirs/mireliac.mirs](compiler_mirs/mireliac.mirs) 已通过 Stage 0 → Stage 1 → Stage 2 → Stage 3 固定点等价验证。
 
 ## 目录结构
@@ -45,4 +46,8 @@ clang -nostdlib -e _start -lSystem build/mireliac_stage2.s -o build/mireliac_sta
 # Stage 2 -> Stage 3 (固定点自举等价验证)
 ./build/mireliac_stage2 compiler_mirs/mireliac.mirs -o build/mireliac_stage3.s
 diff -q build/mireliac_stage2.s build/mireliac_stage3.s
+
+# 使用 LLVM IR 后端 (-O2 优化，依然零 libc / 零内置函数)
+python3 compiler/mireliac.py examples/oop_demo.mirs --backend llvm --opt O2 -o build/oop_llvm.ll --build build/oop_llvm
+./build/oop_llvm
 ```

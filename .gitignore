@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 *.s
+*.ll
 *.o
 
 # Python cache
