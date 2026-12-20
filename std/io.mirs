@@ -1,0 +1,137 @@
+// std/io.mirs
+// 标准输入输出模块：提供面向对象的 File 类抽象 + 顶层便捷函数
+// 所有成员与方法均使用点号 . 访问，底层 100% 为汇编系统调用
+
+import { read, write, close } from "std/sys/darwin_arm64";
+import { store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+
+export const STDIN: i64 = 0;
+export const STDOUT: i64 = 1;
+export const STDERR: i64 = 2;
+
+export class File {
+    fd: i64,
+
+    static fn stdin() -> File {
+        return File { fd: STDIN };
+    }
+
+    static fn stdout() -> File {
+        return File { fd: STDOUT };
+    }
+
+    static fn stderr() -> File {
+        return File { fd: STDERR };
+    }
+
+    static fn from_fd(fd: i64) -> File {
+        return File { fd: fd };
+    }
+
+    fn read_raw(self, buf_addr: i64, len: i64) -> i64 {
+        return read(self.fd, buf_addr, len);
+    }
+
+    fn write_raw(self, ptr_addr: i64, len: i64) -> i64 {
+        return write(self.fd, ptr_addr, len);
+    }
+
+    fn write(self, msg: []u8) -> i64 {
+        return write(self.fd, msg.ptr as i64, msg.len as i64);
+    }
+
+    fn writeln(self, msg: []u8) -> i64 {
+        let n1: i64 = self.write(msg);
+        let n2: i64 = self.write("\n");
+        return n1 + n2;
+    }
+
+    fn write_i64(self, value: i64) -> i64 {
+        if value == 0 {
+            return self.write("0");
+        }
+
+        let buf: i64 = alloc_pages(PAGE_SIZE);
+        var pos: i64 = 32;
+        var n: i64 = value;
+        var neg: bool = false;
+
+        if n < 0 {
+            neg = true;
+            n = -n;
+        }
+
+        while n > 0 {
+            let digit: i64 = n % 10;
+            pos = pos - 1;
+            store_u8(buf + pos, 48 + digit);
+            n = n / 10;
+        }
+
+        if neg {
+            pos = pos - 1;
+            store_u8(buf + pos, 45); // '-'
+        }
+
+        let written: i64 = self.write_raw(buf + pos, 32 - pos);
+        free_pages(buf, PAGE_SIZE);
+        return written;
+    }
+
+    fn writeln_i64(self, value: i64) -> i64 {
+        let n1: i64 = self.write_i64(value);
+        let n2: i64 = self.write("\n");
+        return n1 + n2;
+    }
+
+    fn close(self) -> i64 {
+        return close(self.fd);
+    }
+}
+
+// 顶层便捷函数（直接复用 File 类抽象）
+export fn read_fd(fd: i64, buf_addr: i64, len: i64) -> i64 {
+    let f: File = File.from_fd(fd);
+    return f.read_raw(buf_addr, len);
+}
+
+export fn write_raw(fd: i64, ptr_addr: i64, len: i64) -> i64 {
+    let f: File = File.from_fd(fd);
+    return f.write_raw(ptr_addr, len);
+}
+
+export fn write_fd(fd: i64, msg: []u8) -> i64 {
+    let f: File = File.from_fd(fd);
+    return f.write(msg);
+}
+
+export fn print(msg: []u8) -> i64 {
+    let out: File = File.stdout();
+    return out.write(msg);
+}
+
+export fn println(msg: []u8) -> i64 {
+    let out: File = File.stdout();
+    return out.writeln(msg);
+}
+
+export fn eprint(msg: []u8) -> i64 {
+    let err: File = File.stderr();
+    return err.write(msg);
+}
+
+export fn eprintln(msg: []u8) -> i64 {
+    let err: File = File.stderr();
+    return err.writeln(msg);
+}
+
+export fn print_i64(value: i64) -> i64 {
+    let out: File = File.stdout();
+    return out.write_i64(value);
+}
+
+export fn println_i64(value: i64) -> i64 {
+    let out: File = File.stdout();
+    return out.writeln_i64(value);
+}

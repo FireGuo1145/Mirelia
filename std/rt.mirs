@@ -1,0 +1,25 @@
+// std/rt.mirs
+// 极简运行时入口与进程控制模块（macOS ARM64）
+// 编译器不内置 crt0 或 panic，完全由标准库通过 naked fn 和 std/sys 提供
+
+import { exit as sys_exit } from "std/sys/darwin_arm64";
+import { eprint, eprintln } from "std/io";
+
+export(link_name = "_start")
+naked fn _start() -> never {
+    asm volatile {
+        "bl _mirelia_main"
+        "mov x16, #1"
+        "svc #0x80"
+    }
+}
+
+export fn exit(code: i64) -> never {
+    sys_exit(code);
+}
+
+export fn panic(msg: []u8) -> never {
+    eprint("[Mirelia PANIC] ");
+    eprintln(msg);
+    sys_exit(101);
+}

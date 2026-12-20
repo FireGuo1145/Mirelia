@@ -1,0 +1,129 @@
+// std/sys/linux_x86_64.mirs
+// Linux x86_64 系统调用根模块
+// 零内置函数：所有系统调用均通过内联 asm volatile { "syscall" } 实现
+
+export const SYS_READ: i64 = 0;
+export const SYS_WRITE: i64 = 1;
+export const SYS_OPEN: i64 = 2;
+export const SYS_CLOSE: i64 = 3;
+export const SYS_MMAP: i64 = 9;
+export const SYS_MUNMAP: i64 = 11;
+export const SYS_GETPID: i64 = 39;
+export const SYS_EXIT: i64 = 60;
+
+// mmap 权限与标志位 (Linux)
+export const PROT_NONE: i64 = 0x00;
+export const PROT_READ: i64 = 0x01;
+export const PROT_WRITE: i64 = 0x02;
+export const PROT_EXEC: i64 = 0x04;
+
+export const MAP_SHARED: i64 = 0x01;
+export const MAP_PRIVATE: i64 = 0x02;
+export const MAP_ANONYMOUS: i64 = 0x20;
+
+export fn syscall0(num: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall1(num: i64, a0: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num,
+          in("rdi") a0
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num,
+          in("rdi") a0,
+          in("rsi") a1
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num,
+          in("rdi") a0,
+          in("rsi") a1,
+          in("rdx") a2
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall6(
+    num: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64
+) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num,
+          in("rdi") a0,
+          in("rsi") a1,
+          in("rdx") a2,
+          in("r10") a3,
+          in("r8") a4,
+          in("r9") a5
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn exit(code: i64) -> never {
+    syscall1(SYS_EXIT, code);
+}
+
+export fn getpid() -> i64 {
+    return syscall0(SYS_GETPID);
+}
+
+export fn read(fd: i64, buf: i64, len: i64) -> i64 {
+    return syscall3(SYS_READ, fd, buf, len);
+}
+
+export fn write(fd: i64, buf: i64, len: i64) -> i64 {
+    return syscall3(SYS_WRITE, fd, buf, len);
+}
+
+export fn open(path_cstr: i64, flags: i64, mode: i64) -> i64 {
+    return syscall3(SYS_OPEN, path_cstr, flags, mode);
+}
+
+export fn close(fd: i64) -> i64 {
+    return syscall1(SYS_CLOSE, fd);
+}
+
+export fn mmap(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, offset: i64) -> i64 {
+    return syscall6(SYS_MMAP, addr, len, prot, flags, fd, offset);
+}
+
+export fn munmap(addr: i64, len: i64) -> i64 {
+    return syscall2(SYS_MUNMAP, addr, len);
+}

@@ -1,0 +1,64 @@
+// examples/stdlib_demo.mirs
+// Mirelia 标准库全模块综合验证示例（零内置函数、零 libc 调用）
+
+import * as rt from "std/rt";
+import * as io from "std/io";
+import * as sys from "std/sys/darwin_arm64";
+import * as cpu from "std/cpu";
+import * as mem from "std/mem";
+import * as str from "std/str";
+import * as math from "std/math";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    io.println("=== Mirelia Standard Library Demo ===");
+
+    // 1. std/sys: 获取当前进程 PID (svc #0x80 -> SYS_GETPID)
+    let pid: i64 = sys.getpid();
+    io.print("PID (via sys.getpid): ");
+    io.println_i64(pid);
+
+    // 2. std/cpu: 硬件前导零计数 clz64(1) == 63
+    let lz: i64 = cpu.clz64(1);
+    io.print("cpu.clz64(1) = ");
+    io.println_i64(lz);
+    if lz != 63 {
+        rt.panic("cpu.clz64 check failed");
+    }
+
+    // 3. std/mem: 通过 mmap 申请页内存，memset / memcpy / memcmp 验证并归还
+    let buf: i64 = mem.alloc_pages(mem.PAGE_SIZE);
+    mem.memset(buf, 65, 5); // "AAAAA"
+    let tag: []u8 = "Mirelia";
+    mem.memcpy(buf + 16, tag.ptr as i64, str.len(tag));
+    if mem.memcmp(buf + 16, tag.ptr as i64, str.len(tag)) != 0 {
+        rt.panic("mem.memcpy/memcmp check failed");
+    }
+    io.print("mem.alloc_pages + memcpy buffer: ");
+    io.write_raw(io.STDOUT, buf + 16, str.len(tag));
+    io.println("");
+    mem.free_pages(buf, mem.PAGE_SIZE);
+
+    // 4. std/str: 切片比较与前缀检查
+    if !str.eq("Mirelia", "Mirelia") {
+        rt.panic("str.eq check failed");
+    }
+    if !str.starts_with("Mirelia-Lang", "Mirelia") {
+        rt.panic("str.starts_with check failed");
+    }
+    io.println("std/str checks passed!");
+
+    // 5. std/math: gcd / pow / clamp
+    let g: i64 = math.gcd(48, 18);
+    let p: i64 = math.pow(2, 10);
+    io.print("math.gcd(48, 18) = ");
+    io.println_i64(g);
+    io.print("math.pow(2, 10)  = ");
+    io.println_i64(p);
+    if g != 6 || p != 1024 {
+        rt.panic("std/math check failed");
+    }
+
+    io.println("=== All Mirelia stdlib checks PASSED! ===");
+    return 0;
+}

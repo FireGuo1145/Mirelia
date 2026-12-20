@@ -1,0 +1,96 @@
+// examples/oop_demo.mirs
+// 演示 Mirelia 的 struct、class 与 JS 风格点号 (.) 成员/方法访问
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Arena, PageBlock, PAGE_SIZE, alloc_block, free_block, memcpy } from "std/mem";
+import { StringBuilder } from "std/str";
+import { Vec2 } from "std/math";
+
+// 用户自定义类：计数器
+class Counter {
+    value: i64,
+    step: i64,
+
+    static fn create(start: i64, step: i64) -> Counter {
+        return Counter { value: start, step: step };
+    }
+
+    fn next(self) -> i64 {
+        self.value = self.value + self.step;
+        return self.value;
+    }
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. std/io.File 类：完全使用点号 . 调用静态工厂与实例方法
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia struct & class Demo ===");
+
+    // 2. std/str.StringBuilder 类：动态拼接字符串与整数
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("StringBuilder -> [");
+    sb.append("Mirelia");
+    sb.append(", year=");
+    sb.append_i64(2026);
+    sb.append(", len_check=");
+    sb.append_i64(sb.len);
+    sb.append("]\n");
+    sb.write_to(out.fd);
+    sb.destroy();
+
+    // 3. std/mem.Arena 类 & PageBlock 结构体
+    var arena: Arena = Arena.create(PAGE_SIZE);
+    let slot1: i64 = arena.alloc(32);
+    let slot2: i64 = arena.alloc(64);
+    out.write("Arena used=");
+    out.write_i64(arena.used());
+    out.write(" remaining=");
+    out.writeln_i64(arena.remaining());
+    if slot1 == 0 || slot2 == 0 || arena.used() != 96 {
+        rt.panic("Arena allocation check failed");
+    }
+    let msg: []u8 = "Arena memory works!";
+    memcpy(slot1, msg.ptr as i64, msg.len as i64);
+    out.write("Arena slot1 content: ");
+    out.write_raw(slot1, msg.len as i64);
+    out.writeln("");
+    arena.destroy();
+
+    let blk: PageBlock = alloc_block(PAGE_SIZE);
+    if blk.addr == 0 || blk.size != PAGE_SIZE {
+        rt.panic("PageBlock check failed");
+    }
+    free_block(blk);
+
+    // 4. std/math.Vec2 结构体：字段读写、值传递与方法调用
+    var a: Vec2 = Vec2 { x: 3, y: 4 };
+    let b: Vec2 = Vec2 { x: 1, y: 2 };
+    let c: Vec2 = a.add(b); // (4, 6)
+    a.translate(10, 20);    // a 变为 (13, 24)
+    out.write("Vec2 c=(");
+    out.write_i64(c.x);
+    out.write(", ");
+    out.write_i64(c.y);
+    out.write("), a.dot(b)=");
+    out.writeln_i64(a.dot(b));
+    if c.x != 4 || c.y != 6 || a.x != 13 || a.y != 24 {
+        rt.panic("Vec2 check failed");
+    }
+
+    // 5. 用户自定义 class Counter
+    var cnt: Counter = Counter.create(10, 5);
+    let v1: i64 = cnt.next(); // 15
+    let v2: i64 = cnt.next(); // 20
+    out.write("Counter values: ");
+    out.write_i64(v1);
+    out.write(", ");
+    out.writeln_i64(v2);
+    if v1 != 15 || v2 != 20 || cnt.value != 20 {
+        rt.panic("Counter class check failed");
+    }
+
+    out.writeln("=== All struct & class checks PASSED! ===");
+    return 0;
+}

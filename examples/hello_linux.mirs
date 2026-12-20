@@ -1,0 +1,21 @@
+// examples/hello_linux.mirs
+// Linux x86_64 目标编译示例
+
+import { syscall3, SYS_WRITE } from "std/sys/linux_x86_64";
+
+export(link_name = "_start")
+naked fn _start() -> never {
+    asm volatile {
+        "call mirelia_main"
+        "mov rdi, rax"
+        "mov rax, 60"
+        "syscall"
+    }
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let msg: []u8 = "Hello from Mirelia (.mirs) on Linux x86_64!\n";
+    syscall3(SYS_WRITE, 1, msg.ptr as i64, msg.len as i64);
+    return 0;
+}

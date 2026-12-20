@@ -1,0 +1,80 @@
+// std/math.mirs
+// 基础整数数学与 Vec2 结构体抽象（纯 Mirelia 实现）
+
+export struct Vec2 {
+    x: i64,
+    y: i64,
+
+    static fn zero() -> Vec2 {
+        return Vec2 { x: 0, y: 0 };
+    }
+
+    fn add(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y };
+    }
+
+    fn dot(self, other: Vec2) -> i64 {
+        return self.x * other.x + self.y * other.y;
+    }
+
+    fn length_sq(self) -> i64 {
+        return self.x * self.x + self.y * self.y;
+    }
+
+    fn translate(self, dx: i64, dy: i64) -> void {
+        self.x = self.x + dx;
+        self.y = self.y + dy;
+    }
+}
+
+export fn abs(x: i64) -> i64 {
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}
+
+export fn min(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+export fn max(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+export fn clamp(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo {
+        return lo;
+    }
+    if val > hi {
+        return hi;
+    }
+    return val;
+}
+
+export fn pow(base: i64, exp: i64) -> i64 {
+    var result: i64 = 1;
+    var i: i64 = 0;
+    while i < exp {
+        result = result * base;
+        i = i + 1;
+    }
+    return result;
+}
+
+export fn gcd(a: i64, b: i64) -> i64 {
+    var x: i64 = abs(a);
+    var y: i64 = abs(b);
+    while y != 0 {
+        let t: i64 = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}

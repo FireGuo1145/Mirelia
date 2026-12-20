@@ -1,0 +1,12 @@
+// examples/hello.mirs
+// Mirelia 极简 Hello World（aarch64-macos）
+
+import * as rt from "std/rt";
+import { println } from "std/io";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    println("Hello from Mirelia (.mirs)!");
+    println("Zero builtins. 100% assembly-rooted stdlib.");
+    return 0;
+}

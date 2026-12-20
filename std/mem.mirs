@@ -1,0 +1,109 @@
+// std/mem.mirs
+// 标准内存操作、PageBlock 结构体与 Arena 分配器类
+// 零内置函数：底层建立在 std/cpu 汇编原语与 std/sys 的 mmap/munmap 系统调用之上
+
+import { load_u8, store_u8 } from "std/cpu";
+import { mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON } from "std/sys/darwin_arm64";
+
+export const PAGE_SIZE: i64 = 16384; // Apple Silicon macOS 默认页大小 16KB
+
+export fn memset(dst: i64, byte_val: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        store_u8(dst + i, byte_val);
+        i = i + 1;
+    }
+    return dst;
+}
+
+export fn memcpy(dst: i64, src: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        let b: i64 = load_u8(src + i);
+        store_u8(dst + i, b);
+        i = i + 1;
+    }
+    return dst;
+}
+
+export fn memcmp(a: i64, b: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        let ba: i64 = load_u8(a + i);
+        let bb: i64 = load_u8(b + i);
+        if ba != bb {
+            return ba - bb;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+export fn alloc_pages(size: i64) -> i64 {
+    let prot: i64 = PROT_READ | PROT_WRITE;
+    let flags: i64 = MAP_PRIVATE | MAP_ANON;
+    return mmap(0, size, prot, flags, -1, 0);
+}
+
+export fn free_pages(addr: i64, size: i64) -> i64 {
+    return munmap(addr, size);
+}
+
+// 结构体：描述一段向内核申请的页内存块
+export struct PageBlock {
+    addr: i64,
+    size: i64,
+}
+
+export fn alloc_block(size: i64) -> PageBlock {
+    let p: i64 = alloc_pages(size);
+    return PageBlock { addr: p, size: size };
+}
+
+export fn free_block(blk: PageBlock) -> i64 {
+    return free_pages(blk.addr, blk.size);
+}
+
+// 类：线性区域分配器 (Arena Allocator)，所有成员与方法均用点号 . 访问
+export class Arena {
+    base: i64,
+    cap: i64,
+    offset: i64,
+
+    static fn create(capacity: i64) -> Arena {
+        let ptr: i64 = alloc_pages(capacity);
+        return Arena { base: ptr, cap: capacity, offset: 0 };
+    }
+
+    // 8 字节对齐分配，空间不足返回 0
+    fn alloc(self, bytes: i64) -> i64 {
+        let aligned: i64 = ((bytes + 7) / 8) * 8;
+        if self.offset + aligned > self.cap {
+            return 0;
+        }
+        let ptr: i64 = self.base + self.offset;
+        self.offset = self.offset + aligned;
+        return ptr;
+    }
+
+    fn used(self) -> i64 {
+        return self.offset;
+    }
+
+    fn remaining(self) -> i64 {
+        return self.cap - self.offset;
+    }
+
+    fn reset(self) -> void {
+        self.offset = 0;
+    }
+
+    fn destroy(self) -> void {
+        if self.base != 0 {
+            free_pages(self.base, self.cap);
+            self.base = 0;
+            self.cap = 0;
+            self.offset = 0;
+        }
+    }
+}

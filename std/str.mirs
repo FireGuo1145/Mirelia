@@ -1,0 +1,104 @@
+// std/str.mirs
+// 字节切片工具与 StringBuilder 类抽象（零内置函数）
+
+import { load_u8, store_u8 } from "std/cpu";
+import { memcmp, memcpy, alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { write } from "std/sys/darwin_arm64";
+
+export fn len(s: []u8) -> i64 {
+    return s.len as i64;
+}
+
+export fn byte_at(s: []u8, index: i64) -> i64 {
+    return load_u8((s.ptr as i64) + index);
+}
+
+export fn eq(a: []u8, b: []u8) -> bool {
+    if (a.len as i64) != (b.len as i64) {
+        return false;
+    }
+    return memcmp(a.ptr as i64, b.ptr as i64, a.len as i64) == 0;
+}
+
+export fn starts_with(s: []u8, prefix: []u8) -> bool {
+    let slen: i64 = s.len as i64;
+    let plen: i64 = prefix.len as i64;
+    if plen > slen {
+        return false;
+    }
+    return memcmp(s.ptr as i64, prefix.ptr as i64, plen) == 0;
+}
+
+// 类：可变字符串构建器，基于内核页内存实现高效拼接
+export class StringBuilder {
+    buf: i64,
+    cap: i64,
+    len: i64,
+
+    static fn create() -> StringBuilder {
+        let p: i64 = alloc_pages(PAGE_SIZE);
+        return StringBuilder { buf: p, cap: PAGE_SIZE, len: 0 };
+    }
+
+    fn append_byte(self, byte_val: i64) -> i64 {
+        if self.len >= self.cap {
+            return 0;
+        }
+        store_u8(self.buf + self.len, byte_val);
+        self.len = self.len + 1;
+        return 1;
+    }
+
+    fn append(self, s: []u8) -> i64 {
+        let slen: i64 = s.len as i64;
+        if self.len + slen > self.cap {
+            return 0;
+        }
+        memcpy(self.buf + self.len, s.ptr as i64, slen);
+        self.len = self.len + slen;
+        return slen;
+    }
+
+    fn append_i64(self, value: i64) -> i64 {
+        if value == 0 {
+            return self.append_byte(48);
+        }
+        var n: i64 = value;
+        if n < 0 {
+            self.append_byte(45); // '-'
+            n = -n;
+        }
+        // 借助缓冲区尾部暂存倒序数字再正序写入
+        let tmp_end: i64 = self.cap;
+        var pos: i64 = tmp_end;
+        while n > 0 {
+            pos = pos - 1;
+            store_u8(self.buf + pos, 48 + (n % 10));
+            n = n / 10;
+        }
+        let digits: i64 = tmp_end - pos;
+        var i: i64 = 0;
+        while i < digits {
+            self.append_byte(load_u8(self.buf + pos + i));
+            i = i + 1;
+        }
+        return digits;
+    }
+
+    fn clear(self) -> void {
+        self.len = 0;
+    }
+
+    fn write_to(self, fd: i64) -> i64 {
+        return write(fd, self.buf, self.len);
+    }
+
+    fn destroy(self) -> void {
+        if self.buf != 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.cap = 0;
+            self.len = 0;
+        }
+    }
+}
