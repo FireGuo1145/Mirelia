@@ -1,0 +1,97 @@
+// examples/net_demo.mirs
+// 端到端验证 Mirelia 网络套接字标准库 (std/net): UDP 数据报 + TCP Echo 回环测试
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { TcpListener, TcpStream, UdpSocket } from "std/net";
+import { fork, wait4 } from "std/sys/darwin_arm64";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { raw_eq } from "std/str";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia std/net (TCP & UDP) Demo ===");
+
+    // -------------------------------------------------------------------------
+    // 1. UDP 测试：同进程内 bind + send_to + recv_from（127.0.0.1:19876）
+    // -------------------------------------------------------------------------
+    var udp_srv: UdpSocket = UdpSocket.bind(127, 0, 0, 1, 19876);
+    if !udp_srv.is_valid() {
+        out.write("UDP bind failed, err=");
+        out.writeln_i64(udp_srv.fd);
+        return 1;
+    }
+    var udp_cli: UdpSocket = UdpSocket.unbound();
+    let udp_msg: []u8 = "Hello UDP from Mirelia!";
+    let sent: i64 = udp_cli.send_to(127, 0, 0, 1, 19876, udp_msg);
+    if sent != (udp_msg.len as i64) {
+        rt.panic("UDP send_to failed");
+    }
+    let ubuf: i64 = alloc_pages(PAGE_SIZE);
+    let recvd: i64 = udp_srv.recv_from(ubuf, 1024);
+    if !raw_eq(ubuf, recvd, udp_msg.ptr as i64, udp_msg.len as i64) {
+        rt.panic("UDP payload mismatch");
+    }
+    out.write("UDP received: ");
+    out.write_raw(ubuf, recvd);
+    out.writeln("");
+    free_pages(ubuf, PAGE_SIZE);
+    udp_cli.close();
+    udp_srv.close();
+
+    // -------------------------------------------------------------------------
+    // 2. TCP 测试：TcpListener.bind + fork 子进程 connect & echo（127.0.0.1:19877）
+    // -------------------------------------------------------------------------
+    var listener: TcpListener = TcpListener.bind(127, 0, 0, 1, 19877);
+    if !listener.is_valid() {
+        out.write("TCP bind failed, err=");
+        out.writeln_i64(listener.fd);
+        return 1;
+    }
+
+    let pid: i64 = fork();
+    if pid < 0 {
+        rt.panic("fork failed");
+    }
+
+    if pid == 0 {
+        // 子进程：作为 TCP 客户端连接、发送并读取回显
+        listener.close();
+        var cli: TcpStream = TcpStream.connect(127, 0, 0, 1, 19877);
+        if !cli.is_valid() {
+            rt.panic("TCP connect failed");
+        }
+        let req: []u8 = "Hello TCP from Mirelia!";
+        cli.write(req);
+        cli.shutdown_write();
+
+        let cbuf: i64 = alloc_pages(PAGE_SIZE);
+        let n: i64 = cli.read(cbuf, 1024);
+        if !raw_eq(cbuf, n, req.ptr as i64, req.len as i64) {
+            rt.panic("TCP echo mismatch");
+        }
+        out.write("TCP client got echo: ");
+        out.write_raw(cbuf, n);
+        out.writeln("");
+        free_pages(cbuf, PAGE_SIZE);
+        cli.close();
+        rt.exit(0);
+    }
+
+    // 父进程：accept 客户端连接，读取并原样回写
+    var conn: TcpStream = listener.accept();
+    if !conn.is_valid() {
+        rt.panic("TCP accept failed");
+    }
+    let sbuf: i64 = alloc_pages(PAGE_SIZE);
+    let sn: i64 = conn.read(sbuf, 1024);
+    conn.write_raw(sbuf, sn);
+    free_pages(sbuf, PAGE_SIZE);
+    conn.close();
+    listener.close();
+
+    wait4(pid, 0, 0, 0);
+    out.writeln("=== TCP & UDP checks PASSED! ===");
+    return 0;
+}

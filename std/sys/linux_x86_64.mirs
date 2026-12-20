@@ -30,6 +30,26 @@ export const SYS_GETTIMEOFDAY: i64 = 96;
 export const SYS_GETUID: i64 = 102;
 export const SYS_GETPPID: i64 = 110;
 
+// 网络套接字系统调用号 (Linux x86_64)
+export const SYS_SOCKET: i64 = 41;
+export const SYS_CONNECT: i64 = 42;
+export const SYS_ACCEPT: i64 = 43;
+export const SYS_SENDTO: i64 = 44;
+export const SYS_RECVFROM: i64 = 45;
+export const SYS_SHUTDOWN: i64 = 48;
+export const SYS_BIND: i64 = 49;
+export const SYS_LISTEN: i64 = 50;
+export const SYS_SETSOCKOPT: i64 = 54;
+
+export const AF_INET: i64 = 2;
+export const SOCK_STREAM: i64 = 1;
+export const SOCK_DGRAM: i64 = 2;
+export const SOL_SOCKET: i64 = 1;
+export const SO_REUSEADDR: i64 = 2;
+export const SHUT_RD: i64 = 0;
+export const SHUT_WR: i64 = 1;
+export const SHUT_RDWR: i64 = 2;
+
 // mmap 权限与标志位 (Linux)
 export const PROT_NONE: i64 = 0x00;
 export const PROT_READ: i64 = 0x01;
@@ -112,6 +132,22 @@ export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
           in("rsi") a1,
           in("rdx") a2,
           in("r10") a3
+        : clobber("rcx", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall5(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "syscall"
+        : out("rax") ret
+        : in("rax") num,
+          in("rdi") a0,
+          in("rsi") a1,
+          in("rdx") a2,
+          in("r10") a3,
+          in("r8") a4
         : clobber("rcx", "r11", "memory", "cc")
     }
     return ret;
@@ -248,4 +284,41 @@ export fn mprotect(addr: i64, len: i64, prot: i64) -> i64 {
 // --- 时间 ---
 export fn gettimeofday(tv_ptr: i64, tz_ptr: i64) -> i64 {
     return syscall2(SYS_GETTIMEOFDAY, tv_ptr, tz_ptr);
+}
+
+// --- 网络套接字 ---
+export fn socket(domain: i64, sock_type: i64, protocol: i64) -> i64 {
+    return syscall3(SYS_SOCKET, domain, sock_type, protocol);
+}
+
+export fn bind(fd: i64, addr_ptr: i64, addr_len: i64) -> i64 {
+    return syscall3(SYS_BIND, fd, addr_ptr, addr_len);
+}
+
+export fn listen(fd: i64, backlog: i64) -> i64 {
+    return syscall2(SYS_LISTEN, fd, backlog);
+}
+
+export fn accept(fd: i64, addr_ptr: i64, addr_len_ptr: i64) -> i64 {
+    return syscall3(SYS_ACCEPT, fd, addr_ptr, addr_len_ptr);
+}
+
+export fn connect(fd: i64, addr_ptr: i64, addr_len: i64) -> i64 {
+    return syscall3(SYS_CONNECT, fd, addr_ptr, addr_len);
+}
+
+export fn sendto(fd: i64, buf: i64, len: i64, flags: i64, dest_addr: i64, addr_len: i64) -> i64 {
+    return syscall6(SYS_SENDTO, fd, buf, len, flags, dest_addr, addr_len);
+}
+
+export fn recvfrom(fd: i64, buf: i64, len: i64, flags: i64, src_addr: i64, addr_len_ptr: i64) -> i64 {
+    return syscall6(SYS_RECVFROM, fd, buf, len, flags, src_addr, addr_len_ptr);
+}
+
+export fn setsockopt(fd: i64, level: i64, optname: i64, optval_ptr: i64, optlen: i64) -> i64 {
+    return syscall5(SYS_SETSOCKOPT, fd, level, optname, optval_ptr, optlen);
+}
+
+export fn shutdown(fd: i64, how: i64) -> i64 {
+    return syscall2(SYS_SHUTDOWN, fd, how);
 }

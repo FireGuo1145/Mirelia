@@ -1,0 +1,222 @@
+// std/net.mirs
+// Mirelia 网络套接字标准库：TCP (TcpListener / TcpStream) 与 UDP (UdpSocket)
+// 零内置函数、零 libc，全部基于 std/sys 汇编系统调用，全程点号 (.) 访问
+
+import {
+    socket, bind, listen, accept, connect, sendto, recvfrom, setsockopt, shutdown,
+    read, write, close,
+    AF_INET, SOCK_STREAM, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SHUT_WR
+} from "std/sys/darwin_arm64";
+import { store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+
+export struct IpAddrV4 {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+
+    static fn localhost() -> IpAddrV4 {
+        return IpAddrV4 { a: 127, b: 0, c: 0, d: 1 };
+    }
+
+    static fn any() -> IpAddrV4 {
+        return IpAddrV4 { a: 0, b: 0, c: 0, d: 0 };
+    }
+}
+
+// 按 Darwin BSD sockaddr_in (16 bytes) 填充网络字节序地址
+fn fill_sockaddr_in(buf: i64, a: i64, b: i64, c: i64, d: i64, port: i64) -> void {
+    memset(buf, 0, 16);
+    store_u8(buf + 0, 16);                  // sin_len = 16
+    store_u8(buf + 1, AF_INET);             // sin_family = AF_INET (2)
+    store_u8(buf + 2, (port >> 8) & 255);   // sin_port (big-endian high)
+    store_u8(buf + 3, port & 255);          // sin_port (big-endian low)
+    store_u8(buf + 4, a & 255);
+    store_u8(buf + 5, b & 255);
+    store_u8(buf + 6, c & 255);
+    store_u8(buf + 7, d & 255);
+}
+
+fn enable_reuseaddr(fd: i64) -> void {
+    let opt_buf: i64 = alloc_pages(PAGE_SIZE);
+    memset(opt_buf, 0, 8);
+    store_u8(opt_buf, 1);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, opt_buf, 4);
+    free_pages(opt_buf, PAGE_SIZE);
+}
+
+// =============================================================================
+// TCP 流 (TcpStream)
+// =============================================================================
+
+export class TcpStream {
+    fd: i64,
+
+    static fn from_fd(fd: i64) -> TcpStream {
+        return TcpStream { fd: fd };
+    }
+
+    static fn connect(a: i64, b: i64, c: i64, d: i64, port: i64) -> TcpStream {
+        let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+        if fd < 0 {
+            return TcpStream { fd: fd };
+        }
+        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
+        fill_sockaddr_in(addr_buf, a, b, c, d, port);
+        let rc: i64 = connect(fd, addr_buf, 16);
+        free_pages(addr_buf, PAGE_SIZE);
+        if rc < 0 {
+            close(fd);
+            return TcpStream { fd: rc };
+        }
+        return TcpStream { fd: fd };
+    }
+
+    fn is_valid(self) -> bool {
+        return self.fd >= 0;
+    }
+
+    fn read(self, buf: i64, len: i64) -> i64 {
+        return read(self.fd, buf, len);
+    }
+
+    fn write_raw(self, ptr: i64, len: i64) -> i64 {
+        var total: i64 = 0;
+        while total < len {
+            let n: i64 = write(self.fd, ptr + total, len - total);
+            if n <= 0 {
+                if total > 0 { return total; }
+                return n;
+            }
+            total = total + n;
+        }
+        return total;
+    }
+
+    fn write(self, msg: []u8) -> i64 {
+        return self.write_raw(msg.ptr as i64, msg.len as i64);
+    }
+
+    fn shutdown_write(self) -> i64 {
+        return shutdown(self.fd, SHUT_WR);
+    }
+
+    fn close(self) -> i64 {
+        if self.fd >= 0 {
+            let rc: i64 = close(self.fd);
+            self.fd = -1;
+            return rc;
+        }
+        return 0;
+    }
+}
+
+// =============================================================================
+// TCP 监听器 (TcpListener)
+// =============================================================================
+
+export class TcpListener {
+    fd: i64,
+    port: i64,
+
+    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> TcpListener {
+        let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+        if fd < 0 {
+            return TcpListener { fd: fd, port: port };
+        }
+        enable_reuseaddr(fd);
+        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
+        fill_sockaddr_in(addr_buf, a, b, c, d, port);
+        let rc: i64 = bind(fd, addr_buf, 16);
+        free_pages(addr_buf, PAGE_SIZE);
+        if rc < 0 {
+            close(fd);
+            return TcpListener { fd: rc, port: port };
+        }
+        let lrc: i64 = listen(fd, 64);
+        if lrc < 0 {
+            close(fd);
+            return TcpListener { fd: lrc, port: port };
+        }
+        return TcpListener { fd: fd, port: port };
+    }
+
+    fn is_valid(self) -> bool {
+        return self.fd >= 0;
+    }
+
+    fn accept(self) -> TcpStream {
+        let client_fd: i64 = accept(self.fd, 0, 0);
+        return TcpStream { fd: client_fd };
+    }
+
+    fn close(self) -> i64 {
+        if self.fd >= 0 {
+            let rc: i64 = close(self.fd);
+            self.fd = -1;
+            return rc;
+        }
+        return 0;
+    }
+}
+
+// =============================================================================
+// UDP 套接字 (UdpSocket)
+// =============================================================================
+
+export class UdpSocket {
+    fd: i64,
+    port: i64,
+
+    static fn unbound() -> UdpSocket {
+        let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+        return UdpSocket { fd: fd, port: 0 };
+    }
+
+    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> UdpSocket {
+        let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+        if fd < 0 {
+            return UdpSocket { fd: fd, port: port };
+        }
+        enable_reuseaddr(fd);
+        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
+        fill_sockaddr_in(addr_buf, a, b, c, d, port);
+        let rc: i64 = bind(fd, addr_buf, 16);
+        free_pages(addr_buf, PAGE_SIZE);
+        if rc < 0 {
+            close(fd);
+            return UdpSocket { fd: rc, port: port };
+        }
+        return UdpSocket { fd: fd, port: port };
+    }
+
+    fn is_valid(self) -> bool {
+        return self.fd >= 0;
+    }
+
+    fn send_to_raw(self, a: i64, b: i64, c: i64, d: i64, port: i64, ptr: i64, len: i64) -> i64 {
+        let addr_buf: i64 = alloc_pages(PAGE_SIZE);
+        fill_sockaddr_in(addr_buf, a, b, c, d, port);
+        let n: i64 = sendto(self.fd, ptr, len, 0, addr_buf, 16);
+        free_pages(addr_buf, PAGE_SIZE);
+        return n;
+    }
+
+    fn send_to(self, a: i64, b: i64, c: i64, d: i64, port: i64, msg: []u8) -> i64 {
+        return self.send_to_raw(a, b, c, d, port, msg.ptr as i64, msg.len as i64);
+    }
+
+    fn recv_from(self, buf: i64, len: i64) -> i64 {
+        return recvfrom(self.fd, buf, len, 0, 0, 0);
+    }
+
+    fn close(self) -> i64 {
+        if self.fd >= 0 {
+            let rc: i64 = close(self.fd);
+            self.fd = -1;
+            return rc;
+        }
+        return 0;
+    }
+}
