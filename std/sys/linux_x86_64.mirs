@@ -29,6 +29,18 @@ export const SYS_CHMOD: i64 = 90;
 export const SYS_GETTIMEOFDAY: i64 = 96;
 export const SYS_GETUID: i64 = 102;
 export const SYS_GETPPID: i64 = 110;
+export const SYS_FCNTL: i64 = 72;
+export const SYS_EPOLL_WAIT: i64 = 232;
+export const SYS_EPOLL_CTL: i64 = 233;
+export const SYS_EPOLL_CREATE1: i64 = 291;
+
+export const F_GETFL: i64 = 3;
+export const F_SETFL: i64 = 4;
+export const O_NONBLOCK: i64 = 2048; // 0x800 on Linux
+export const EPOLLIN: i64 = 1;
+export const EPOLLOUT: i64 = 4;
+export const EPOLL_CTL_ADD: i64 = 1;
+export const EPOLL_CTL_DEL: i64 = 2;
 
 // 网络套接字系统调用号 (Linux x86_64)
 export const SYS_SOCKET: i64 = 41;
@@ -321,4 +333,21 @@ export fn setsockopt(fd: i64, level: i64, optname: i64, optval_ptr: i64, optlen:
 
 export fn shutdown(fd: i64, how: i64) -> i64 {
     return syscall2(SYS_SHUTDOWN, fd, how);
+}
+
+// --- 事件多路复用 (epoll / fcntl) ---
+export fn fcntl(fd: i64, cmd: i64, arg: i64) -> i64 {
+    return syscall3(SYS_FCNTL, fd, cmd, arg);
+}
+
+export fn epoll_create1(flags: i64) -> i64 {
+    return syscall1(SYS_EPOLL_CREATE1, flags);
+}
+
+export fn epoll_ctl(epfd: i64, op: i64, fd: i64, event_ptr: i64) -> i64 {
+    return syscall4(SYS_EPOLL_CTL, epfd, op, fd, event_ptr);
+}
+
+export fn epoll_wait(epfd: i64, events_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 {
+    return syscall4(SYS_EPOLL_WAIT, epfd, events_ptr, maxevents, timeout_ms);
 }

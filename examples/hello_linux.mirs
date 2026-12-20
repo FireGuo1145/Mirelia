@@ -1,21 +1,32 @@
 // examples/hello_linux.mirs
-// Linux x86_64 目标编译示例
+// Linux x86_64 目标完整示例（std/rt_linux + std/sys/linux_x86_64 + class + 双返回值）
 
-import { syscall3, SYS_WRITE } from "std/sys/linux_x86_64";
+import * as rt from "std/rt_linux";
+import { write, getpid } from "std/sys/linux_x86_64";
+import { load_u8 } from "std/cpu_x86_64";
 
-export(link_name = "_start")
-naked fn _start() -> never {
-    asm volatile {
-        "call mirelia_main"
-        "mov rdi, rax"
-        "mov rax, 60"
-        "syscall"
+class LinuxStdout {
+    fd: i64,
+
+    static fn open() -> LinuxStdout {
+        return LinuxStdout { fd: 1 };
+    }
+
+    fn writeln(self, msg: []u8) -> i64 {
+        let n1: i64 = write(self.fd, msg.ptr as i64, msg.len as i64);
+        let n2: i64 = write(self.fd, "\n".ptr as i64, 1);
+        return n1 + n2;
     }
 }
 
 export(link_name = "mirelia_main")
 fn main() -> i64 {
-    let msg: []u8 = "Hello from Mirelia (.mirs) on Linux x86_64!\n";
-    syscall3(SYS_WRITE, 1, msg.ptr as i64, msg.len as i64);
-    return 0;
+    let out: LinuxStdout = LinuxStdout.open();
+    out.writeln("Hello from Mirelia on Linux x86_64 (self-hosted compiler)!");
+    let pid: i64 = getpid();
+    let msg: []u8 = "Mirelia";
+    if load_u8(msg.ptr as i64) == 'M' && pid > 0 {
+        return 0;
+    }
+    return 1;
 }

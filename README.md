@@ -23,8 +23,9 @@
   - `compiler_mirs/asm_arm64.mirs`：内置 ARM64 汇编器 + Apple Mach-O 64-bit `.o` 目标文件生成器
   - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / LLVM IR 双后端与 `--build` 驱动
 - `std/`（零内置函数标准库）：
-  - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间）
-  - `std/cpu.mirs`：CPU 硬件原语（`load_u8`/`store_u8`、`load_u64`/`store_u64`、`memory_barrier`、`clz64`、`bitrev64`）
+  - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间/套接字/kqueue/epoll）
+  - `std/cpu.mirs` & `std/cpu_x86_64.mirs`：AArch64 与 x86_64 CPU 硬件原语
+  - `std/rt.mirs` & `std/rt_linux.mirs`：macOS ARM64 与 Linux x86_64 的 `naked fn _start`（捕获 `argc`/`argv`）
   - `std/mem.mirs`：`memset`/`memcpy`/`memcmp`、`PageBlock`、`Arena` 与 `HeapAllocator`（Free-List 小对象 `alloc`/`free` 复用分配器）
   - `std/vec.mirs`：`Vec` 自动扩容动态数组类
   - `std/map.mirs`：`StrMap` 字符串键哈希表类
@@ -68,4 +69,8 @@ clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/m
 ./build/mireliac compiler_mirs/mireliac.mirs -o build/mireliac_self1.o --build build/mireliac_self1
 ./build/mireliac_self1 compiler_mirs/mireliac.mirs -o build/mireliac_self2.o
 diff -q build/mireliac_self1.o build/mireliac_self2.o
+
+# 交叉编译 Linux x86_64 目标（原生 Intel 汇编 / LLVM IR 双后端）
+./build/mireliac examples/hello_linux.mirs --target x86_64-linux -o build/hello_linux.s
+./build/mireliac examples/hello_linux.mirs --target x86_64-linux --backend llvm -o build/hello_linux.ll
 ```

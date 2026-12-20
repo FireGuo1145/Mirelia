@@ -1,0 +1,34 @@
+// std/rt_linux.mirs
+// Linux x86_64 运行时入口模块（纯 ELF ABI：从栈顶 [rsp] 提取 argc / argv）
+
+import { exit as sys_exit } from "std/sys/linux_x86_64";
+
+var g_linux_argc: i64 = 0;
+var g_linux_argv: i64 = 0;
+
+export(link_name = "mirelia_rt_init")
+fn rt_init(argc_val: i64, argv_val: i64) -> void {
+    g_linux_argc = argc_val;
+    g_linux_argv = argv_val;
+}
+
+export fn argc() -> i64 { return g_linux_argc; }
+export fn argv() -> i64 { return g_linux_argv; }
+
+export(link_name = "_start")
+naked fn _start() -> never {
+    asm volatile {
+        "mov rdi, [rsp]"
+        "lea rsi, [rsp + 8]"
+        "and rsp, -16"
+        "call mirelia_rt_init"
+        "call mirelia_main"
+        "mov rdi, rax"
+        "mov rax, 60"
+        "syscall"
+    }
+}
+
+export fn exit(code: i64) -> never {
+    sys_exit(code);
+}
