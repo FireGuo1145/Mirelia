@@ -1,0 +1,154 @@
+// std/json.mirs
+// Mirelia 轻量级 JSON 序列化 (JsonWriter) 与解析器 (JsonParser)
+
+import { StringBuilder, raw_eq } from "std/str";
+import { load_u8 } from "std/cpu";
+import { Error, ERR_INVALID } from "std/err";
+
+export class JsonWriter {
+    buf: i64,
+    cap: i64,
+    len: i64,
+    need_comma: i64,
+
+    static fn create() -> JsonWriter {
+        let sb: StringBuilder = StringBuilder.create();
+        return JsonWriter { buf: sb.buf, cap: sb.cap, len: 0, need_comma: 0 };
+    }
+
+    fn _sb(self) -> StringBuilder {
+        return StringBuilder { buf: self.buf, cap: self.cap, len: self.len };
+    }
+
+    fn _sync(self, sb: StringBuilder) -> void {
+        self.buf = sb.buf;
+        self.cap = sb.cap;
+        self.len = sb.len;
+    }
+
+    fn begin_obj(self) -> void {
+        var sb: StringBuilder = self._sb();
+        sb.append_byte('{');
+        self._sync(sb);
+        self.need_comma = 0;
+    }
+
+    fn end_obj(self) -> void {
+        var sb: StringBuilder = self._sb();
+        sb.append_byte('}');
+        self._sync(sb);
+        self.need_comma = 1;
+    }
+
+    fn _key(self, key: []u8) -> void {
+        var sb: StringBuilder = self._sb();
+        if self.need_comma == 1 {
+            sb.append_byte(',');
+        }
+        sb.append_byte('"');
+        sb.append(key);
+        sb.append("\":");
+        self._sync(sb);
+        self.need_comma = 1;
+    }
+
+    fn field_str(self, key: []u8, val: []u8) -> void {
+        self._key(key);
+        var sb: StringBuilder = self._sb();
+        sb.append_byte('"');
+        sb.append(val);
+        sb.append_byte('"');
+        self._sync(sb);
+    }
+
+    fn field_i64(self, key: []u8, val: i64) -> void {
+        self._key(key);
+        var sb: StringBuilder = self._sb();
+        sb.append_i64(val);
+        self._sync(sb);
+    }
+
+    fn field_bool(self, key: []u8, val: bool) -> void {
+        self._key(key);
+        var sb: StringBuilder = self._sb();
+        if val { sb.append("true"); } else { sb.append("false"); }
+        self._sync(sb);
+    }
+
+    fn destroy(self) -> void {
+        var sb: StringBuilder = self._sb();
+        sb.destroy();
+        self.buf = 0;
+        self.cap = 0;
+        self.len = 0;
+    }
+}
+
+// 轻量 JSON 键值查找器：定位 "\"key\":" 后的值起始偏移，未找到返回 -1
+fn find_json_val_offset(buf: i64, len: i64, key: []u8) -> i64 {
+    let klen: i64 = key.len as i64;
+    var i: i64 = 0;
+    while i + klen + 2 < len {
+        if load_u8(buf + i) == '"' && load_u8(buf + i + 1 + klen) == '"' {
+            if raw_eq(buf + i + 1, klen, key.ptr as i64, klen) {
+                var j: i64 = i + 2 + klen;
+                while j < len && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t' || load_u8(buf + j) == '\n' || load_u8(buf + j) == '\r') {
+                    j = j + 1;
+                }
+                if j < len && load_u8(buf + j) == ':' {
+                    j = j + 1;
+                    while j < len && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t' || load_u8(buf + j) == '\n' || load_u8(buf + j) == '\r') {
+                        j = j + 1;
+                    }
+                    return j;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export class JsonParser {
+    static fn get_i64(buf: i64, len: i64, key: []u8) -> (i64, Error) {
+        var pos: i64 = find_json_val_offset(buf, len, key);
+        if pos < 0 {
+            return (0, Error.new(ERR_INVALID, "JSON key not found"));
+        }
+        var neg: bool = false;
+        if pos < len && load_u8(buf + pos) == '-' {
+            neg = true;
+            pos = pos + 1;
+        }
+        var val: i64 = 0;
+        var digits: i64 = 0;
+        while pos < len {
+            let c: i64 = load_u8(buf + pos);
+            if c >= '0' && c <= '9' {
+                val = val * 10 + (c - '0');
+                digits = digits + 1;
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return (0, Error.new(ERR_INVALID, "JSON value is not integer"));
+        }
+        if neg { val = -val; }
+        return (val, Error.ok());
+    }
+
+    static fn get_str_eq(buf: i64, len: i64, key: []u8, expected: []u8) -> bool {
+        var pos: i64 = find_json_val_offset(buf, len, key);
+        if pos < 0 || pos >= len || load_u8(buf + pos) != '"' {
+            return false;
+        }
+        pos = pos + 1;
+        let start: i64 = pos;
+        while pos < len && load_u8(buf + pos) != '"' {
+            pos = pos + 1;
+        }
+        return raw_eq(buf + start, pos - start, expected.ptr as i64, expected.len as i64);
+    }
+}

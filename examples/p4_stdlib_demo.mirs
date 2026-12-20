@@ -1,0 +1,68 @@
+// examples/p4_stdlib_demo.mirs
+// 端到端验证 P4 实用标准库：HeapAllocator (alloc/free 复用)、std/time (Instant)、std/json (JsonWriter & JsonParser)
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { HeapAllocator, PAGE_SIZE } from "std/mem";
+import { Instant } from "std/time";
+import { JsonWriter, JsonParser } from "std/json";
+import { Promise, EventLoop } from "std/async";
+import { Error } from "std/err";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia P4 Stdlib Demo (Heap / Time / JSON) ===");
+
+    // 1. HeapAllocator: alloc -> free -> re-alloc 内存块复用验证
+    var heap: HeapAllocator = HeapAllocator.create(PAGE_SIZE);
+    let (p1, e1): (i64, Error) = heap.alloc(64);
+    let (p2, e2): (i64, Error) = heap.alloc(64);
+    if e1.is_err() || e2.is_err() || p1 == p2 {
+        rt.panic("HeapAllocator initial alloc failed");
+    }
+    *p1 = 12345;
+    *p2 = 67890;
+    if *p1 != 12345 || *p2 != 67890 {
+        rt.panic("HeapAllocator read/write failed");
+    }
+    heap.free(p1);
+    let (p3, e3): (i64, Error) = heap.alloc(64);
+    if e3.is_err() || p3 != p1 {
+        rt.panic("HeapAllocator did not reuse freed slot");
+    }
+    out.writeln("HeapAllocator alloc/free/reuse verified!");
+    heap.destroy();
+
+    // 2. std/time: Instant 配合 kqueue sleep_ms 测量真实耗时
+    let t0: Instant = Instant.now();
+    let (_, _se): (i64, Error) = await EventLoop.sleep_ms(30);
+    let elapsed: i64 = t0.elapsed_ms();
+    out.write("Instant measured sleep_ms(30) -> ");
+    out.write_i64(elapsed);
+    out.writeln(" ms");
+    if elapsed < 20 {
+        rt.panic("Instant elapsed_ms too small");
+    }
+
+    // 3. std/json: JsonWriter 构造 JSON + JsonParser 解析字段
+    var jw: JsonWriter = JsonWriter.create();
+    jw.begin_obj();
+    jw.field_str("lang", "Mirelia");
+    jw.field_i64("version", 1);
+    jw.field_bool("self_hosted", true);
+    jw.end_obj();
+
+    out.write("Generated JSON: ");
+    out.write_raw(jw.buf, jw.len);
+    out.writeln("");
+
+    let (ver, jerr): (i64, Error) = JsonParser.get_i64(jw.buf, jw.len, "version");
+    if jerr.is_err() || ver != 1 || !JsonParser.get_str_eq(jw.buf, jw.len, "lang", "Mirelia") {
+        rt.panic("JsonParser verification failed");
+    }
+    jw.destroy();
+
+    out.writeln("=== P4 Stdlib Demo PASSED! ===");
+    return 0;
+}

@@ -24,21 +24,25 @@
 - `std/`（零内置函数标准库）：
   - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间）
   - `std/cpu.mirs`：CPU 硬件原语（`load_u8`/`store_u8`、`load_u64`/`store_u64`、`memory_barrier`、`clz64`、`bitrev64`）
-  - `std/mem.mirs`：`memset`/`memcpy`/`memcmp`、`PageBlock` 结构体与 `Arena` 线性分配器类
+  - `std/mem.mirs`：`memset`/`memcpy`/`memcmp`、`PageBlock`、`Arena` 与 `HeapAllocator`（Free-List 小对象 `alloc`/`free` 复用分配器）
   - `std/vec.mirs`：`Vec` 自动扩容动态数组类
   - `std/map.mirs`：`StrMap` 字符串键哈希表类
   - `std/str.mirs`：字符串工具与自动扩容 `StringBuilder` 类
   - `std/err.mirs`：`Error` 错误值结构体（Go 风格双返回值错误处理）
   - `std/fs.mirs`：`Fs` 文件读写与 `ReadResult` 结构体（返回 `(T, Error)`）
+  - `std/proc.mirs`：`Process` 子进程执行（基于 `fork`/`execve`/`wait4`）
+  - `std/time.mirs`：`Time` 与 `Instant` 时间戳与耗时测量（基于 `gettimeofday`）
+  - `std/json.mirs`：`JsonWriter` 与 `JsonParser` 轻量级 JSON 序列化与解析
   - `std/env.mirs`：`Args` 命令行参数类
   - `std/io.mirs`：`File` 类抽象与标准输入输出函数
   - `std/net.mirs`：网络套接字标准库（`IpAddrV4`、`TcpListener`、`TcpStream`、`UdpSocket`，返回 `(T, Error)`）
   - `std/http.mirs`：HTTP/1.1 协议标准库（`HttpServer`、`HttpClient`、`HttpRequest`、`HttpResponse`，返回 `(T, Error)`）
   - `std/coro.mirs`：有栈协程底层 ARM64 硬件上下文切换（`naked fn coro_switch` / `coro_trampoline`）
-  - `std/async.mirs`：JS 风格 `Promise` 与 `kqueue` 驱动的 `EventLoop`（`spawn`、`sleep_ms`、`yield_now`、`await_promise`）
+  - `std/async.mirs`：JS 风格 `Promise` 与 `kqueue` 驱动的 `EventLoop`（`spawn`、`sleep_ms`、`wait_readable`、`yield_now`、`await_promise`）
+  - `std/async_http.mirs`：单线程零 `fork` 并发 `AsyncHttpServer` 与 `AsyncHttpClient`
   - `std/math.mirs`：`Vec2` 结构体与整数数学函数
   - `std/rt.mirs`：`naked fn _start`（捕获 `argc`/`argv`）、`exit`、`panic`
-- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`error_demo.mirs`、`net_demo.mirs`、`http_demo.mirs`、`async_demo.mirs`、`hello_linux.mirs`
+- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`error_demo.mirs`、`net_demo.mirs`、`http_demo.mirs`、`async_demo.mirs`、`syntax_p2_demo.mirs`、`async_http_demo.mirs`、`p4_stdlib_demo.mirs`、`hello_linux.mirs`
 
 ## 自举编译与验证（macOS ARM64）
 

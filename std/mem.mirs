@@ -2,8 +2,9 @@
 // 标准内存操作、PageBlock 结构体与 Arena 分配器类
 // 零内置函数：底层建立在 std/cpu 汇编原语与 std/sys 的 mmap/munmap 系统调用之上
 
-import { load_u8, store_u8 } from "std/cpu";
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
 import { mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON } from "std/sys/darwin_arm64";
+import { Error, ERR_INVALID } from "std/err";
 
 export const PAGE_SIZE: i64 = 16384; // Apple Silicon macOS 默认页大小 16KB
 
@@ -104,6 +105,71 @@ export class Arena {
             self.base = 0;
             self.cap = 0;
             self.offset = 0;
+        }
+    }
+}
+
+// 类：通用小对象堆分配器 (Free-List + 块分裂与相邻空闲块合并，支持 alloc/free 复用)
+// 块头 24 字节: [size: i64, free: i64, next: i64]
+export class HeapAllocator {
+    pool: i64,
+    cap: i64,
+    head: i64,
+
+    static fn create(min_bytes: i64) -> HeapAllocator {
+        var bytes: i64 = ((min_bytes + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        if bytes < PAGE_SIZE { bytes = PAGE_SIZE; }
+        let p: i64 = alloc_pages(bytes);
+        store_u64(p + 0, bytes - 24);
+        store_u64(p + 8, 1); // free = 1
+        store_u64(p + 16, 0); // next = null
+        return HeapAllocator { pool: p, cap: bytes, head: p };
+    }
+
+    fn alloc(self, bytes: i64) -> (i64, Error) {
+        let need: i64 = ((bytes + 7) / 8) * 8;
+        var cur: i64 = self.head;
+        while cur != 0 {
+            let bsize: i64 = load_u64(cur + 0);
+            let is_free: i64 = load_u64(cur + 8);
+            let nxt: i64 = load_u64(cur + 16);
+            if is_free == 1 && bsize >= need {
+                if bsize >= need + 32 {
+                    // Split block
+                    let split_blk: i64 = cur + 24 + need;
+                    store_u64(split_blk + 0, bsize - need - 24);
+                    store_u64(split_blk + 8, 1);
+                    store_u64(split_blk + 16, nxt);
+                    store_u64(cur + 0, need);
+                    store_u64(cur + 16, split_blk);
+                }
+                store_u64(cur + 8, 0);
+                return (cur + 24, Error.ok());
+            }
+            cur = nxt;
+        }
+        return (0, Error.new(ERR_INVALID, "HeapAllocator out of memory"));
+    }
+
+    fn free(self, ptr: i64) -> void {
+        if ptr == 0 { return; }
+        let blk: i64 = ptr - 24;
+        store_u64(blk + 8, 1);
+        // Coalesce with next free block if adjacent
+        let nxt: i64 = load_u64(blk + 16);
+        if nxt != 0 && load_u64(nxt + 8) == 1 {
+            let new_sz: i64 = load_u64(blk + 0) + 24 + load_u64(nxt + 0);
+            store_u64(blk + 0, new_sz);
+            store_u64(blk + 16, load_u64(nxt + 16));
+        }
+    }
+
+    fn destroy(self) -> void {
+        if self.pool != 0 {
+            free_pages(self.pool, self.cap);
+            self.pool = 0;
+            self.cap = 0;
+            self.head = 0;
         }
     }
 }
