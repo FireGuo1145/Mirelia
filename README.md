@@ -29,9 +29,11 @@
   - `std/fs.mirs`：`Fs` 文件读写与 `ReadResult` 结构体
   - `std/env.mirs`：`Args` 命令行参数类
   - `std/io.mirs`：`File` 类抽象与标准输入输出函数
+  - `std/net.mirs`：网络套接字标准库（`IpAddrV4`、`TcpListener`、`TcpStream`、`UdpSocket`）
+  - `std/http.mirs`：HTTP/1.1 协议标准库（`HttpServer`、`HttpClient`、`HttpRequest`、`HttpResponse`）
   - `std/math.mirs`：`Vec2` 结构体与整数数学函数
   - `std/rt.mirs`：`naked fn _start`（捕获 `argc`/`argv`）、`exit`、`panic`
-- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`hello_linux.mirs`
+- `examples/`：`hello.mirs`、`stdlib_demo.mirs`、`oop_demo.mirs`、`ffi_demo.mirs`、`std_collections_demo.mirs`、`net_demo.mirs`、`http_demo.mirs`、`hello_linux.mirs`
 
 ## 自举编译与验证（macOS ARM64）
 

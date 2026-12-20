@@ -1,0 +1,94 @@
+// examples/http_demo.mirs
+// 端到端验证 Mirelia HTTP/1.1 标准库 (std/http): HttpServer + HttpClient (GET 200 / POST / 404)
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { HttpServer, HttpClient, HttpRequest, HttpResponse } from "std/http";
+import { fork, wait4, close } from "std/sys/darwin_arm64";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out: File = File.stdout();
+    out.writeln("=== Mirelia std/http (HTTP/1.1) Demo ===");
+
+    var server: HttpServer = HttpServer.bind(127, 0, 0, 1, 19880);
+    if !server.is_valid() {
+        out.write("HttpServer.bind failed, err=");
+        out.writeln_i64(server.listener_fd);
+        return 1;
+    }
+
+    let pid: i64 = fork();
+    if pid < 0 {
+        rt.panic("fork failed");
+    }
+
+    if pid == 0 {
+        // 子进程：HTTP/1.1 客户端发起 3 次请求（GET /hello, POST /echo, GET /missing）
+        server.close();
+        var client: HttpClient = HttpClient.target(127, 0, 0, 1, 19880);
+
+        // 1. GET /hello -> 200 OK
+        var r1: HttpResponse = client.get("/hello");
+        out.write("GET /hello -> status=");
+        out.write_i64(r1.status);
+        out.write(", body=");
+        out.write_raw(r1.body_ptr, r1.body_len);
+        out.writeln("");
+        if r1.status != 200 || !r1.body_eq("Hello from Mirelia HTTP/1.1 Server!") {
+            rt.panic("GET /hello check failed");
+        }
+        r1.destroy();
+
+        // 2. POST /echo -> 200 OK (echo body)
+        var r2: HttpResponse = client.post("/echo", "{\"lang\":\"Mirelia\"}");
+        out.write("POST /echo -> status=");
+        out.write_i64(r2.status);
+        out.write(", body=");
+        out.write_raw(r2.body_ptr, r2.body_len);
+        out.writeln("");
+        if r2.status != 200 || !r2.body_eq("{\"lang\":\"Mirelia\"}") {
+            rt.panic("POST /echo check failed");
+        }
+        r2.destroy();
+
+        // 3. GET /missing -> 404 Not Found
+        var r3: HttpResponse = client.get("/missing");
+        out.write("GET /missing -> status=");
+        out.write_i64(r3.status);
+        out.write(", body=");
+        out.write_raw(r3.body_ptr, r3.body_len);
+        out.writeln("");
+        if r3.status != 404 {
+            rt.panic("GET /missing 404 check failed");
+        }
+        r3.destroy();
+
+        rt.exit(0);
+    }
+
+    // 父进程：HTTP/1.1 服务端处理 3 个连接请求
+    var handled: i64 = 0;
+    while handled < 3 {
+        let cfd: i64 = server.accept_fd();
+        if cfd < 0 {
+            rt.panic("accept_fd failed");
+        }
+        var req: HttpRequest = server.read_request(cfd);
+        if req.method_is("GET") && req.path_is("/hello") {
+            HttpResponse.ok(cfd, "Hello from Mirelia HTTP/1.1 Server!");
+        } else if req.method_is("POST") && req.path_is("/echo") {
+            HttpResponse.ok_json_raw(cfd, req.body_ptr, req.body_len);
+        } else {
+            HttpResponse.not_found(cfd, "Not Found");
+        }
+        req.destroy();
+        close(cfd);
+        handled = handled + 1;
+    }
+
+    server.close();
+    wait4(pid, 0, 0, 0);
+    out.writeln("=== HTTP/1.1 Server & Client checks PASSED! ===");
+    return 0;
+}

@@ -84,7 +84,7 @@ export fn syscall0(num: i64) -> i64 {
         "1:"
         : out("x0") ret
         : in("x16") num
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -99,7 +99,7 @@ export fn syscall1(num: i64, a0: i64) -> i64 {
         : out("x0") ret
         : in("x16") num,
           in("x0") a0
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -107,6 +107,7 @@ export fn syscall1(num: i64, a0: i64) -> i64 {
 export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
+        "mov x1, x10"
         "svc #0x80"
         "b.cc 1f"
         "neg x0, x0"
@@ -114,8 +115,8 @@ export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
-          in("x1") a1
-        : clobber("memory", "cc")
+          in("x10") a1
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -123,6 +124,7 @@ export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
 export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
+        "mov x1, x10"
         "svc #0x80"
         "b.cc 1f"
         "neg x0, x0"
@@ -130,9 +132,9 @@ export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
-          in("x1") a1,
+          in("x10") a1,
           in("x2") a2
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -140,6 +142,7 @@ export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
 export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
+        "mov x1, x10"
         "svc #0x80"
         "b.cc 1f"
         "neg x0, x0"
@@ -147,10 +150,10 @@ export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
-          in("x1") a1,
+          in("x10") a1,
           in("x2") a2,
           in("x3") a3
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -158,6 +161,7 @@ export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
 export fn syscall5(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
     var ret: i64 = 0;
     asm volatile {
+        "mov x1, x10"
         "svc #0x80"
         "b.cc 1f"
         "neg x0, x0"
@@ -165,11 +169,11 @@ export fn syscall5(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
-          in("x1") a1,
+          in("x10") a1,
           in("x2") a2,
           in("x3") a3,
           in("x4") a4
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }
@@ -185,6 +189,7 @@ export fn syscall6(
 ) -> i64 {
     var ret: i64 = 0;
     asm volatile {
+        "mov x1, x10"
         "svc #0x80"
         "b.cc 1f"
         "neg x0, x0"
@@ -192,12 +197,12 @@ export fn syscall6(
         : out("x0") ret
         : in("x16") num,
           in("x0") a0,
-          in("x1") a1,
+          in("x10") a1,
           in("x2") a2,
           in("x3") a3,
           in("x4") a4,
           in("x5") a5
-        : clobber("memory", "cc")
+        : clobber("x1", "memory", "cc")
     }
     return ret;
 }

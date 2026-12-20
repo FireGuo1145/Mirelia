@@ -1,0 +1,306 @@
+// std/http.mirs
+// Mirelia HTTP/1.1 协议标准库：HttpServer / HttpClient / HttpRequest / HttpResponse
+// 零内置函数、零 libc，建立在 std/net (TCP) 与 std/str (StringBuilder) 之上
+
+import { TcpListener, TcpStream } from "std/net";
+import { load_u8 } from "std/cpu";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+import { close } from "std/sys/darwin_arm64";
+
+// 查找 "\r\n\r\n" 头尾分隔符，返回 body 起始偏移，未找到返回 -1
+fn find_body_offset(buf: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i + 3 < len {
+        if load_u8(buf + i) == 13 && load_u8(buf + i + 1) == 10 && load_u8(buf + i + 2) == 13 && load_u8(buf + i + 3) == 10 {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// =============================================================================
+// HttpRequest: HTTP 请求解析
+// =============================================================================
+
+export class HttpRequest {
+    raw_buf: i64,
+    raw_len: i64,
+    method_ptr: i64,
+    method_len: i64,
+    path_ptr: i64,
+    path_len: i64,
+    body_ptr: i64,
+    body_len: i64,
+
+    static fn parse(buf: i64, len: i64) -> HttpRequest {
+        // 解析请求行: "<METHOD> <PATH> HTTP/1.1\r\n"
+        var i: i64 = 0;
+        while i < len && load_u8(buf + i) != ' ' {
+            i = i + 1;
+        }
+        let m_ptr: i64 = buf;
+        let m_len: i64 = i;
+
+        if i < len && load_u8(buf + i) == ' ' {
+            i = i + 1;
+        }
+        let p_start: i64 = i;
+        while i < len && load_u8(buf + i) != ' ' && load_u8(buf + i) != 13 && load_u8(buf + i) != 10 {
+            i = i + 1;
+        }
+        let p_ptr: i64 = buf + p_start;
+        let p_len: i64 = i - p_start;
+
+        let body_off: i64 = find_body_offset(buf, len);
+        var b_ptr: i64 = 0;
+        var b_len: i64 = 0;
+        if body_off >= 0 && body_off <= len {
+            b_ptr = buf + body_off;
+            b_len = len - body_off;
+        }
+
+        return HttpRequest {
+            raw_buf: buf,
+            raw_len: len,
+            method_ptr: m_ptr,
+            method_len: m_len,
+            path_ptr: p_ptr,
+            path_len: p_len,
+            body_ptr: b_ptr,
+            body_len: b_len
+        };
+    }
+
+    fn method_is(self, expected: []u8) -> bool {
+        return raw_eq(self.method_ptr, self.method_len, expected.ptr as i64, expected.len as i64);
+    }
+
+    fn path_is(self, expected: []u8) -> bool {
+        return raw_eq(self.path_ptr, self.path_len, expected.ptr as i64, expected.len as i64);
+    }
+
+    fn destroy(self) -> void {
+        if self.raw_buf != 0 {
+            free_pages(self.raw_buf, PAGE_SIZE);
+            self.raw_buf = 0;
+            self.raw_len = 0;
+        }
+    }
+}
+
+// =============================================================================
+// HttpResponse: 服务端响应构造发送 & 客户端响应解析
+// =============================================================================
+
+export class HttpResponse {
+    status: i64,
+    raw_buf: i64,
+    raw_len: i64,
+    body_ptr: i64,
+    body_len: i64,
+
+    static fn send_bytes(client_fd: i64, status: i64, is_json: i64, body_ptr: i64, body_len: i64) -> i64 {
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append("HTTP/1.1 ");
+        sb.append_i64(status);
+        if status == 200 {
+            sb.append(" OK\r\n");
+        } else if status == 404 {
+            sb.append(" Not Found\r\n");
+        } else {
+            sb.append(" Status\r\n");
+        }
+        if is_json == 1 {
+            sb.append("Content-Type: application/json\r\n");
+        } else {
+            sb.append("Content-Type: text/plain; charset=utf-8\r\n");
+        }
+        sb.append("Content-Length: ");
+        sb.append_i64(body_len);
+        sb.append("\r\nConnection: close\r\n\r\n");
+        if body_len > 0 {
+            sb.append_raw(body_ptr, body_len);
+        }
+        var stream: TcpStream = TcpStream.from_fd(client_fd);
+        let n: i64 = stream.write_raw(sb.buf, sb.len);
+        sb.destroy();
+        return n;
+    }
+
+    static fn ok(client_fd: i64, body: []u8) -> i64 {
+        return HttpResponse.send_bytes(client_fd, 200, 0, body.ptr as i64, body.len as i64);
+    }
+
+    static fn ok_json(client_fd: i64, body: []u8) -> i64 {
+        return HttpResponse.send_bytes(client_fd, 200, 1, body.ptr as i64, body.len as i64);
+    }
+
+    static fn ok_json_raw(client_fd: i64, body_ptr: i64, body_len: i64) -> i64 {
+        return HttpResponse.send_bytes(client_fd, 200, 1, body_ptr, body_len);
+    }
+
+    static fn not_found(client_fd: i64, body: []u8) -> i64 {
+        return HttpResponse.send_bytes(client_fd, 404, 0, body.ptr as i64, body.len as i64);
+    }
+
+    static fn parse(buf: i64, len: i64) -> HttpResponse {
+        // 解析状态行: "HTTP/1.1 200 OK\r\n"
+        var i: i64 = 0;
+        while i < len && load_u8(buf + i) != ' ' {
+            i = i + 1;
+        }
+        if i < len && load_u8(buf + i) == ' ' {
+            i = i + 1;
+        }
+        var status: i64 = 0;
+        while i < len {
+            let c: i64 = load_u8(buf + i);
+            if c >= '0' && c <= '9' {
+                status = status * 10 + (c - '0');
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+
+        let body_off: i64 = find_body_offset(buf, len);
+        var b_ptr: i64 = 0;
+        var b_len: i64 = 0;
+        if body_off >= 0 && body_off <= len {
+            b_ptr = buf + body_off;
+            b_len = len - body_off;
+        }
+        return HttpResponse {
+            status: status,
+            raw_buf: buf,
+            raw_len: len,
+            body_ptr: b_ptr,
+            body_len: b_len
+        };
+    }
+
+    fn body_eq(self, expected: []u8) -> bool {
+        return raw_eq(self.body_ptr, self.body_len, expected.ptr as i64, expected.len as i64);
+    }
+
+    fn destroy(self) -> void {
+        if self.raw_buf != 0 {
+            free_pages(self.raw_buf, PAGE_SIZE);
+            self.raw_buf = 0;
+            self.raw_len = 0;
+        }
+    }
+}
+
+// =============================================================================
+// HttpServer: 基于 TcpListener 的 HTTP/1.1 服务端
+// =============================================================================
+
+export class HttpServer {
+    listener_fd: i64,
+    port: i64,
+
+    static fn bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> HttpServer {
+        let ln: TcpListener = TcpListener.bind(a, b, c, d, port);
+        return HttpServer { listener_fd: ln.fd, port: port };
+    }
+
+    fn is_valid(self) -> bool {
+        return self.listener_fd >= 0;
+    }
+
+    fn accept_fd(self) -> i64 {
+        var ln: TcpListener = TcpListener { fd: self.listener_fd, port: self.port };
+        let stream: TcpStream = ln.accept();
+        return stream.fd;
+    }
+
+    fn read_request(self, client_fd: i64) -> HttpRequest {
+        let buf: i64 = alloc_pages(PAGE_SIZE);
+        var stream: TcpStream = TcpStream.from_fd(client_fd);
+        let n: i64 = stream.read(buf, PAGE_SIZE);
+        if n <= 0 {
+            return HttpRequest {
+                raw_buf: buf, raw_len: 0,
+                method_ptr: 0, method_len: 0,
+                path_ptr: 0, path_len: 0,
+                body_ptr: 0, body_len: 0
+            };
+        }
+        return HttpRequest.parse(buf, n);
+    }
+
+    fn close(self) -> i64 {
+        if self.listener_fd >= 0 {
+            let rc: i64 = close(self.listener_fd);
+            self.listener_fd = -1;
+            return rc;
+        }
+        return 0;
+    }
+}
+
+// =============================================================================
+// HttpClient: 基于 TcpStream 的 HTTP/1.1 客户端 (GET / POST)
+// =============================================================================
+
+export class HttpClient {
+    host_a: i64,
+    host_b: i64,
+    host_c: i64,
+    host_d: i64,
+    port: i64,
+
+    static fn target(a: i64, b: i64, c: i64, d: i64, port: i64) -> HttpClient {
+        return HttpClient { host_a: a, host_b: b, host_c: c, host_d: d, port: port };
+    }
+
+    fn send_req(self, method: []u8, path: []u8, body: []u8) -> HttpResponse {
+        var stream: TcpStream = TcpStream.connect(self.host_a, self.host_b, self.host_c, self.host_d, self.port);
+        if !stream.is_valid() {
+            return HttpResponse { status: -1, raw_buf: 0, raw_len: 0, body_ptr: 0, body_len: 0 };
+        }
+
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append(method);
+        sb.append(" ");
+        sb.append(path);
+        sb.append(" HTTP/1.1\r\nHost: ");
+        sb.append_i64(self.host_a); sb.append(".");
+        sb.append_i64(self.host_b); sb.append(".");
+        sb.append_i64(self.host_c); sb.append(".");
+        sb.append_i64(self.host_d); sb.append(":");
+        sb.append_i64(self.port);
+        sb.append("\r\nUser-Agent: Mirelia-HTTP/0.1\r\nContent-Length: ");
+        sb.append_i64(body.len as i64);
+        sb.append("\r\nConnection: close\r\n\r\n");
+        if (body.len as i64) > 0 {
+            sb.append(body);
+        }
+
+        stream.write_raw(sb.buf, sb.len);
+        sb.destroy();
+
+        let rbuf: i64 = alloc_pages(PAGE_SIZE);
+        var total: i64 = 0;
+        while total < PAGE_SIZE {
+            let n: i64 = stream.read(rbuf + total, PAGE_SIZE - total);
+            if n <= 0 {
+                break;
+            }
+            total = total + n;
+        }
+        stream.close();
+        return HttpResponse.parse(rbuf, total);
+    }
+
+    fn get(self, path: []u8) -> HttpResponse {
+        return self.send_req("GET", path, "");
+    }
+
+    fn post(self, path: []u8, body: []u8) -> HttpResponse {
+        return self.send_req("POST", path, body);
+    }
+}
