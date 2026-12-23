@@ -1,0 +1,24 @@
+// std/log.mirs
+// 轻量级结构化日志模块 (输出到 stderr，不污染 stdout)
+
+import { File } from "std/io";
+
+export class Log {
+    static fn info(msg: []u8) -> void {
+        let e: File = File.stderr();
+        e.write("[INFO] ");
+        e.writeln(msg);
+    }
+
+    static fn warn(msg: []u8) -> void {
+        let e: File = File.stderr();
+        e.write("[WARN] ");
+        e.writeln(msg);
+    }
+
+    static fn err(msg: []u8) -> void {
+        let e: File = File.stderr();
+        e.write("[ERR ] ");
+        e.writeln(msg);
+    }
+}

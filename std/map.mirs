@@ -105,6 +105,21 @@ export class StrMap {
         return -1;
     }
 
+    fn put_str(self, key: []u8, val: i64) -> void {
+        self.put(key.ptr as i64, key.len as i64, val);
+    }
+
+    fn has_str(self, key: []u8) -> bool {
+        return self.has(key.ptr as i64, key.len as i64);
+    }
+
+    fn get_str(self, key: []u8) -> (i64, bool) {
+        if !self.has(key.ptr as i64, key.len as i64) {
+            return (0, false);
+        }
+        return (self.get(key.ptr as i64, key.len as i64), true);
+    }
+
     fn clear(self) -> void {
         memset(self.table, 0, self.byte_cap);
         self.size = 0;

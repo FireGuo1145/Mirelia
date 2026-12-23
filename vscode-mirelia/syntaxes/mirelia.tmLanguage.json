@@ -65,7 +65,7 @@
       "patterns": [
         {
           "name": "keyword.control.mirelia",
-          "match": "\\b(if|else|while|for|in|switch|case|default|return|break|continue|await|import|export|from|as)\\b"
+          "match": "\\b(if|else|while|for|in|switch|case|default|return|break|continue|await|defer|import|export|from|as)\\b"
         },
         {
           "name": "keyword.other.mirelia",

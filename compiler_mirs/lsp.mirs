@@ -1383,6 +1383,8 @@ fn keyword_hover_doc(p: i64, l: i64) -> []u8 {
     if raw_eq(p, l, "class".ptr as i64, 5) { return "Object abstraction with fields, `static fn`, and `self` methods accessed via JS-style dot `.`."; }
     if raw_eq(p, l, "enum".ptr as i64, 4) { return "Enumeration type accessed with dot notation (`EnumName.Variant`)."; }
     if raw_eq(p, l, "await".ptr as i64, 5) { return "Suspends current coroutine until a `Promise` settles and yields `(i64, Error)`."; }
+    if raw_eq(p, l, "defer".ptr as i64, 5) { return "Schedules a cleanup statement to run in LIFO order before every `return` / function exit (zero runtime overhead)."; }
+    if raw_eq(p, l, "mut".ptr as i64, 3) { return "Passes a struct/class parameter by mutable reference (`fn f(mut sb: StringBuilder)`), mutating caller's value in place."; }
     if raw_eq(p, l, "i64".ptr as i64, 3) { return "64-bit signed integer primitive (`i64`)."; }
     if raw_eq(p, l, "u8".ptr as i64, 2) { return "8-bit unsigned byte primitive (`u8`)."; }
     if raw_eq(p, l, "bool".ptr as i64, 4) { return "Boolean primitive (`true` / `false`)."; }
@@ -1930,6 +1932,10 @@ fn send_completion(out: File, id_p: i64, id_l: i64, line: i64, col: i64) -> void
         sb = append_comp_item(sb, 0, "std/http", 9, "HTTP/1.1 Server & Client");
         sb = append_comp_item(sb, 0, "std/async", 9, "Promise & EventLoop");
         sb = append_comp_item(sb, 0, "std/cpu", 9, "CPU inline-asm primitives");
+        sb = append_comp_item(sb, 0, "std/path", 9, "Path join/dirname/basename/ext");
+        sb = append_comp_item(sb, 0, "std/log", 9, "Log.info/warn/err");
+        sb = append_comp_item(sb, 0, "std/test", 9, "Unit test assertion runner");
+        sb = append_comp_item(sb, 0, "std/cli", 9, "Declarative CLI flag helpers");
         sb = append_comp_item(sb, 0, "target/pal_mem", 9, "Target PAL page memory");
         sb = append_comp_item(sb, 0, "target/pal_fs", 9, "Target PAL file I/O");
         sb = append_comp_item(sb, 0, "target/pal_net", 9, "Target PAL sockets");
@@ -1975,6 +1981,8 @@ fn send_completion(out: File, id_p: i64, id_l: i64, line: i64, col: i64) -> void
         sb = append_comp_item(sb, 0, "asm", 14, "inline assembly block");
         sb = append_comp_item(sb, 0, "naked", 14, "naked function");
         sb = append_comp_item(sb, 0, "await", 14, "await Promise");
+        sb = append_comp_item(sb, 0, "defer", 14, "defer cleanup on exit");
+        sb = append_comp_item(sb, 0, "mut", 14, "mutable reference param");
         sb = append_comp_item(sb, 0, "i64", 25, "64-bit integer");
         sb = append_comp_item(sb, 0, "u8", 25, "8-bit unsigned byte");
         sb = append_comp_item(sb, 0, "bool", 25, "boolean");

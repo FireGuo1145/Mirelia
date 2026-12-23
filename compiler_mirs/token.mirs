@@ -48,6 +48,7 @@ export const TK_FOR: i64 = 39;
 export const TK_SWITCH: i64 = 40;
 export const TK_CASE: i64 = 41;
 export const TK_DEFAULT: i64 = 42;
+export const TK_DEFER: i64 = 43;
 
 // Punctuation & Operators (50..99)
 export const TK_LBRACE: i64 = 50;
@@ -82,6 +83,14 @@ export const TK_OROR: i64 = 78;
 export const TK_SHL: i64 = 79;
 export const TK_SHR: i64 = 80;
 export const TK_DOTDOT: i64 = 81;
+export const TK_PLUSEQ: i64 = 82;
+export const TK_MINUSEQ: i64 = 83;
+export const TK_STAREQ: i64 = 84;
+export const TK_SLASHEQ: i64 = 85;
+export const TK_PERCENTEQ: i64 = 86;
+export const TK_AMPEQ: i64 = 87;
+export const TK_PIPEEQ: i64 = 88;
+export const TK_CARETEQ: i64 = 89;
 
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -143,6 +152,7 @@ fn classify_ident(ptr: i64, len: i64) -> i64 {
     if match_kw(ptr, len, "switch") { return TK_SWITCH; }
     if match_kw(ptr, len, "case") { return TK_CASE; }
     if match_kw(ptr, len, "default") { return TK_DEFAULT; }
+    if match_kw(ptr, len, "defer") { return TK_DEFER; }
     return TK_IDENT;
 }
 
@@ -345,6 +355,30 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         }
         if c == '.' && next_c == '.' {
             toks.push(TK_DOTDOT); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '+' && next_c == '=' {
+            toks.push(TK_PLUSEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '-' && next_c == '=' {
+            toks.push(TK_MINUSEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '*' && next_c == '=' {
+            toks.push(TK_STAREQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '/' && next_c == '=' {
+            toks.push(TK_SLASHEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '%' && next_c == '=' {
+            toks.push(TK_PERCENTEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '&' && next_c == '=' {
+            toks.push(TK_AMPEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '|' && next_c == '=' {
+            toks.push(TK_PIPEEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '^' && next_c == '=' {
+            toks.push(TK_CARETEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
 
         // Single-char punctuation & operators

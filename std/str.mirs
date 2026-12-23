@@ -4,6 +4,7 @@
 import { load_u8, store_u8 } from "std/cpu";
 import { memcmp, memcpy, alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 import { pal_write } from "target/pal_fs";
+import { Error, ERR_INVALID } from "std/err";
 
 export fn len(s: []u8) -> i64 {
     return s.len as i64;
@@ -146,6 +147,10 @@ export class StringBuilder {
         return pal_write(fd, self.buf, self.len);
     }
 
+    fn eq(self, lit: []u8) -> bool {
+        return raw_eq(self.buf, self.len, lit.ptr as i64, lit.len as i64);
+    }
+
     fn destroy(self) -> void {
         if self.buf != 0 {
             free_pages(self.buf, self.cap);
@@ -153,5 +158,77 @@ export class StringBuilder {
             self.cap = 0;
             self.len = 0;
         }
+    }
+}
+
+/**
+ * 字符串切片高级工具类 (零裸指针封装)
+ */
+export class Str {
+    static fn eq(a: []u8, b: []u8) -> bool {
+        return raw_eq(a.ptr as i64, a.len as i64, b.ptr as i64, b.len as i64);
+    }
+
+    static fn starts_with(s: []u8, prefix: []u8) -> bool {
+        let sl: i64 = s.len as i64;
+        let pl: i64 = prefix.len as i64;
+        if sl < pl { return false; }
+        return raw_eq(s.ptr as i64, pl, prefix.ptr as i64, pl);
+    }
+
+    static fn ends_with(s: []u8, suffix: []u8) -> bool {
+        let sl: i64 = s.len as i64;
+        let sufl: i64 = suffix.len as i64;
+        if sl < sufl { return false; }
+        return raw_eq((s.ptr as i64) + sl - sufl, sufl, suffix.ptr as i64, sufl);
+    }
+
+    static fn find(s: []u8, sub: []u8) -> i64 {
+        let sl: i64 = s.len as i64;
+        let subl: i64 = sub.len as i64;
+        if subl == 0 { return 0; }
+        if subl > sl { return -1; }
+        let sp: i64 = s.ptr as i64;
+        let subp: i64 = sub.ptr as i64;
+        var i: i64 = 0;
+        while i + subl <= sl {
+            if raw_eq(sp + i, subl, subp, subl) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    static fn contains(s: []u8, sub: []u8) -> bool {
+        return Str.find(s, sub) >= 0;
+    }
+
+    static fn parse_i64(s: []u8) -> (i64, Error) {
+        let sl: i64 = s.len as i64;
+        if sl == 0 {
+            return (0, Error.new(ERR_INVALID, "Str.parse_i64: empty string"));
+        }
+        let sp: i64 = s.ptr as i64;
+        var i: i64 = 0;
+        var neg: bool = false;
+        if load_u8(sp) == '-' {
+            neg = true;
+            i += 1;
+        }
+        if i >= sl {
+            return (0, Error.new(ERR_INVALID, "Str.parse_i64: invalid sign"));
+        }
+        var val: i64 = 0;
+        while i < sl {
+            let c: i64 = load_u8(sp + i);
+            if c < '0' || c > '9' {
+                return (0, Error.new(ERR_INVALID, "Str.parse_i64: non-digit"));
+            }
+            val = val * 10 + (c - '0');
+            i += 1;
+        }
+        if neg { return (-val, Error.ok()); }
+        return (val, Error.ok());
     }
 }

@@ -7,6 +7,7 @@ import {
     pal_read, pal_write, pal_close, pal_exists, pal_remove
 } from "target/pal_fs";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { StringBuilder } from "std/str";
 import { Error, ERR_IO } from "std/err";
 
 export struct ReadResult {
@@ -83,5 +84,34 @@ export class Fs {
         if res.buf != 0 && res.cap > 0 {
             free_pages(res.buf, res.cap);
         }
+    }
+
+    // 切片友好封装（自动补 '\0' 并用 defer 自动释放临时路径缓冲）
+    static fn exists(path: []u8) -> bool {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        return Fs.exists_cstr(sb.to_cstr());
+    }
+
+    static fn remove(path: []u8) -> (i64, Error) {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        return Fs.remove_cstr(sb.to_cstr());
+    }
+
+    static fn read_file(path: []u8) -> (ReadResult, Error) {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        return Fs.read_all_cstr(sb.to_cstr());
+    }
+
+    static fn write_file(path: []u8, data: []u8) -> (i64, Error) {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        return Fs.write_all_cstr(sb.to_cstr(), data.ptr as i64, data.len as i64);
     }
 }

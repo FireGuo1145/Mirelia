@@ -1,0 +1,90 @@
+// std/path.mirs
+// 跨平台路径处理工具类 (Path)
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder } from "std/str";
+
+export class Path {
+    /**
+     * 拼接两段路径，自动处理中间的 '/' 分隔符。
+     * @param a 基础路径
+     * @param b 子路径
+     * @returns 拼接后的 StringBuilder（调用方负责 destroy 或 defer）
+     */
+    static fn join(a: []u8, b: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        let al: i64 = a.len as i64;
+        let bl: i64 = b.len as i64;
+        sb.append(a);
+        if al > 0 && bl > 0 {
+            let last_a: i64 = load_u8((a.ptr as i64) + al - 1);
+            let first_b: i64 = load_u8(b.ptr as i64);
+            if last_a != '/' && first_b != '/' {
+                sb.append_byte('/');
+            }
+        }
+        sb.append(b);
+        return sb;
+    }
+
+    /**
+     * 提取路径的父目录部分（不含末尾文件名）。
+     * @param p 输入路径
+     * @returns 父目录 StringBuilder
+     */
+    static fn dirname(p: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        let ptr: i64 = p.ptr as i64;
+        var i: i64 = (p.len as i64) - 1;
+        while i >= 0 && load_u8(ptr + i) != '/' {
+            i -= 1;
+        }
+        if i < 0 {
+            sb.append(".");
+        } else if i == 0 {
+            sb.append("/");
+        } else {
+            sb.append_raw(ptr, i);
+        }
+        return sb;
+    }
+
+    /**
+     * 提取路径末尾的文件名。
+     * @param p 输入路径
+     * @returns 文件名 StringBuilder
+     */
+    static fn basename(p: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        let ptr: i64 = p.ptr as i64;
+        let plen: i64 = p.len as i64;
+        var i: i64 = plen - 1;
+        while i >= 0 && load_u8(ptr + i) != '/' {
+            i -= 1;
+        }
+        sb.append_raw(ptr + i + 1, plen - (i + 1));
+        return sb;
+    }
+
+    /**
+     * 提取文件扩展名（含 '.'，例如 ".mirs"），无扩展名返回空。
+     * @param p 输入路径
+     * @returns 扩展名 StringBuilder
+     */
+    static fn ext(p: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        let ptr: i64 = p.ptr as i64;
+        let plen: i64 = p.len as i64;
+        var i: i64 = plen - 1;
+        while i >= 0 {
+            let c: i64 = load_u8(ptr + i);
+            if c == '/' { break; }
+            if c == '.' {
+                sb.append_raw(ptr + i, plen - i);
+                break;
+            }
+            i -= 1;
+        }
+        return sb;
+    }
+}

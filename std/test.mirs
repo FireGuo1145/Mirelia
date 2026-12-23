@@ -1,0 +1,68 @@
+// std/test.mirs
+// 轻量级单元测试断言框架 (Test)
+
+import { File } from "std/io";
+import { Error } from "std/err";
+
+var g_test_passed: i64 = 0;
+var g_test_failed: i64 = 0;
+
+export class Test {
+    static fn assert(cond: bool, label: []u8) -> void {
+        let out: File = File.stdout();
+        if cond {
+            g_test_passed += 1;
+            out.write("[PASS] ");
+            out.writeln(label);
+        } else {
+            g_test_failed += 1;
+            out.write("[FAIL] ");
+            out.writeln(label);
+        }
+    }
+
+    static fn eq(actual: i64, expected: i64, label: []u8) -> void {
+        let out: File = File.stdout();
+        if actual == expected {
+            g_test_passed += 1;
+            out.write("[PASS] ");
+            out.writeln(label);
+        } else {
+            g_test_failed += 1;
+            out.write("[FAIL] ");
+            out.write(label);
+            out.write(" (actual=");
+            out.write_i64(actual);
+            out.write(", expected=");
+            out.write_i64(expected);
+            out.writeln(")");
+        }
+    }
+
+    static fn ok(err: Error, label: []u8) -> void {
+        let out: File = File.stdout();
+        if err.is_ok() {
+            g_test_passed += 1;
+            out.write("[PASS] ");
+            out.writeln(label);
+        } else {
+            g_test_failed += 1;
+            out.write("[FAIL] ");
+            out.write(label);
+            out.write(" (err=");
+            out.write(err.msg);
+            out.writeln(")");
+        }
+    }
+
+    static fn summary() -> i64 {
+        let out: File = File.stdout();
+        out.write("=== Test Summary: ");
+        out.write_i64(g_test_passed);
+        out.write(" passed, ");
+        out.write_i64(g_test_failed);
+        out.writeln(" failed ===");
+        if g_test_failed > 0 { return 1; }
+        return 0;
+    }
+}

@@ -1,0 +1,121 @@
+// examples/ergonomics_demo.mirs
+// 展示 Mirelia 优雅语法与高层标准库封装（macOS ARM64 & Linux x86_64 零改动通用）
+// 覆盖：defer 延迟清理、+= / -= / *= / |= 复合赋值、mut 可变引用参数、
+//       Str / Fs 切片版 / StrMap 切片版 / Path / Log / Test / Cli
+
+import * as rt from "std/rt";
+import { StringBuilder, Str, raw_eq } from "std/str";
+import { Fs, ReadResult } from "std/fs";
+import { StrMap } from "std/map";
+import { Path } from "std/path";
+import { Log } from "std/log";
+import { Test } from "std/test";
+import { Cli } from "std/cli";
+import { Error } from "std/err";
+
+var g_defer_trace: i64 = 0;
+
+/**
+ * 演示 mut 可变引用参数：原地修改调用方的 StringBuilder，无需重新赋值返回。
+ * @param sb 调用方的可变 StringBuilder 引用
+ * @param tag 追加的标签文本
+ */
+fn append_bracketed(mut sb: StringBuilder, tag: []u8) -> void {
+    sb.append("[");
+    sb.append(tag);
+    sb.append("]");
+}
+
+/**
+ * 演示 defer LIFO 逆序执行与返回值保留。
+ */
+fn test_defer_order() -> i64 {
+    g_defer_trace = 0;
+    defer g_defer_trace = g_defer_trace * 10 + 1; // 后执行 -> 21
+    defer g_defer_trace = g_defer_trace * 10 + 2; // 先执行 -> 2
+    var acc: i64 = 10;
+    acc += 32;
+    return acc; // 返回 42，同时两个 defer 按 LIFO 执行
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    Log.info("Starting Mirelia Ergonomics Demo");
+
+    // 1. defer LIFO + 复合赋值 (+=, -=, *=, |=, &=)
+    let ret: i64 = test_defer_order();
+    Test.eq(ret, 42, "1a. defer preserves return value (42)");
+    Test.eq(g_defer_trace, 21, "1b. defer runs in LIFO order (2 -> 1)");
+
+    var x: i64 = 10;
+    x += 5;  // 15
+    x *= 4;  // 60
+    x -= 18; // 42
+    var mask: i64 = 1;
+    mask |= 4; // 5
+    mask &= 7; // 5
+    Test.assert(x == 42 && mask == 5, "2. compound assignments (+=, -=, *=, |=, &=)");
+
+    // 2. mut 可变引用参数 (原地修改 StringBuilder)
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    append_bracketed(sb, "Mirelia");
+    append_bracketed(sb, "2026");
+    Test.assert(sb.eq("[Mirelia][2026]"), "3. mut ref param mutates caller StringBuilder in place");
+
+    // 3. Str 高级工具类 (零裸指针)
+    let (parsed, perr): (i64, Error) = Str.parse_i64("-12345");
+    Test.ok(perr, "4a. Str.parse_i64 ok");
+    Test.assert(
+        parsed == -12345 &&
+        Str.eq("abc", "abc") &&
+        Str.starts_with("std/io", "std/") &&
+        Str.ends_with("hello.mirs", ".mirs") &&
+        Str.contains("Mirelia Lang", "relia"),
+        "4b. Str.eq / starts_with / ends_with / contains / parse_i64"
+    );
+
+    // 4. Fs 切片友好封装 (无需手动 '\0' 和 .ptr as i64)
+    let fpath: []u8 = "/tmp/mirelia_ergo_test.txt";
+    let (_, werr): (i64, Error) = Fs.write_file(fpath, "Clean Mirelia FS!");
+    Test.ok(werr, "5a. Fs.write_file");
+    let (rd, rerr): (ReadResult, Error) = Fs.read_file(fpath);
+    defer Fs.free_read_result(rd);
+    Test.ok(rerr, "5b. Fs.read_file");
+    Test.assert(
+        Fs.exists(fpath) && raw_eq(rd.buf, rd.len, "Clean Mirelia FS!".ptr as i64, 17),
+        "5c. Fs.exists & content verified"
+    );
+    let (_, rmerr): (i64, Error) = Fs.remove(fpath);
+    Test.assert(rmerr.is_ok() && !Fs.exists(fpath), "5d. Fs.remove");
+
+    // 5. StrMap 切片友好封装 (put_str / get_str)
+    var mp: StrMap = StrMap.create(16);
+    defer mp.destroy();
+    mp.put_str("version", 2);
+    let (ver, found): (i64, bool) = mp.get_str("version");
+    let (_, missing): (i64, bool) = mp.get_str("nope");
+    Test.assert(found && ver == 2 && !missing, "6. StrMap.put_str & get_str -> (i64, bool)");
+
+    // 6. Path 路径工具类
+    var p_join: StringBuilder = Path.join("targets/aarch64-macos", "pal_fs.mirs");
+    defer p_join.destroy();
+    var p_dir: StringBuilder = Path.dirname("targets/aarch64-macos/pal_fs.mirs");
+    defer p_dir.destroy();
+    var p_base: StringBuilder = Path.basename("targets/aarch64-macos/pal_fs.mirs");
+    defer p_base.destroy();
+    var p_ext: StringBuilder = Path.ext("targets/aarch64-macos/pal_fs.mirs");
+    defer p_ext.destroy();
+    Test.assert(
+        p_join.eq("targets/aarch64-macos/pal_fs.mirs") &&
+        p_dir.eq("targets/aarch64-macos") &&
+        p_base.eq("pal_fs.mirs") &&
+        p_ext.eq(".mirs"),
+        "7. Path.join / dirname / basename / ext"
+    );
+
+    // 7. Cli 命令行参数检测
+    Test.assert(!Cli.has("--nonexistent-flag"), "8. Cli.has flag check");
+
+    return Test.summary();
+}
