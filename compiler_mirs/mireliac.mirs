@@ -15,6 +15,7 @@ import { alloc_pages, memcpy, PAGE_SIZE } from "std/mem";
 import * as tk from "./token.mirs";
 import * as asm_arm64 from "./asm_arm64.mirs";
 import * as lsp from "./lsp.mirs";
+import * as pkg from "./pkg.mirs";
 
 // =============================================================================
 // 1. 全局表与辅助函数（基于 mmap 按需分页，零隐式堆分配）
@@ -821,6 +822,14 @@ fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_l
         }
         sb.append_raw(raw_ptr + 2, raw_len - 2);
     } else {
+        var pkg_p: StringBuilder = pkg.resolve_pkg_import(raw_ptr, raw_len);
+        if pkg_p.len > 0 {
+            let res_p: i64 = alloc_str_copy(pkg_p.buf, pkg_p.len);
+            pkg_p.destroy();
+            sb.destroy();
+            return res_p;
+        }
+        pkg_p.destroy();
         sb.append_raw(raw_ptr, raw_len);
     }
 
@@ -5634,6 +5643,10 @@ fn main() -> i64 {
     g_backend_llvm = 0;
     g_target_linux_x64 = 0;
 
+    if args.count() >= 2 && (args.eq(1, "init") || args.eq(1, "add") || args.eq(1, "remove") || args.eq(1, "install") || args.eq(1, "list")) {
+        return pkg.handle_pkg_subcmd(args);
+    }
+
     if args.count() >= 2 && args.eq(1, "lsp") {
         return lsp.run_lsp(g_std_dir_ptr, g_std_dir_len, g_targets_dir_ptr, g_targets_dir_len, g_target_name_ptr, g_target_name_len);
     }
@@ -5644,7 +5657,7 @@ fn main() -> i64 {
 
     if args.count() < 4 {
         err.writeln("Usage: mireliac <input.mirs> -o <output> [--target <triple>] [--backend asm|llvm] [--opt O0..O3] [--build <exe>]");
-        err.writeln("       mireliac lsp | mireliac target <list|check <name>>");
+        err.writeln("       mireliac init|add|remove|install|list | mireliac lsp | mireliac target <list|check <name>>");
         return 1;
     }
 

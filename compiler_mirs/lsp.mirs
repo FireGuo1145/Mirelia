@@ -12,6 +12,7 @@ import { StringBuilder, raw_eq } from "std/str";
 import { Fs, ReadResult } from "std/fs";
 import { Error } from "std/err";
 import * as tk from "./token.mirs";
+import * as pkg from "./pkg.mirs";
 
 // =============================================================================
 // 1. 全局状态、文档存储与分析缓冲
@@ -524,6 +525,12 @@ fn resolve_import_fs_path(cur_uri_p: i64, cur_uri_l: i64, imp_p: i64, imp_l: i64
         out_sb.append_byte('/');
         out_sb.append_raw(imp_p + 4, imp_l - 4);
     } else {
+        var pk_sb: StringBuilder = pkg.resolve_pkg_import(imp_p, imp_l);
+        if pk_sb.len > 0 {
+            out_sb.destroy();
+            return pk_sb;
+        }
+        pk_sb.destroy();
         out_sb.append_raw(imp_p, imp_l);
     }
     if !has_suffix(imp_p, imp_l, ".mirs") {

@@ -22,8 +22,9 @@
 - `compiler_mirs/`：Mirelia 自举编译器（纯 `.mirs` 实现，零 libc 调用）
   - `compiler_mirs/token.mirs`：词法分析器（带行号跟踪）
   - `compiler_mirs/asm_arm64.mirs`：内置 ARM64 汇编器 + Apple Mach-O 64-bit `.o` 目标文件生成器
-  - `compiler_mirs/lsp.mirs`：内置语言服务器（JSON-RPC 2.0 over stdio，通过 `mireliac lsp` 启动，与编译器共享同一二进制，零外部依赖）
-  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / x86_64 / LLVM IR 后端、`lsp` 与 `target` 子命令及 `--build` 驱动
+  - `compiler_mirs/lsp.mirs`：内置语言服务器（JSON-RPC 2.0 over stdio，支持 JSDoc、跨文件定义跳转/悬停、签名提示、查找引用、重命名，通过 `mireliac lsp` 启动）
+  - `compiler_mirs/pkg.mirs`：内置去中心化包管理器（JSON 清单 `mirelia.json` + `mirelia.lock`、Go 风格全局共享缓存 `~/.mirelia/pkg/mod/`、自定义包入口 `entry`/`root`，支持 `init`/`add`/`remove`/`install`/`list`）
+  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / x86_64 / LLVM IR 后端、`pkg` / `lsp` / `target` 子命令及 `--build` 驱动
 - `vscode-mirelia/`：VS Code 扩展插件（`.mirs` TextMate 语法高亮 + 自动启动内置 `mireliac lsp` 提供实时诊断、悬停文档、跳转定义、文档大纲与代码补全）
 - `targets/`（可插拔目标平台文件夹，每个目标自包含 PAL 实现与 `target.json`）：
   - `targets/aarch64-macos/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`
@@ -75,6 +76,14 @@ clang -nostdlib -e _start -lSystem -O2 -fno-builtin -Wno-override-module build/m
 ./build/mireliac compiler_mirs/mireliac.mirs -o build/mireliac_self1.o --build build/mireliac_self1
 ./build/mireliac_self1 compiler_mirs/mireliac.mirs -o build/mireliac_self2.o
 diff -q build/mireliac_self1.o build/mireliac_self2.o
+
+# 包管理（去中心化 Git 拉取 + 全局共享缓存 ~/.mirelia/pkg/mod + mirelia.json / mirelia.lock）
+./build/mireliac init github.com/FireGuo1145/myapp --entry src/mod.mirs --root src
+./build/mireliac add github.com/alice/mirs-crypto@v0.1.0
+./build/mireliac add --local github.com/alice/mirs-crypto ../local-crypto
+./build/mireliac list
+./build/mireliac install
+./build/mireliac remove github.com/alice/mirs-crypto
 
 # 启动内置语言服务器（与编译器单二进制集成，供 VS Code 插件通过 stdio 调用）
 ./build/mireliac lsp
