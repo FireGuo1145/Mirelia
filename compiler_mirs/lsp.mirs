@@ -1,0 +1,1294 @@
+// compiler_mirs/lsp.mirs
+// Mirelia 内置语言服务器 (Language Server Protocol, JSON-RPC 2.0 over stdio)
+// 直接编译进 mireliac，通过 `mireliac lsp` 启动，零外部依赖、零 libc
+
+import { File } from "std/io";
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+import { Fs } from "std/fs";
+import * as tk from "./token.mirs";
+
+// =============================================================================
+// 1. 全局状态与文档存储 (最多 64 个打开的文档)
+// =============================================================================
+
+var g_lsp_std_ptr: i64 = 0;
+var g_lsp_std_len: i64 = 0;
+var g_lsp_tgt_dir_ptr: i64 = 0;
+var g_lsp_tgt_dir_len: i64 = 0;
+var g_lsp_tgt_name_ptr: i64 = 0;
+var g_lsp_tgt_name_len: i64 = 0;
+
+var g_doc_count: i64 = 0;
+var g_doc_uri_ptr: i64 = 0;
+var g_doc_uri_len: i64 = 0;
+var g_doc_txt_ptr: i64 = 0;
+var g_doc_txt_len: i64 = 0;
+var g_doc_txt_cap: i64 = 0;
+
+// 单次分析缓冲 (tokens / symbols / diagnostics)
+const MAX_LSP_TOKS: i64 = 16384;
+const MAX_LSP_SYMS: i64 = 1024;
+const MAX_LSP_DIAGS: i64 = 128;
+
+var g_tok_k: i64 = 0;
+var g_tok_p: i64 = 0;
+var g_tok_l: i64 = 0;
+var g_tok_line: i64 = 0;
+var g_tok_col: i64 = 0;
+var g_tok_n: i64 = 0;
+
+var g_sym_kind: i64 = 0; // LSP SymbolKind: 5=Class, 6=Method, 10=Enum, 12=Function, 13=Variable, 14=Constant, 23=Struct
+var g_sym_np: i64 = 0;
+var g_sym_nl: i64 = 0;
+var g_sym_line: i64 = 0;
+var g_sym_col: i64 = 0;
+var g_sym_sig_p: i64 = 0;
+var g_sym_sig_l: i64 = 0;
+var g_sym_n: i64 = 0;
+
+var g_diag_line: i64 = 0;
+var g_diag_col: i64 = 0;
+var g_diag_end_col: i64 = 0;
+var g_diag_sev: i64 = 0;
+var g_diag_mp: i64 = 0;
+var g_diag_ml: i64 = 0;
+var g_diag_n: i64 = 0;
+
+var g_brk_kind: i64 = 0;
+var g_brk_line: i64 = 0;
+var g_brk_col: i64 = 0;
+
+fn arr_get(base: i64, idx: i64) -> i64 {
+    return load_u64(base + idx * 8);
+}
+
+fn arr_set(base: i64, idx: i64, val: i64) -> void {
+    store_u64(base + idx * 8, val);
+}
+
+fn alloc_i64_arr(n: i64) -> i64 {
+    let bytes: i64 = ((n * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(bytes);
+    memset(p, 0, bytes);
+    return p;
+}
+
+fn lsp_init_buffers() -> void {
+    g_doc_uri_ptr = alloc_i64_arr(64);
+    g_doc_uri_len = alloc_i64_arr(64);
+    g_doc_txt_ptr = alloc_i64_arr(64);
+    g_doc_txt_len = alloc_i64_arr(64);
+    g_doc_txt_cap = alloc_i64_arr(64);
+
+    g_tok_k = alloc_i64_arr(MAX_LSP_TOKS);
+    g_tok_p = alloc_i64_arr(MAX_LSP_TOKS);
+    g_tok_l = alloc_i64_arr(MAX_LSP_TOKS);
+    g_tok_line = alloc_i64_arr(MAX_LSP_TOKS);
+    g_tok_col = alloc_i64_arr(MAX_LSP_TOKS);
+
+    g_sym_kind = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_np = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_nl = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_line = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_col = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_sig_p = alloc_i64_arr(MAX_LSP_SYMS);
+    g_sym_sig_l = alloc_i64_arr(MAX_LSP_SYMS);
+
+    g_diag_line = alloc_i64_arr(MAX_LSP_DIAGS);
+    g_diag_col = alloc_i64_arr(MAX_LSP_DIAGS);
+    g_diag_end_col = alloc_i64_arr(MAX_LSP_DIAGS);
+    g_diag_sev = alloc_i64_arr(MAX_LSP_DIAGS);
+    g_diag_mp = alloc_i64_arr(MAX_LSP_DIAGS);
+    g_diag_ml = alloc_i64_arr(MAX_LSP_DIAGS);
+
+    g_brk_kind = alloc_i64_arr(512);
+    g_brk_line = alloc_i64_arr(512);
+    g_brk_col = alloc_i64_arr(512);
+}
+
+// =============================================================================
+// 2. JSON-RPC 2.0 Stdio 帧读写与轻量 JSON 工具
+// =============================================================================
+
+fn lsp_send_sb(out: File, body: StringBuilder) -> void {
+    var hdr: StringBuilder = StringBuilder.create();
+    hdr.append("Content-Length: ");
+    hdr.append_i64(body.len);
+    hdr.append("\r\n\r\n");
+    out.write_raw(hdr.buf, hdr.len);
+    out.write_raw(body.buf, body.len);
+    hdr.destroy();
+}
+
+fn read_byte_stdin(inp: File, one_buf: i64) -> i64 {
+    let n: i64 = inp.read_raw(one_buf, 1);
+    if n <= 0 {
+        return -1;
+    }
+    return load_u8(one_buf);
+}
+
+// 读取一帧 LSP 消息，返回 (buf, len)；EOF 时返回 (0, 0)
+struct LspMsg {
+    buf: i64,
+    len: i64,
+    cap: i64,
+}
+
+fn lsp_read_message(inp: File, one_buf: i64) -> LspMsg {
+    var content_len: i64 = -1;
+    var line_sb: StringBuilder = StringBuilder.create();
+
+    while true {
+        line_sb.len = 0;
+        while true {
+            let b: i64 = read_byte_stdin(inp, one_buf);
+            if b < 0 {
+                line_sb.destroy();
+                return LspMsg { buf: 0, len: 0, cap: 0 };
+            }
+            if b == 10 { // '\n'
+                break;
+            }
+            if b != 13 { // skip '\r'
+                line_sb.append_byte(b);
+            }
+        }
+        if line_sb.len == 0 {
+            if content_len >= 0 {
+                break;
+            }
+            continue;
+        }
+        // Check "Content-Length:" (15 bytes)
+        if line_sb.len >= 15 && raw_eq(line_sb.buf, 15, "Content-Length:".ptr as i64, 15) {
+            var pos: i64 = 15;
+            while pos < line_sb.len && (load_u8(line_sb.buf + pos) == 32 || load_u8(line_sb.buf + pos) == 9) {
+                pos = pos + 1;
+            }
+            var num: i64 = 0;
+            while pos < line_sb.len {
+                let d: i64 = load_u8(line_sb.buf + pos);
+                if d >= '0' && d <= '9' {
+                    num = num * 10 + (d - '0');
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            content_len = num;
+        }
+    }
+    line_sb.destroy();
+
+    if content_len <= 0 {
+        return LspMsg { buf: 0, len: 0, cap: 0 };
+    }
+    let cap: i64 = ((content_len + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let buf: i64 = alloc_pages(cap);
+    var total: i64 = 0;
+    while total < content_len {
+        let n: i64 = inp.read_raw(buf + total, content_len - total);
+        if n <= 0 {
+            free_pages(buf, cap);
+            return LspMsg { buf: 0, len: 0, cap: 0 };
+        }
+        total = total + n;
+    }
+    store_u8(buf + content_len, 0);
+    return LspMsg { buf: buf, len: content_len, cap: cap };
+}
+
+fn sb_append_json_str(sb: StringBuilder, ptr: i64, len: i64) -> StringBuilder {
+    sb.append_byte('"');
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(ptr + i);
+        if c == '"' {
+            sb.append("\\\"");
+        } else if c == '\\' {
+            sb.append("\\\\");
+        } else if c == 10 {
+            sb.append("\\n");
+        } else if c == 13 {
+            sb.append("\\r");
+        } else if c == 9 {
+            sb.append("\\t");
+        } else if c >= 32 {
+            sb.append_byte(c);
+        }
+        i = i + 1;
+    }
+    sb.append_byte('"');
+    return sb;
+}
+
+fn sb_append_json_lit(sb: StringBuilder, s: []u8) -> StringBuilder {
+    return sb_append_json_str(sb, s.ptr as i64, s.len as i64);
+}
+
+fn is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+// 在 [start, end) 范围内查找 JSON key 对应的值起始偏移（尊重字符串转义）
+fn json_find_val_in(buf: i64, start: i64, end: i64, key: []u8) -> i64 {
+    let kptr: i64 = key.ptr as i64;
+    let klen: i64 = key.len as i64;
+    var i: i64 = start;
+    while i < end {
+        let c: i64 = load_u8(buf + i);
+        if c == '"' {
+            let sstart: i64 = i + 1;
+            var j: i64 = sstart;
+            while j < end {
+                let cj: i64 = load_u8(buf + j);
+                if cj == '\\' {
+                    j = j + 2;
+                    continue;
+                }
+                if cj == '"' {
+                    break;
+                }
+                j = j + 1;
+            }
+            let slen: i64 = j - sstart;
+            var after: i64 = j + 1;
+            while after < end && is_ws(load_u8(buf + after)) {
+                after = after + 1;
+            }
+            if after < end && load_u8(buf + after) == ':' {
+                if slen == klen && raw_eq(buf + sstart, slen, kptr, klen) {
+                    var vpos: i64 = after + 1;
+                    while vpos < end && is_ws(load_u8(buf + vpos)) {
+                        vpos = vpos + 1;
+                    }
+                    return vpos;
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// 解析位于 pos 的 JSON 字符串并反转义返回新的 StringBuilder
+fn json_read_string_at(buf: i64, end: i64, pos: i64) -> StringBuilder {
+    var out_sb: StringBuilder = StringBuilder.create();
+    if pos < 0 || pos >= end || load_u8(buf + pos) != '"' {
+        return out_sb;
+    }
+    var i: i64 = pos + 1;
+    while i < end {
+        let c: i64 = load_u8(buf + i);
+        if c == '"' {
+            return out_sb;
+        }
+        if c == '\\' && i + 1 < end {
+            let nc: i64 = load_u8(buf + i + 1);
+            if nc == 'n' { out_sb.append_byte(10); i = i + 2; continue; }
+            if nc == 'r' { out_sb.append_byte(13); i = i + 2; continue; }
+            if nc == 't' { out_sb.append_byte(9); i = i + 2; continue; }
+            if nc == '"' { out_sb.append_byte('"'); i = i + 2; continue; }
+            if nc == '\\' { out_sb.append_byte('\\'); i = i + 2; continue; }
+            if nc == '/' { out_sb.append_byte('/'); i = i + 2; continue; }
+            out_sb.append_byte(nc);
+            i = i + 2;
+            continue;
+        }
+        out_sb.append_byte(c);
+        i = i + 1;
+    }
+    return out_sb;
+}
+
+fn json_read_int_at(buf: i64, end: i64, pos: i64) -> i64 {
+    if pos < 0 || pos >= end { return -1; }
+    var i: i64 = pos;
+    var neg: bool = false;
+    if load_u8(buf + i) == '-' {
+        neg = true;
+        i = i + 1;
+    }
+    var val: i64 = 0;
+    var any: bool = false;
+    while i < end {
+        let c: i64 = load_u8(buf + i);
+        if c >= '0' && c <= '9' {
+            val = val * 10 + (c - '0');
+            any = true;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if !any { return -1; }
+    if neg { return -val; }
+    return val;
+}
+
+// 读取顶层 "id" 的原始 JSON 文本 (整数或字符串) 返回 StringBuilder，无 id 则长度 0
+fn json_extract_raw_id(buf: i64, len: i64) -> StringBuilder {
+    var out_sb: StringBuilder = StringBuilder.create();
+    let pos: i64 = json_find_val_in(buf, 0, len, "id");
+    if pos < 0 { return out_sb; }
+    let c: i64 = load_u8(buf + pos);
+    if c == '"' {
+        var i: i64 = pos + 1;
+        out_sb.append_byte('"');
+        while i < len {
+            let ci: i64 = load_u8(buf + i);
+            out_sb.append_byte(ci);
+            if ci == '\\' && i + 1 < len {
+                out_sb.append_byte(load_u8(buf + i + 1));
+                i = i + 2;
+                continue;
+            }
+            if ci == '"' { break; }
+            i = i + 1;
+        }
+        return out_sb;
+    }
+    var i2: i64 = pos;
+    while i2 < len {
+        let c2: i64 = load_u8(buf + i2);
+        if (c2 >= '0' && c2 <= '9') || c2 == '-' {
+            out_sb.append_byte(c2);
+            i2 = i2 + 1;
+        } else {
+            break;
+        }
+    }
+    return out_sb;
+}
+
+// =============================================================================
+// 3. 文档存储管理
+// =============================================================================
+
+fn doc_find(uri_p: i64, uri_l: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_doc_count {
+        let up: i64 = arr_get(g_doc_uri_ptr, i);
+        let ul: i64 = arr_get(g_doc_uri_len, i);
+        if up != 0 && ul == uri_l && raw_eq(up, ul, uri_p, uri_l) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn doc_set(uri_p: i64, uri_l: i64, txt_p: i64, txt_l: i64) -> i64 {
+    var idx: i64 = doc_find(uri_p, uri_l);
+    if idx < 0 {
+        if g_doc_count >= 64 { return -1; }
+        idx = g_doc_count;
+        g_doc_count = g_doc_count + 1;
+        let ucap: i64 = ((uri_l + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ubuf: i64 = alloc_pages(ucap);
+        memcpy(ubuf, uri_p, uri_l);
+        store_u8(ubuf + uri_l, 0);
+        arr_set(g_doc_uri_ptr, idx, ubuf);
+        arr_set(g_doc_uri_len, idx, uri_l);
+    } else {
+        let old_p: i64 = arr_get(g_doc_txt_ptr, idx);
+        let old_c: i64 = arr_get(g_doc_txt_cap, idx);
+        if old_p != 0 && old_c > 0 {
+            free_pages(old_p, old_c);
+        }
+    }
+    let tcap: i64 = ((txt_l + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let tbuf: i64 = alloc_pages(tcap);
+    if txt_l > 0 {
+        memcpy(tbuf, txt_p, txt_l);
+    }
+    store_u8(tbuf + txt_l, 0);
+    arr_set(g_doc_txt_ptr, idx, tbuf);
+    arr_set(g_doc_txt_len, idx, txt_l);
+    arr_set(g_doc_txt_cap, idx, tcap);
+    return idx;
+}
+
+// =============================================================================
+// 4. 容错词法分析、符号提取与实时诊断
+// =============================================================================
+
+fn is_ident_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn is_ident_char(c: i64) -> bool {
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+fn push_tok(kind: i64, ptr: i64, len: i64, line: i64, col: i64) -> void {
+    if g_tok_n >= MAX_LSP_TOKS - 1 { return; }
+    arr_set(g_tok_k, g_tok_n, kind);
+    arr_set(g_tok_p, g_tok_n, ptr);
+    arr_set(g_tok_l, g_tok_n, len);
+    arr_set(g_tok_line, g_tok_n, line);
+    arr_set(g_tok_col, g_tok_n, col);
+    g_tok_n = g_tok_n + 1;
+}
+
+fn push_diag(line: i64, col: i64, end_col: i64, sev: i64, msg: []u8) -> void {
+    if g_diag_n >= MAX_LSP_DIAGS { return; }
+    arr_set(g_diag_line, g_diag_n, line);
+    arr_set(g_diag_col, g_diag_n, col);
+    arr_set(g_diag_end_col, g_diag_n, end_col);
+    arr_set(g_diag_sev, g_diag_n, sev);
+    arr_set(g_diag_mp, g_diag_n, msg.ptr as i64);
+    arr_set(g_diag_ml, g_diag_n, msg.len as i64);
+    g_diag_n = g_diag_n + 1;
+}
+
+fn push_sym(kind: i64, np: i64, nl: i64, line: i64, col: i64, sig_p: i64, sig_l: i64) -> void {
+    if g_sym_n >= MAX_LSP_SYMS { return; }
+    arr_set(g_sym_kind, g_sym_n, kind);
+    arr_set(g_sym_np, g_sym_n, np);
+    arr_set(g_sym_nl, g_sym_n, nl);
+    arr_set(g_sym_line, g_sym_n, line);
+    arr_set(g_sym_col, g_sym_n, col);
+    arr_set(g_sym_sig_p, g_sym_n, sig_p);
+    arr_set(g_sym_sig_l, g_sym_n, sig_l);
+    g_sym_n = g_sym_n + 1;
+}
+
+fn classify_kw(p: i64, l: i64) -> i64 {
+    if raw_eq(p, l, "import".ptr as i64, 6) { return tk.TK_IMPORT; }
+    if raw_eq(p, l, "export".ptr as i64, 6) { return tk.TK_EXPORT; }
+    if raw_eq(p, l, "from".ptr as i64, 4) { return tk.TK_FROM; }
+    if raw_eq(p, l, "fn".ptr as i64, 2) { return tk.TK_FN; }
+    if raw_eq(p, l, "naked".ptr as i64, 5) { return tk.TK_NAKED; }
+    if raw_eq(p, l, "extern".ptr as i64, 6) { return tk.TK_EXTERN; }
+    if raw_eq(p, l, "static".ptr as i64, 6) { return tk.TK_STATIC; }
+    if raw_eq(p, l, "struct".ptr as i64, 6) { return tk.TK_STRUCT; }
+    if raw_eq(p, l, "class".ptr as i64, 5) { return tk.TK_CLASS; }
+    if raw_eq(p, l, "enum".ptr as i64, 4) { return tk.TK_ENUM; }
+    if raw_eq(p, l, "const".ptr as i64, 5) { return tk.TK_CONST; }
+    if raw_eq(p, l, "var".ptr as i64, 3) { return tk.TK_VAR; }
+    if raw_eq(p, l, "let".ptr as i64, 3) { return tk.TK_LET; }
+    if raw_eq(p, l, "asm".ptr as i64, 3) { return tk.TK_ASM; }
+    if raw_eq(p, l, "return".ptr as i64, 6) { return tk.TK_RETURN; }
+    if raw_eq(p, l, "if".ptr as i64, 2) { return tk.TK_IF; }
+    if raw_eq(p, l, "else".ptr as i64, 4) { return tk.TK_ELSE; }
+    if raw_eq(p, l, "while".ptr as i64, 5) { return tk.TK_WHILE; }
+    if raw_eq(p, l, "for".ptr as i64, 3) { return tk.TK_FOR; }
+    if raw_eq(p, l, "switch".ptr as i64, 6) { return tk.TK_SWITCH; }
+    if raw_eq(p, l, "case".ptr as i64, 4) { return tk.TK_CASE; }
+    if raw_eq(p, l, "default".ptr as i64, 7) { return tk.TK_DEFAULT; }
+    if raw_eq(p, l, "await".ptr as i64, 5) { return tk.TK_AWAIT; }
+    return tk.TK_IDENT;
+}
+
+// 获取源码中包含 ptr 的整行（去除前后空白与尾随 '{'）
+struct LineSlice {
+    ptr: i64,
+    len: i64,
+}
+
+fn extract_sig_line(src: i64, src_len: i64, tok_ptr: i64) -> LineSlice {
+    var s: i64 = tok_ptr - src;
+    while s > 0 && load_u8(src + s - 1) != 10 {
+        s = s - 1;
+    }
+    var e: i64 = tok_ptr - src;
+    while e < src_len && load_u8(src + e) != 10 && load_u8(src + e) != 13 {
+        e = e + 1;
+    }
+    while s < e && (load_u8(src + s) == 32 || load_u8(src + s) == 9) {
+        s = s + 1;
+    }
+    while e > s && (load_u8(src + e - 1) == 32 || load_u8(src + e - 1) == 9 || load_u8(src + e - 1) == '{') {
+        e = e - 1;
+    }
+    return LineSlice { ptr: src + s, len: e - s };
+}
+
+fn analyze_document(src: i64, len: i64) -> void {
+    g_tok_n = 0;
+    g_sym_n = 0;
+    g_diag_n = 0;
+
+    var i: i64 = 0;
+    var line: i64 = 0;
+    var col: i64 = 0;
+    var brk_top: i64 = 0;
+
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == 10 {
+            line = line + 1;
+            col = 0;
+            i = i + 1;
+            continue;
+        }
+        if c == 32 || c == 9 || c == 13 {
+            col = col + 1;
+            i = i + 1;
+            continue;
+        }
+        // Line comment //
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != 10 {
+                i = i + 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let c_line: i64 = line;
+            let c_col: i64 = col;
+            i = i + 2;
+            col = col + 2;
+            var closed_cmt: bool = false;
+            while i + 1 < len {
+                if load_u8(src + i) == '*' && load_u8(src + i + 1) == '/' {
+                    i = i + 2;
+                    col = col + 2;
+                    closed_cmt = true;
+                    break;
+                }
+                if load_u8(src + i) == 10 {
+                    line = line + 1;
+                    col = 0;
+                } else {
+                    col = col + 1;
+                }
+                i = i + 1;
+            }
+            if !closed_cmt {
+                push_diag(c_line, c_col, c_col + 2, 1, "Unterminated block comment");
+                break;
+            }
+            continue;
+        }
+        // String literal
+        if c == '"' {
+            let s_line: i64 = line;
+            let s_col: i64 = col;
+            let s_start: i64 = i + 1;
+            i = i + 1;
+            col = col + 1;
+            var closed_s: bool = false;
+            while i < len {
+                let cs: i64 = load_u8(src + i);
+                if cs == 10 { break; }
+                if cs == '\\' && i + 1 < len {
+                    i = i + 2;
+                    col = col + 2;
+                    continue;
+                }
+                if cs == '"' {
+                    push_tok(tk.TK_STRING, src + s_start, i - s_start, s_line, s_col);
+                    i = i + 1;
+                    col = col + 1;
+                    closed_s = true;
+                    break;
+                }
+                i = i + 1;
+                col = col + 1;
+            }
+            if !closed_s {
+                push_diag(s_line, s_col, col, 1, "Unterminated string literal");
+            }
+            continue;
+        }
+        // Char literal
+        if c == '\'' {
+            let ch_line: i64 = line;
+            let ch_col: i64 = col;
+            i = i + 1;
+            col = col + 1;
+            var closed_ch: bool = false;
+            while i < len && load_u8(src + i) != 10 {
+                if load_u8(src + i) == '\\' && i + 1 < len {
+                    i = i + 2;
+                    col = col + 2;
+                    continue;
+                }
+                if load_u8(src + i) == '\'' {
+                    push_tok(tk.TK_CHAR, src + ch_col, 1, ch_line, ch_col);
+                    i = i + 1;
+                    col = col + 1;
+                    closed_ch = true;
+                    break;
+                }
+                i = i + 1;
+                col = col + 1;
+            }
+            if !closed_ch {
+                push_diag(ch_line, ch_col, col, 1, "Unterminated character literal");
+            }
+            continue;
+        }
+        // Identifier / Keyword
+        if is_ident_start(c) {
+            let id_start: i64 = i;
+            let id_col: i64 = col;
+            while i < len && is_ident_char(load_u8(src + i)) {
+                i = i + 1;
+                col = col + 1;
+            }
+            let kw: i64 = classify_kw(src + id_start, i - id_start);
+            push_tok(kw, src + id_start, i - id_start, line, id_col);
+            continue;
+        }
+        // Number
+        if c >= '0' && c <= '9' {
+            let n_start: i64 = i;
+            let n_col: i64 = col;
+            while i < len && (is_ident_char(load_u8(src + i))) {
+                i = i + 1;
+                col = col + 1;
+            }
+            push_tok(tk.TK_INT, src + n_start, i - n_start, line, n_col);
+            continue;
+        }
+        // Bracket balance checks
+        if c == '{' || c == '(' || c == '[' {
+            var bk: i64 = tk.TK_LBRACE;
+            if c == '(' { bk = tk.TK_LPAREN; }
+            else if c == '[' { bk = tk.TK_LBRACKET; }
+            push_tok(bk, src + i, 1, line, col);
+            if brk_top < 512 {
+                arr_set(g_brk_kind, brk_top, c);
+                arr_set(g_brk_line, brk_top, line);
+                arr_set(g_brk_col, brk_top, col);
+                brk_top = brk_top + 1;
+            }
+            i = i + 1;
+            col = col + 1;
+            continue;
+        }
+        if c == '}' || c == ')' || c == ']' {
+            var rk: i64 = tk.TK_RBRACE;
+            var expected_open: i64 = '{';
+            if c == ')' { rk = tk.TK_RPAREN; expected_open = '('; }
+            else if c == ']' { rk = tk.TK_RBRACKET; expected_open = '['; }
+            push_tok(rk, src + i, 1, line, col);
+            if brk_top == 0 {
+                push_diag(line, col, col + 1, 1, "Unmatched closing delimiter");
+            } else {
+                let top_c: i64 = arr_get(g_brk_kind, brk_top - 1);
+                if top_c == expected_open {
+                    brk_top = brk_top - 1;
+                } else {
+                    push_diag(line, col, col + 1, 1, "Mismatched closing delimiter");
+                }
+            }
+            i = i + 1;
+            col = col + 1;
+            continue;
+        }
+        // Single-char punct (check multi-char '::' and '->' first)
+        if c == ':' && i + 1 < len && load_u8(src + i + 1) == ':' {
+            push_diag(line, col, col + 2, 1, "Mirelia uses JS-style dot '.' instead of '::'");
+            i = i + 2;
+            col = col + 2;
+            continue;
+        }
+        if c == '-' && i + 1 < len && load_u8(src + i + 1) == '>' {
+            push_tok(tk.TK_ARROW, src + i, 2, line, col);
+            i = i + 2;
+            col = col + 2;
+            continue;
+        }
+        var pk: i64 = tk.TK_PLUS;
+        if c == '.' { pk = tk.TK_DOT; }
+        else if c == ';' { pk = tk.TK_SEMI; }
+        else if c == ':' { pk = tk.TK_COLON; }
+        else if c == ',' { pk = tk.TK_COMMA; }
+        else if c == '=' { pk = tk.TK_EQ; }
+        push_tok(pk, src + i, 1, line, col);
+        i = i + 1;
+        col = col + 1;
+    }
+
+    // Report unclosed opening brackets
+    var bi: i64 = 0;
+    while bi < brk_top {
+        let bl: i64 = arr_get(g_brk_line, bi);
+        let bc: i64 = arr_get(g_brk_col, bi);
+        push_diag(bl, bc, bc + 1, 1, "Unclosed delimiter");
+        bi = bi + 1;
+    }
+
+    // Pass 2: Extract symbols (fn, struct, class, enum, const, var, let)
+    var brace_depth: i64 = 0;
+    var in_type_depth: i64 = -1;
+    var ti: i64 = 0;
+    while ti < g_tok_n {
+        let k: i64 = arr_get(g_tok_k, ti);
+        if k == tk.TK_LBRACE {
+            brace_depth = brace_depth + 1;
+            ti = ti + 1;
+            continue;
+        }
+        if k == tk.TK_RBRACE {
+            if brace_depth > 0 { brace_depth = brace_depth - 1; }
+            if in_type_depth >= 0 && brace_depth <= in_type_depth {
+                in_type_depth = -1;
+            }
+            ti = ti + 1;
+            continue;
+        }
+        if (k == tk.TK_STRUCT || k == tk.TK_CLASS || k == tk.TK_ENUM) && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
+            var skind: i64 = 23; // Struct
+            if k == tk.TK_CLASS { skind = 5; }
+            else if k == tk.TK_ENUM { skind = 10; }
+            let np: i64 = arr_get(g_tok_p, ti + 1);
+            let nl: i64 = arr_get(g_tok_l, ti + 1);
+            let sl: i64 = arr_get(g_tok_line, ti + 1);
+            let sc: i64 = arr_get(g_tok_col, ti + 1);
+            let sig: LineSlice = extract_sig_line(src, len, np);
+            push_sym(skind, np, nl, sl, sc, sig.ptr, sig.len);
+            in_type_depth = brace_depth;
+            ti = ti + 2;
+            continue;
+        }
+        if k == tk.TK_FN && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
+            var fkind: i64 = 12; // Function
+            if in_type_depth >= 0 && brace_depth == in_type_depth + 1 {
+                fkind = 6; // Method
+            }
+            let np2: i64 = arr_get(g_tok_p, ti + 1);
+            let nl2: i64 = arr_get(g_tok_l, ti + 1);
+            let sl2: i64 = arr_get(g_tok_line, ti + 1);
+            let sc2: i64 = arr_get(g_tok_col, ti + 1);
+            let sig2: LineSlice = extract_sig_line(src, len, np2);
+            push_sym(fkind, np2, nl2, sl2, sc2, sig2.ptr, sig2.len);
+            ti = ti + 2;
+            continue;
+        }
+        if (k == tk.TK_CONST || k == tk.TK_VAR || k == tk.TK_LET) && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
+            var vkind: i64 = 13; // Variable
+            if k == tk.TK_CONST { vkind = 14; }
+            let np3: i64 = arr_get(g_tok_p, ti + 1);
+            let nl3: i64 = arr_get(g_tok_l, ti + 1);
+            let sl3: i64 = arr_get(g_tok_line, ti + 1);
+            let sc3: i64 = arr_get(g_tok_col, ti + 1);
+            let sig3: LineSlice = extract_sig_line(src, len, np3);
+            push_sym(vkind, np3, nl3, sl3, sc3, sig3.ptr, sig3.len);
+            ti = ti + 2;
+            continue;
+        }
+        ti = ti + 1;
+    }
+}
+
+fn find_token_at(line: i64, col: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_tok_n {
+        let tl: i64 = arr_get(g_tok_line, i);
+        if tl == line {
+            let tc: i64 = arr_get(g_tok_col, i);
+            let tlen: i64 = arr_get(g_tok_l, i);
+            if col >= tc && col <= tc + tlen {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_sym_by_name(ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_sym_n {
+        let np: i64 = arr_get(g_sym_np, i);
+        let nl: i64 = arr_get(g_sym_nl, i);
+        if nl == len && raw_eq(np, nl, ptr, len) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// =============================================================================
+// 5. LSP 响应构建器
+// =============================================================================
+
+fn publish_diagnostics(out: File, uri_p: i64, uri_l: i64) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    sb = sb_append_json_str(sb, uri_p, uri_l);
+    sb.append(",\"diagnostics\":[");
+    var i: i64 = 0;
+    while i < g_diag_n {
+        if i > 0 { sb.append_byte(','); }
+        let dl: i64 = arr_get(g_diag_line, i);
+        let dc: i64 = arr_get(g_diag_col, i);
+        let dec: i64 = arr_get(g_diag_end_col, i);
+        let sev: i64 = arr_get(g_diag_sev, i);
+        let mp: i64 = arr_get(g_diag_mp, i);
+        let ml: i64 = arr_get(g_diag_ml, i);
+        sb.append("{\"range\":{\"start\":{\"line\":");
+        sb.append_i64(dl);
+        sb.append(",\"character\":");
+        sb.append_i64(dc);
+        sb.append("},\"end\":{\"line\":");
+        sb.append_i64(dl);
+        sb.append(",\"character\":");
+        sb.append_i64(dec);
+        sb.append("}},\"severity\":");
+        sb.append_i64(sev);
+        sb.append(",\"source\":\"mireliac\",\"message\":");
+        sb = sb_append_json_str(sb, mp, ml);
+        sb.append_byte('}');
+        i = i + 1;
+    }
+    sb.append("]}}");
+    lsp_send_sb(out, sb);
+    sb.destroy();
+}
+
+fn send_initialize_resp(out: File, id_p: i64, id_l: i64) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.append_raw(id_p, id_l);
+    sb.append(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"\\\"\"]}},\"serverInfo\":{\"name\":\"mireliac-lsp\",\"version\":\"0.1.0\"}}}");
+    lsp_send_sb(out, sb);
+    sb.destroy();
+}
+
+fn send_null_resp(out: File, id_p: i64, id_l: i64) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.append_raw(id_p, id_l);
+    sb.append(",\"result\":null}");
+    lsp_send_sb(out, sb);
+    sb.destroy();
+}
+
+fn send_document_symbols(out: File, id_p: i64, id_l: i64) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.append_raw(id_p, id_l);
+    sb.append(",\"result\":[");
+    var i: i64 = 0;
+    var first: bool = true;
+    while i < g_sym_n {
+        let sk: i64 = arr_get(g_sym_kind, i);
+        // Only include top-level/member symbols (skip local let/var inside functions? Include all named decls except duplicate)
+        if sk == 13 {
+            i = i + 1;
+            continue;
+        }
+        if !first { sb.append_byte(','); }
+        first = false;
+        let np: i64 = arr_get(g_sym_np, i);
+        let nl: i64 = arr_get(g_sym_nl, i);
+        let sl: i64 = arr_get(g_sym_line, i);
+        let sc: i64 = arr_get(g_sym_col, i);
+        sb.append("{\"name\":");
+        sb = sb_append_json_str(sb, np, nl);
+        sb.append(",\"kind\":");
+        sb.append_i64(sk);
+        sb.append(",\"range\":{\"start\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":0},\"end\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":");
+        sb.append_i64(sc + nl);
+        sb.append("}},\"selectionRange\":{\"start\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":");
+        sb.append_i64(sc);
+        sb.append("},\"end\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":");
+        sb.append_i64(sc + nl);
+        sb.append("}}}");
+        i = i + 1;
+    }
+    sb.append("]}");
+    lsp_send_sb(out, sb);
+    sb.destroy();
+}
+
+fn keyword_hover_doc(p: i64, l: i64) -> []u8 {
+    if raw_eq(p, l, "fn".ptr as i64, 2) { return "Mirelia function declaration: `fn name(arg: i64) -> (T, Error) { ... }`"; }
+    if raw_eq(p, l, "naked".ptr as i64, 5) { return "Naked function with zero compiler-generated prologue/epilogue (for `_start` and context switches)."; }
+    if raw_eq(p, l, "asm".ptr as i64, 3) { return "First-class inline assembly block: `asm [volatile] { \"...\" : out(\"reg\") x : in(\"reg\") y : clobber(...) }`"; }
+    if raw_eq(p, l, "export".ptr as i64, 6) { return "Exports a symbol from this `.mirs` module (or sets ABI symbol via `export(link_name = \"...\")`)."; }
+    if raw_eq(p, l, "import".ptr as i64, 6) { return "Imports symbols from another module (`\"std/...\"`, `\"target/...\"`, or relative `\"./...\"`)."; }
+    if raw_eq(p, l, "struct".ptr as i64, 6) { return "Value-type structure with fields, static methods, and instance methods accessed via dot `.`."; }
+    if raw_eq(p, l, "class".ptr as i64, 5) { return "Object abstraction with fields, `static fn`, and `self` methods accessed via JS-style dot `.`."; }
+    if raw_eq(p, l, "enum".ptr as i64, 4) { return "Enumeration type accessed with dot notation (`EnumName.Variant`)."; }
+    if raw_eq(p, l, "await".ptr as i64, 5) { return "Suspends current coroutine until a `Promise` settles and yields `(i64, Error)`."; }
+    if raw_eq(p, l, "i64".ptr as i64, 3) { return "64-bit signed integer primitive (`i64`)."; }
+    if raw_eq(p, l, "u8".ptr as i64, 2) { return "8-bit unsigned byte primitive (`u8`)."; }
+    if raw_eq(p, l, "bool".ptr as i64, 4) { return "Boolean primitive (`true` / `false`)."; }
+    if raw_eq(p, l, "void".ptr as i64, 4) { return "Unit return type (returns no value)."; }
+    if raw_eq(p, l, "never".ptr as i64, 5) { return "Diverging return type for functions that never return (e.g., `rt.exit`, `rt.panic`)."; }
+    return "";
+}
+
+fn send_hover(out: File, id_p: i64, id_l: i64, line: i64, col: i64) -> void {
+    let ti: i64 = find_token_at(line, col);
+    if ti < 0 {
+        send_null_resp(out, id_p, id_l);
+        return;
+    }
+    let tp: i64 = arr_get(g_tok_p, ti);
+    let tl: i64 = arr_get(g_tok_l, ti);
+
+    // 1. Declared symbol in current document
+    let si: i64 = find_sym_by_name(tp, tl);
+    if si >= 0 {
+        let sig_p: i64 = arr_get(g_sym_sig_p, si);
+        let sig_l: i64 = arr_get(g_sym_sig_l, si);
+        var md: StringBuilder = StringBuilder.create();
+        md.append("```mirelia\n");
+        md.append_raw(sig_p, sig_l);
+        md.append("\n```");
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+        sb.append_raw(id_p, id_l);
+        sb.append(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":");
+        sb = sb_append_json_str(sb, md.buf, md.len);
+        sb.append("}}}");
+        lsp_send_sb(out, sb);
+        sb.destroy();
+        md.destroy();
+        return;
+    }
+
+    // 2. Keyword / primitive type doc
+    let doc: []u8 = keyword_hover_doc(tp, tl);
+    if (doc.len as i64) > 0 {
+        var sb2: StringBuilder = StringBuilder.create();
+        sb2.append("{\"jsonrpc\":\"2.0\",\"id\":");
+        sb2.append_raw(id_p, id_l);
+        sb2.append(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":");
+        sb2 = sb_append_json_lit(sb2, doc);
+        sb2.append("}}}");
+        lsp_send_sb(out, sb2);
+        sb2.destroy();
+        return;
+    }
+
+    send_null_resp(out, id_p, id_l);
+}
+
+fn send_definition(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, line: i64, col: i64) -> void {
+    let ti: i64 = find_token_at(line, col);
+    if ti < 0 {
+        send_null_resp(out, id_p, id_l);
+        return;
+    }
+    let tp: i64 = arr_get(g_tok_p, ti);
+    let tl: i64 = arr_get(g_tok_l, ti);
+    let si: i64 = find_sym_by_name(tp, tl);
+    if si >= 0 {
+        let sl: i64 = arr_get(g_sym_line, si);
+        let sc: i64 = arr_get(g_sym_col, si);
+        let nl: i64 = arr_get(g_sym_nl, si);
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+        sb.append_raw(id_p, id_l);
+        sb.append(",\"result\":{\"uri\":");
+        sb = sb_append_json_str(sb, uri_p, uri_l);
+        sb.append(",\"range\":{\"start\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":");
+        sb.append_i64(sc);
+        sb.append("},\"end\":{\"line\":");
+        sb.append_i64(sl);
+        sb.append(",\"character\":");
+        sb.append_i64(sc + nl);
+        sb.append("}}}}");
+        lsp_send_sb(out, sb);
+        sb.destroy();
+        return;
+    }
+    send_null_resp(out, id_p, id_l);
+}
+
+fn append_comp_item(sb: StringBuilder, first_flag: i64, label: []u8, kind: i64, detail: []u8) -> StringBuilder {
+    if first_flag == 0 { sb.append_byte(','); }
+    sb.append("{\"label\":");
+    sb = sb_append_json_lit(sb, label);
+    sb.append(",\"kind\":");
+    sb.append_i64(kind);
+    sb.append(",\"detail\":");
+    sb = sb_append_json_lit(sb, detail);
+    sb.append_byte('}');
+    return sb;
+}
+
+fn append_comp_raw(sb: StringBuilder, first_flag: i64, lp: i64, ll: i64, kind: i64) -> StringBuilder {
+    if first_flag == 0 { sb.append_byte(','); }
+    sb.append("{\"label\":");
+    sb = sb_append_json_str(sb, lp, ll);
+    sb.append(",\"kind\":");
+    sb.append_i64(kind);
+    sb.append_byte('}');
+    return sb;
+}
+
+fn send_completion(out: File, id_p: i64, id_l: i64, line: i64, col: i64) -> void {
+    // Detect context: after '.' or inside import string
+    var after_dot: bool = false;
+    var in_import_str: bool = false;
+    var i: i64 = 0;
+    while i < g_tok_n {
+        let tl: i64 = arr_get(g_tok_line, i);
+        let tc: i64 = arr_get(g_tok_col, i);
+        let tknd: i64 = arr_get(g_tok_k, i);
+        if tl == line && tknd == tk.TK_DOT && tc + 1 == col {
+            after_dot = true;
+        }
+        if tl == line && tknd == tk.TK_FROM && tc < col {
+            in_import_str = true;
+        }
+        i = i + 1;
+    }
+
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.append_raw(id_p, id_l);
+    sb.append(",\"result\":[");
+
+    if in_import_str {
+        sb = append_comp_item(sb, 1, "std/rt", 9, "Runtime entry & exit/panic");
+        sb = append_comp_item(sb, 0, "std/io", 9, "File class & stdout/stderr");
+        sb = append_comp_item(sb, 0, "std/fs", 9, "Fs file I/O (T, Error)");
+        sb = append_comp_item(sb, 0, "std/mem", 9, "Arena, HeapAllocator & pages");
+        sb = append_comp_item(sb, 0, "std/str", 9, "StringBuilder & string utils");
+        sb = append_comp_item(sb, 0, "std/vec", 9, "Dynamic array Vec");
+        sb = append_comp_item(sb, 0, "std/map", 9, "String hash map StrMap");
+        sb = append_comp_item(sb, 0, "std/err", 9, "Go-style Error struct");
+        sb = append_comp_item(sb, 0, "std/env", 9, "CLI Args class");
+        sb = append_comp_item(sb, 0, "std/time", 9, "Time & Instant");
+        sb = append_comp_item(sb, 0, "std/json", 9, "JsonWriter & JsonParser");
+        sb = append_comp_item(sb, 0, "std/net", 9, "TCP & UDP sockets");
+        sb = append_comp_item(sb, 0, "std/http", 9, "HTTP/1.1 Server & Client");
+        sb = append_comp_item(sb, 0, "std/async", 9, "Promise & EventLoop");
+        sb = append_comp_item(sb, 0, "std/cpu", 9, "CPU inline-asm primitives");
+        sb = append_comp_item(sb, 0, "target/pal_mem", 9, "Target PAL page memory");
+        sb = append_comp_item(sb, 0, "target/pal_fs", 9, "Target PAL file I/O");
+        sb = append_comp_item(sb, 0, "target/pal_net", 9, "Target PAL sockets");
+    } else if after_dot {
+        // Common stdlib & document methods
+        sb = append_comp_item(sb, 1, "stdout", 2, "File.stdout() -> File");
+        sb = append_comp_item(sb, 0, "stderr", 2, "File.stderr() -> File");
+        sb = append_comp_item(sb, 0, "write", 2, "fn write(self, msg: []u8) -> i64");
+        sb = append_comp_item(sb, 0, "writeln", 2, "fn writeln(self, msg: []u8) -> i64");
+        sb = append_comp_item(sb, 0, "write_i64", 2, "fn write_i64(self, v: i64) -> i64");
+        sb = append_comp_item(sb, 0, "create", 2, "static fn create(...)");
+        sb = append_comp_item(sb, 0, "destroy", 2, "fn destroy(self) -> void");
+        sb = append_comp_item(sb, 0, "ok", 2, "Error.ok() -> Error");
+        sb = append_comp_item(sb, 0, "is_ok", 2, "fn is_ok(self) -> bool");
+        sb = append_comp_item(sb, 0, "is_err", 2, "fn is_err(self) -> bool");
+        sb = append_comp_item(sb, 0, "push", 2, "fn push(self, val: i64) -> void");
+        sb = append_comp_item(sb, 0, "get", 2, "fn get(self, idx: i64) -> i64");
+        sb = append_comp_item(sb, 0, "append", 2, "fn append(self, s: []u8) -> void");
+        sb = append_comp_item(sb, 0, "ptr", 5, "slice data pointer");
+        sb = append_comp_item(sb, 0, "len", 5, "slice/collection length");
+        var si: i64 = 0;
+        while si < g_sym_n {
+            if arr_get(g_sym_kind, si) == 6 {
+                sb = append_comp_raw(sb, 0, arr_get(g_sym_np, si), arr_get(g_sym_nl, si), 2);
+            }
+            si = si + 1;
+        }
+    } else {
+        // Keywords & primitives
+        sb = append_comp_item(sb, 1, "fn", 14, "function declaration");
+        sb = append_comp_item(sb, 0, "export", 14, "export symbol");
+        sb = append_comp_item(sb, 0, "import", 14, "import module");
+        sb = append_comp_item(sb, 0, "struct", 14, "struct declaration");
+        sb = append_comp_item(sb, 0, "class", 14, "class declaration");
+        sb = append_comp_item(sb, 0, "enum", 14, "enum declaration");
+        sb = append_comp_item(sb, 0, "let", 14, "immutable binding");
+        sb = append_comp_item(sb, 0, "var", 14, "mutable binding");
+        sb = append_comp_item(sb, 0, "const", 14, "compile-time constant");
+        sb = append_comp_item(sb, 0, "return", 14, "return statement");
+        sb = append_comp_item(sb, 0, "if", 14, "conditional branch");
+        sb = append_comp_item(sb, 0, "else", 14, "else branch");
+        sb = append_comp_item(sb, 0, "while", 14, "while loop");
+        sb = append_comp_item(sb, 0, "for", 14, "for i in a..b loop");
+        sb = append_comp_item(sb, 0, "switch", 14, "switch statement");
+        sb = append_comp_item(sb, 0, "asm", 14, "inline assembly block");
+        sb = append_comp_item(sb, 0, "naked", 14, "naked function");
+        sb = append_comp_item(sb, 0, "await", 14, "await Promise");
+        sb = append_comp_item(sb, 0, "i64", 25, "64-bit integer");
+        sb = append_comp_item(sb, 0, "u8", 25, "8-bit unsigned byte");
+        sb = append_comp_item(sb, 0, "bool", 25, "boolean");
+        sb = append_comp_item(sb, 0, "void", 25, "void type");
+        // Document symbols
+        var sj: i64 = 0;
+        while sj < g_sym_n {
+            let sk2: i64 = arr_get(g_sym_kind, sj);
+            var ck: i64 = 6; // Variable
+            if sk2 == 12 { ck = 3; } // Function
+            else if sk2 == 6 { ck = 2; } // Method
+            else if sk2 == 23 { ck = 22; } // Struct
+            else if sk2 == 5 { ck = 7; } // Class
+            else if sk2 == 10 { ck = 13; } // Enum
+            else if sk2 == 14 { ck = 21; } // Constant
+            sb = append_comp_raw(sb, 0, arr_get(g_sym_np, sj), arr_get(g_sym_nl, sj), ck);
+            sj = sj + 1;
+        }
+    }
+
+    sb.append("]}");
+    lsp_send_sb(out, sb);
+    sb.destroy();
+}
+
+// =============================================================================
+// 6. LSP 主事件循环入口 (`mireliac lsp`)
+// =============================================================================
+
+export fn run_lsp(std_p: i64, std_l: i64, tdir_p: i64, tdir_l: i64, tname_p: i64, tname_l: i64) -> i64 {
+    g_lsp_std_ptr = std_p;
+    g_lsp_std_len = std_l;
+    g_lsp_tgt_dir_ptr = tdir_p;
+    g_lsp_tgt_dir_len = tdir_l;
+    g_lsp_tgt_name_ptr = tname_p;
+    g_lsp_tgt_name_len = tname_l;
+
+    lsp_init_buffers();
+
+    let inp: File = File.stdin();
+    let out: File = File.stdout();
+    let one_buf: i64 = alloc_pages(PAGE_SIZE);
+    var shutdown_req: i64 = 0;
+
+    while true {
+        let msg: LspMsg = lsp_read_message(inp, one_buf);
+        if msg.buf == 0 || msg.len <= 0 {
+            break;
+        }
+
+        let mpos: i64 = json_find_val_in(msg.buf, 0, msg.len, "method");
+        var method_sb: StringBuilder = json_read_string_at(msg.buf, msg.len, mpos);
+        var id_sb: StringBuilder = json_extract_raw_id(msg.buf, msg.len);
+
+        if raw_eq(method_sb.buf, method_sb.len, "initialize".ptr as i64, 10) {
+            send_initialize_resp(out, id_sb.buf, id_sb.len);
+        } else if raw_eq(method_sb.buf, method_sb.len, "shutdown".ptr as i64, 8) {
+            shutdown_req = 1;
+            send_null_resp(out, id_sb.buf, id_sb.len);
+        } else if raw_eq(method_sb.buf, method_sb.len, "exit".ptr as i64, 4) {
+            id_sb.destroy();
+            method_sb.destroy();
+            free_pages(msg.buf, msg.cap);
+            break;
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/didOpen".ptr as i64, 20) ||
+                  raw_eq(method_sb.buf, method_sb.len, "textDocument/didChange".ptr as i64, 22) {
+            let upos: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_sb: StringBuilder = json_read_string_at(msg.buf, msg.len, upos);
+            let tpos: i64 = json_find_val_in(msg.buf, 0, msg.len, "text");
+            var txt_sb: StringBuilder = json_read_string_at(msg.buf, msg.len, tpos);
+
+            if uri_sb.len > 0 {
+                doc_set(uri_sb.buf, uri_sb.len, txt_sb.buf, txt_sb.len);
+                analyze_document(txt_sb.buf, txt_sb.len);
+                publish_diagnostics(out, uri_sb.buf, uri_sb.len);
+            }
+            txt_sb.destroy();
+            uri_sb.destroy();
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/didClose".ptr as i64, 21) {
+            let upos_c: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_c: StringBuilder = json_read_string_at(msg.buf, msg.len, upos_c);
+            if uri_c.len > 0 {
+                g_diag_n = 0;
+                publish_diagnostics(out, uri_c.buf, uri_c.len);
+            }
+            uri_c.destroy();
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/documentSymbol".ptr as i64, 27) {
+            let upos_ds: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_ds: StringBuilder = json_read_string_at(msg.buf, msg.len, upos_ds);
+            let did: i64 = doc_find(uri_ds.buf, uri_ds.len);
+            if did >= 0 {
+                analyze_document(arr_get(g_doc_txt_ptr, did), arr_get(g_doc_txt_len, did));
+            } else {
+                g_sym_n = 0;
+            }
+            send_document_symbols(out, id_sb.buf, id_sb.len);
+            uri_ds.destroy();
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/hover".ptr as i64, 18) {
+            let upos_h: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_h: StringBuilder = json_read_string_at(msg.buf, msg.len, upos_h);
+            let ppos_h: i64 = json_find_val_in(msg.buf, 0, msg.len, "position");
+            var hline: i64 = 0;
+            var hcol: i64 = 0;
+            if ppos_h >= 0 {
+                let lpos_h: i64 = json_find_val_in(msg.buf, ppos_h, msg.len, "line");
+                let cpos_h: i64 = json_find_val_in(msg.buf, ppos_h, msg.len, "character");
+                hline = json_read_int_at(msg.buf, msg.len, lpos_h);
+                hcol = json_read_int_at(msg.buf, msg.len, cpos_h);
+            }
+            let did_h: i64 = doc_find(uri_h.buf, uri_h.len);
+            if did_h >= 0 {
+                analyze_document(arr_get(g_doc_txt_ptr, did_h), arr_get(g_doc_txt_len, did_h));
+                send_hover(out, id_sb.buf, id_sb.len, hline, hcol);
+            } else {
+                send_null_resp(out, id_sb.buf, id_sb.len);
+            }
+            uri_h.destroy();
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/definition".ptr as i64, 23) {
+            let upos_d: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_d: StringBuilder = json_read_string_at(msg.buf, msg.len, upos_d);
+            let ppos_d: i64 = json_find_val_in(msg.buf, 0, msg.len, "position");
+            var dline: i64 = 0;
+            var dcol: i64 = 0;
+            if ppos_d >= 0 {
+                let lpos_d: i64 = json_find_val_in(msg.buf, ppos_d, msg.len, "line");
+                let cpos_d: i64 = json_find_val_in(msg.buf, ppos_d, msg.len, "character");
+                dline = json_read_int_at(msg.buf, msg.len, lpos_d);
+                dcol = json_read_int_at(msg.buf, msg.len, cpos_d);
+            }
+            let did_d: i64 = doc_find(uri_d.buf, uri_d.len);
+            if did_d >= 0 {
+                analyze_document(arr_get(g_doc_txt_ptr, did_d), arr_get(g_doc_txt_len, did_d));
+                send_definition(out, id_sb.buf, id_sb.len, uri_d.buf, uri_d.len, dline, dcol);
+            } else {
+                send_null_resp(out, id_sb.buf, id_sb.len);
+            }
+            uri_d.destroy();
+        } else if raw_eq(method_sb.buf, method_sb.len, "textDocument/completion".ptr as i64, 23) {
+            let upos_cp: i64 = json_find_val_in(msg.buf, 0, msg.len, "uri");
+            var uri_cp: StringBuilder = json_read_string_at(msg.buf, msg.len, upos_cp);
+            let ppos_cp: i64 = json_find_val_in(msg.buf, 0, msg.len, "position");
+            var cpline: i64 = 0;
+            var cpcol: i64 = 0;
+            if ppos_cp >= 0 {
+                let lpos_cp: i64 = json_find_val_in(msg.buf, ppos_cp, msg.len, "line");
+                let cpos_cp: i64 = json_find_val_in(msg.buf, ppos_cp, msg.len, "character");
+                cpline = json_read_int_at(msg.buf, msg.len, lpos_cp);
+                cpcol = json_read_int_at(msg.buf, msg.len, cpos_cp);
+            }
+            let did_cp: i64 = doc_find(uri_cp.buf, uri_cp.len);
+            if did_cp >= 0 {
+                analyze_document(arr_get(g_doc_txt_ptr, did_cp), arr_get(g_doc_txt_len, did_cp));
+            } else {
+                g_tok_n = 0;
+                g_sym_n = 0;
+            }
+            send_completion(out, id_sb.buf, id_sb.len, cpline, cpcol);
+            uri_cp.destroy();
+        } else if id_sb.len > 0 {
+            // Any other request with an id -> reply null cleanly
+            send_null_resp(out, id_sb.buf, id_sb.len);
+        }
+
+        id_sb.destroy();
+        method_sb.destroy();
+        free_pages(msg.buf, msg.cap);
+    }
+
+    free_pages(one_buf, PAGE_SIZE);
+    if shutdown_req == 1 { return 0; }
+    return 1;
+}
