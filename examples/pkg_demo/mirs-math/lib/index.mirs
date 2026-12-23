@@ -1,0 +1,30 @@
+// examples/pkg_demo/mirs-math/lib/index.mirs
+// 自定义包入口文件 (由 mirelia.json 的 "entry": "lib/index.mirs" 指定)
+
+/**
+ * 计算整数的立方。
+ * @param {i64} x 输入整数
+ * @returns x * x * x
+ */
+export fn cube(x: i64) -> i64 {
+    return x * x * x;
+}
+
+/**
+ * 计算最大公约数 (欧几里得算法)。
+ * @param {i64} a 第一个整数
+ * @param {i64} b 第二个整数
+ * @returns gcd(a, b)
+ */
+export fn gcd(a: i64, b: i64) -> i64 {
+    var x: i64 = a;
+    var y: i64 = b;
+    if x < 0 { x = -x; }
+    if y < 0 { y = -y; }
+    while y != 0 {
+        let t: i64 = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}

@@ -215,15 +215,21 @@ fn find_obj_key(buf: i64, obj_s: i64, obj_e: i64, key: []u8) -> i64 {
 export fn cache_root_dir() -> StringBuilder {
     var sb: StringBuilder = StringBuilder.create();
     let custom: i64 = Env.get_cstr("MIRELIA_CACHE");
-    if custom != 0 && cstr_len(custom) > 0 {
-        sb.append_raw(custom, cstr_len(custom));
-        return sb;
+    if custom != 0 {
+        let clen: i64 = cstr_len(custom);
+        if clen > 0 {
+            sb.append_raw(custom, clen);
+            return sb;
+        }
     }
     let home: i64 = Env.get_cstr("HOME");
-    if home != 0 && cstr_len(home) > 0 {
-        sb.append_raw(home, cstr_len(home));
-        sb.append("/.mirelia/pkg/mod");
-        return sb;
+    if home != 0 {
+        let hlen: i64 = cstr_len(home);
+        if hlen > 0 {
+            sb.append_raw(home, hlen);
+            sb.append("/.mirelia/pkg/mod");
+            return sb;
+        }
     }
     sb.append("/tmp/.mirelia/pkg/mod");
     return sb;

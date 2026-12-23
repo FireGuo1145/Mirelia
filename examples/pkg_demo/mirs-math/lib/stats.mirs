@@ -1,0 +1,32 @@
+// examples/pkg_demo/mirs-math/lib/stats.mirs
+// 自定义包根目录下的子模块 (由 "root": "lib" 映射为 "github.com/FireGuo1145/mirs-math/stats")
+
+/**
+ * 简单累加统计器类。
+ */
+export class RunningAvg {
+    sum: i64,
+    count: i64,
+
+    static fn create() -> RunningAvg {
+        return RunningAvg { sum: 0, count: 0 };
+    }
+
+    /**
+     * 追加一个样本值。
+     * @param {i64} v 样本值
+     */
+    fn push(self, v: i64) -> void {
+        self.sum += v;
+        self.count += 1;
+    }
+
+    /**
+     * 返回当前整数均值（无样本时返回 0）。
+     * @returns 整数平均值
+     */
+    fn mean(self) -> i64 {
+        if self.count == 0 { return 0; }
+        return self.sum / self.count;
+    }
+}

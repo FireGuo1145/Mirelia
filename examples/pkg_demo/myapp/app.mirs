@@ -1,0 +1,24 @@
+// examples/pkg_demo/myapp/app.mirs
+// Mirelia 包管理器示例应用：导入自定义 entry 与自定义 root 子模块
+
+import * as rt from "std/rt";
+import { Log } from "std/log";
+import { Test } from "std/test";
+import { cube, gcd } from "github.com/FireGuo1145/mirs-math";
+import { RunningAvg } from "github.com/FireGuo1145/mirs-math/stats";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    Log.info("Running Mirelia Package Manager Demo");
+
+    Test.eq(cube(4), 64, "root entry import: cube(4) == 64");
+    Test.eq(gcd(48, 18), 6, "root entry import: gcd(48, 18) == 6");
+
+    var avg: RunningAvg = RunningAvg.create();
+    avg.push(10);
+    avg.push(20);
+    avg.push(30);
+    Test.eq(avg.mean(), 20, "submodule import: RunningAvg.mean() == 20");
+
+    return Test.summary();
+}

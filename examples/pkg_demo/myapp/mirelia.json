@@ -1,0 +1,10 @@
+{
+  "name": "github.com/FireGuo1145/pkg-demo-app",
+  "version": "0.1.0",
+  "entry": "app.mirs",
+  "root": ".",
+  "dependencies": {},
+  "replace": {
+    "github.com/FireGuo1145/mirs-math": "../mirs-math"
+  }
+}

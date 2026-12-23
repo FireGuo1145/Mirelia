@@ -1,0 +1,7 @@
+{
+  "name": "github.com/FireGuo1145/mirs-math",
+  "version": "0.1.0",
+  "entry": "lib/index.mirs",
+  "root": "lib",
+  "dependencies": {}
+}
