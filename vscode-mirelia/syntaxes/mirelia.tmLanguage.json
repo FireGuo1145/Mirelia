@@ -17,6 +17,25 @@
     "comments": {
       "patterns": [
         {
+          "name": "comment.block.documentation.mirelia",
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "patterns": [
+            {
+              "name": "storage.type.class.jsdoc.mirelia",
+              "match": "@(param|returns|return|deprecated|example|see|note|author|since|throws)\\b"
+            },
+            {
+              "name": "entity.name.type.instance.jsdoc.mirelia",
+              "match": "\\{[^}]+\\}"
+            }
+          ]
+        },
+        {
+          "name": "comment.line.documentation.mirelia",
+          "match": "///.*$"
+        },
+        {
           "name": "comment.line.double-slash.mirelia",
           "match": "//.*$"
         },
