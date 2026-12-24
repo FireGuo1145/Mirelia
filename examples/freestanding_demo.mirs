@@ -1,0 +1,32 @@
+// examples/freestanding_demo.mirs
+// 零 OS / 零 libc 裸机 Freestanding 示例
+// 支持: x86_64-unknown-none / aarch64-unknown-none / riscv64-unknown-none
+
+import * as rt from "std/rt";
+import { gcd, lcm, isqrt } from "std/math";
+import { fnv1a_64 } from "std/hash";
+import { Vec } from "std/vec";
+
+export(link_name = "kernel_compute")
+fn kernel_compute(n: i64) -> i64 {
+    var v: Vec = Vec.create(16);
+    var i: i64 = 1;
+    while i <= n {
+        v.push(i * i);
+        i = i + 1;
+    }
+    var sum: i64 = 0;
+    i = 0;
+    while i < v.len {
+        sum = sum + v.get(i);
+        i = i + 1;
+    }
+    let h: i64 = fnv1a_64("Mirelia-baremetal");
+    return sum + gcd(48, 18) + lcm(6, 8) + isqrt(144) + (h & 255);
+}
+
+export(link_name = "_start")
+fn _start() -> never {
+    let _res: i64 = kernel_compute(10);
+    rt.exit(0);
+}

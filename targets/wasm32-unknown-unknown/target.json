@@ -1,0 +1,14 @@
+{
+  "name": "wasm32-unknown-unknown",
+  "arch": "wasm32",
+  "os": "unknown",
+  "abi": "wasm",
+  "llvm_triple": "wasm32-unknown-unknown",
+  "obj_format": "wasm",
+  "linker": "wasm-ld",
+  "entry": "",
+  "pointer_width": 32,
+  "page_size": 65536,
+  "freestanding": true,
+  "syscall_mechanism": "none"
+}

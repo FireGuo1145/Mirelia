@@ -1,0 +1,24 @@
+// targets/aarch64-unknown-none/rt.mirs
+// Freestanding AArch64 裸机运行时 (零 OS、零 libc、零系统调用)
+
+export fn argc() -> i64 { return 0; }
+export fn argv() -> i64 { return 0; }
+export fn host_target() -> []u8 { return "aarch64-unknown-none"; }
+export fn is_windows() -> bool { return false; }
+export fn getenv_cstr(name_ptr: i64, name_len: i64) -> i64 { return 0; }
+
+export fn halt() -> never {
+    while true {
+        asm volatile {
+            "wfi"
+        }
+    }
+}
+
+export fn exit(code: i64) -> never {
+    halt();
+}
+
+export fn panic(msg: []u8) -> never {
+    halt();
+}

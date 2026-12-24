@@ -1,0 +1,15 @@
+{
+  "name": "riscv64-unknown-none",
+  "arch": "riscv64",
+  "os": "none",
+  "abi": "lp64",
+  "llvm_triple": "riscv64-unknown-none-elf",
+  "mattr": "+m,+a,+c",
+  "obj_format": "elf64",
+  "linker": "ld.lld",
+  "entry": "_start",
+  "pointer_width": 64,
+  "page_size": 4096,
+  "freestanding": true,
+  "syscall_mechanism": "none"
+}

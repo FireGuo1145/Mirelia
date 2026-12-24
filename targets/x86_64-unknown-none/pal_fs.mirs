@@ -1,0 +1,14 @@
+// targets/x86_64-unknown-none/pal_fs.mirs
+// Freestanding x86_64 文件/流占位原语 (无 OS，零系统调用)
+
+export fn pal_stdin() -> i64 { return 0; }
+export fn pal_stdout() -> i64 { return 1; }
+export fn pal_stderr() -> i64 { return 2; }
+export fn pal_open_read(path_cstr: i64) -> i64 { return -1; }
+export fn pal_open_write(path_cstr: i64) -> i64 { return -1; }
+export fn pal_file_size(fd: i64) -> i64 { return -1; }
+export fn pal_read(fd: i64, buf: i64, len: i64) -> i64 { return -1; }
+export fn pal_write(fd: i64, buf: i64, len: i64) -> i64 { return len; }
+export fn pal_close(fd: i64) -> i64 { return 0; }
+export fn pal_exists(path_cstr: i64) -> bool { return false; }
+export fn pal_remove(path_cstr: i64) -> i64 { return -1; }

@@ -1,0 +1,174 @@
+// targets/x86_64-linux/fpu.mirs
+// IEEE-754 双精度浮点 (f64) 硬件 SSE2 内联汇编原语 (x86_64)
+
+export fn f64_from_i64(x: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "cvtsi2sd xmm0, rdi"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") x
+        : clobber("xmm0")
+    }
+    return ret;
+}
+
+export fn f64_to_i64(bits: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "cvttsd2si rax, xmm0"
+        : out("rax") ret
+        : in("rdi") bits
+        : clobber("xmm0")
+    }
+    return ret;
+}
+
+export fn f64_add(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "addsd xmm0, xmm1"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1")
+    }
+    return ret;
+}
+
+export fn f64_sub(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "subsd xmm0, xmm1"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1")
+    }
+    return ret;
+}
+
+export fn f64_mul(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "mulsd xmm0, xmm1"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1")
+    }
+    return ret;
+}
+
+export fn f64_div(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "divsd xmm0, xmm1"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1")
+    }
+    return ret;
+}
+
+export fn f64_sqrt(a: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "sqrtsd xmm0, xmm0"
+        "movq rax, xmm0"
+        : out("rax") ret
+        : in("rdi") a
+        : clobber("xmm0")
+    }
+    return ret;
+}
+
+export fn f64_neg(a: i64) -> i64 {
+    return a ^ (-9223372036854775807 - 1);
+}
+
+export fn f64_lt(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "ucomisd xmm0, xmm1"
+        "setb al"
+        "movzx rax, al"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_le(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "ucomisd xmm0, xmm1"
+        "setbe al"
+        "movzx rax, al"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_gt(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "ucomisd xmm0, xmm1"
+        "seta al"
+        "movzx rax, al"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_ge(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "ucomisd xmm0, xmm1"
+        "setae al"
+        "movzx rax, al"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_eq(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "movq xmm0, rdi"
+        "movq xmm1, rsi"
+        "ucomisd xmm0, xmm1"
+        "sete al"
+        "movzx rax, al"
+        : out("rax") ret
+        : in("rdi") a, in("rsi") b
+        : clobber("xmm0", "xmm1", "cc")
+    }
+    return ret != 0;
+}

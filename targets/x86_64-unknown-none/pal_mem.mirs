@@ -1,0 +1,30 @@
+// targets/x86_64-unknown-none/pal_mem.mirs
+// Freestanding x86_64 裸机页分配器 (无 OS 静态/可配置 Bump Allocator)
+
+export const PAGE_SIZE: i64 = 4096;
+
+var g_heap_base: i64 = 0x00200000; // 默认 2MB 物理/线性地址，内核可通过 pal_mem_init 覆写
+var g_heap_end: i64 = 0x00400000;  // 默认 2MB 堆大小
+var g_heap_cur: i64 = 0x00200000;
+
+export fn pal_mem_init(base: i64, size: i64) -> void {
+    g_heap_base = (base + 15) & (-16);
+    g_heap_end = base + size;
+    g_heap_cur = g_heap_base;
+}
+
+export fn pal_alloc_pages(bytes: i64) -> i64 {
+    var sz: i64 = bytes;
+    if sz <= 0 { sz = PAGE_SIZE; }
+    let aligned: i64 = ((sz + 15) / 16) * 16;
+    if g_heap_cur + aligned > g_heap_end {
+        return 0;
+    }
+    let ptr: i64 = g_heap_cur;
+    g_heap_cur = g_heap_cur + aligned;
+    return ptr;
+}
+
+export fn pal_free_pages(ptr: i64, bytes: i64) -> void {
+    // Freestanding bump allocator: no-op free
+}

@@ -1,0 +1,54 @@
+// targets/wasm32-unknown-unknown/cpu.mirs
+// WebAssembly 32-bit 线性内存读写原语 (零内联汇编，纯 LLVM 指针解引用)
+
+export fn nop() -> void {}
+export fn memory_barrier() -> void {}
+
+export fn load_u64(addr: i64) -> i64 {
+    return *addr;
+}
+
+export fn store_u64(addr: i64, val: i64) -> void {
+    *addr = val;
+}
+
+export fn load_u8(addr: i64) -> i64 {
+    let base: i64 = addr & (-8);
+    let shift: i64 = (addr & 7) * 8;
+    let word: i64 = *base;
+    return (word >> shift) & 255;
+}
+
+export fn store_u8(addr: i64, byte_val: i64) -> void {
+    let base: i64 = addr & (-8);
+    let shift: i64 = (addr & 7) * 8;
+    let mask: i64 = 255 << shift;
+    let old_word: i64 = *base;
+    let new_word: i64 = (old_word & (~mask)) | ((byte_val & 255) << shift);
+    *base = new_word;
+}
+
+export fn clz64(x: i64) -> i64 {
+    if x == 0 { return 64; }
+    var n: i64 = 0;
+    var v: i64 = x;
+    while (v & (1 << 63)) == 0 {
+        n = n + 1;
+        v = v << 1;
+    }
+    return n;
+}
+
+export fn bitrev64(x: i64) -> i64 {
+    var res: i64 = 0;
+    var i: i64 = 0;
+    while i < 64 {
+        res = (res << 1) | ((x >> i) & 1);
+        i = i + 1;
+    }
+    return res;
+}
+
+export fn call_i64_1(fn_addr: i64, a0: i64) -> i64 { return 0; }
+export fn call_i64_2(fn_addr: i64, a0: i64, a1: i64) -> i64 { return 0; }
+export fn call_i64_3(fn_addr: i64, a0: i64, a1: i64, a2: i64) -> i64 { return 0; }

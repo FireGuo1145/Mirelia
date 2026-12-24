@@ -1,0 +1,14 @@
+{
+  "name": "aarch64-unknown-none",
+  "arch": "aarch64",
+  "os": "none",
+  "abi": "aapcs64",
+  "llvm_triple": "aarch64-unknown-none",
+  "obj_format": "elf64",
+  "linker": "ld.lld",
+  "entry": "_start",
+  "pointer_width": 64,
+  "page_size": 4096,
+  "freestanding": true,
+  "syscall_mechanism": "none"
+}

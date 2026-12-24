@@ -1,0 +1,16 @@
+// targets/wasm32-unknown-unknown/rt.mirs
+// WebAssembly 32-bit Freestanding 运行时 (零 WASI、零 libc)
+
+export fn argc() -> i64 { return 0; }
+export fn argv() -> i64 { return 0; }
+export fn host_target() -> []u8 { return "wasm32-unknown-unknown"; }
+export fn is_windows() -> bool { return false; }
+export fn getenv_cstr(name_ptr: i64, name_len: i64) -> i64 { return 0; }
+
+export fn exit(code: i64) -> never {
+    while true {}
+}
+
+export fn panic(msg: []u8) -> never {
+    while true {}
+}

@@ -1,0 +1,54 @@
+// examples/wasm_demo.mirs
+// WebAssembly (wasm32-unknown-unknown) Freestanding 示例
+// 零 WASI、零 libc，导出函数可直接被浏览器 / Node.js WebAssembly.instantiate 调用
+
+import { gcd, lcm, isqrt } from "std/math";
+import { fnv1a_64 } from "std/hash";
+import { Vec } from "std/vec";
+
+export(link_name = "wasm_add")
+fn wasm_add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+export(link_name = "wasm_fib")
+fn wasm_fib(n: i64) -> i64 {
+    if n <= 1 { return n; }
+    var a: i64 = 0;
+    var b: i64 = 1;
+    var i: i64 = 2;
+    while i <= n {
+        let t: i64 = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return b;
+}
+
+export(link_name = "wasm_math")
+fn wasm_math() -> i64 {
+    return gcd(48, 18) * 1000 + lcm(6, 8) * 10 + isqrt(81);
+}
+
+export(link_name = "wasm_vec_sum")
+fn wasm_vec_sum(n: i64) -> i64 {
+    var v: Vec = Vec.create(16);
+    var i: i64 = 1;
+    while i <= n {
+        v.push(i * 2);
+        i = i + 1;
+    }
+    var total: i64 = 0;
+    i = 0;
+    while i < v.len {
+        total = total + v.get(i);
+        i = i + 1;
+    }
+    return total;
+}
+
+export(link_name = "wasm_hash")
+fn wasm_hash() -> i64 {
+    return fnv1a_64("Mirelia");
+}

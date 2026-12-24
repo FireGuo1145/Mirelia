@@ -211,8 +211,21 @@ var g_targets_dir_len: i64 = 0;
 var g_target_name_ptr: i64 = 0;
 var g_target_name_len: i64 = 0;
 var g_backend_llvm: i64 = 0;
-// 0=aarch64-macos, 1=x86_64-linux, 2=aarch64-linux, 3=x86_64-windows, 4=aarch64-windows
+// 0=aarch64-macos, 1=x86_64-linux, 2=aarch64-linux, 3=x86_64-windows, 4=aarch64-windows, 5=custom/unknown (target.json)
 var g_target_id: i64 = 0;
+var g_tgt_triple_ptr: i64 = 0;
+var g_tgt_triple_len: i64 = 0;
+var g_tgt_linker_ptr: i64 = 0;
+var g_tgt_linker_len: i64 = 0;
+var g_tgt_entry_ptr: i64 = 0;
+var g_tgt_entry_len: i64 = 0;
+var g_tgt_mattr_ptr: i64 = 0;
+var g_tgt_mattr_len: i64 = 0;
+var g_tgt_is_x86: i64 = 0;
+var g_tgt_ptr_width: i64 = 64;
+var g_tgt_freestanding: i64 = 0;
+var g_custom_tdir_ptr: i64 = 0;
+var g_custom_tdir_len: i64 = 0;
 
 // LLVM IR 后端状态
 var g_ll_tmp: i64 = 0;
@@ -808,9 +821,13 @@ fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_l
     var sb: StringBuilder = StringBuilder.create();
     // Check if starts with "target/" -> targets/<target_name>/...
     if raw_len >= 7 && raw_eq(raw_ptr, 7, "target/".ptr as i64, 7) {
-        sb.append_raw(g_targets_dir_ptr, g_targets_dir_len);
-        sb.append_byte('/');
-        sb.append_raw(g_target_name_ptr, g_target_name_len);
+        if g_custom_tdir_ptr != 0 && g_custom_tdir_len > 0 {
+            sb.append_raw(g_custom_tdir_ptr, g_custom_tdir_len);
+        } else {
+            sb.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+            sb.append_byte('/');
+            sb.append_raw(g_target_name_ptr, g_target_name_len);
+        }
         sb.append_byte('/');
         sb.append_raw(raw_ptr + 7, raw_len - 7);
     } else if raw_len >= 4 && load_u8(raw_ptr) == 's' && load_u8(raw_ptr + 1) == 't' && load_u8(raw_ptr + 2) == 'd' && load_u8(raw_ptr + 3) == '/' {
@@ -4220,7 +4237,7 @@ fn ll_gen_asm_stmt() -> void {
         res_t = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(res_t); emit_s(" = call i64 asm sideeffect ");
     }
-    if g_target_id == 1 || g_target_id == 3 { emit_s("inteldialect "); }
+    if g_target_id == 1 || g_target_id == 3 || g_tgt_is_x86 == 1 { emit_s("inteldialect "); }
     emit_ch('"');
 
     var k: i64 = 0;
@@ -4736,6 +4753,10 @@ fn gen_all_llvm() -> void {
         emit_line("target triple = \"x86_64-pc-windows-msvc\"");
     } else if g_target_id == 4 {
         emit_line("target triple = \"aarch64-pc-windows-msvc\"");
+    } else if g_target_id == 5 && g_tgt_triple_ptr != 0 && g_tgt_triple_len > 0 {
+        emit_s("target triple = \"");
+        emit_raw(g_tgt_triple_ptr, g_tgt_triple_len);
+        emit_line("\"");
     } else {
         emit_line("target triple = \"arm64-apple-darwin\"");
     }
@@ -4804,7 +4825,7 @@ fn gen_all_llvm() -> void {
             emit_line("() #1 {");
             emit_line("entry:");
             emit_s("  call void asm sideeffect ");
-            if g_target_id == 1 || g_target_id == 3 { emit_s("inteldialect "); }
+            if g_target_id == 1 || g_target_id == 3 || g_tgt_is_x86 == 1 { emit_s("inteldialect "); }
             emit_ch('"');
             expect(tk.TK_LBRACE);
             var first_i: i64 = 1;
@@ -5954,6 +5975,113 @@ fn make_cstr(s: []u8) -> i64 {
     return alloc_str_copy(s.ptr as i64, s.len as i64);
 }
 
+fn json_extract_str(buf: i64, blen: i64, key: []u8) -> i64 {
+    let kptr: i64 = key.ptr as i64;
+    let klen: i64 = key.len as i64;
+    var i: i64 = 0;
+    while i + klen + 4 < blen {
+        if load_u8(buf + i) == '"' && raw_eq(buf + i + 1, klen, kptr, klen) && load_u8(buf + i + 1 + klen) == '"' {
+            var j: i64 = i + klen + 2;
+            while j < blen && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t' || load_u8(buf + j) == '\n' || load_u8(buf + j) == '\r') { j += 1; }
+            if j < blen && load_u8(buf + j) == ':' {
+                j += 1;
+                while j < blen && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t' || load_u8(buf + j) == '\n' || load_u8(buf + j) == '\r') { j += 1; }
+                if j < blen && load_u8(buf + j) == '"' {
+                    j += 1;
+                    let vs: i64 = j;
+                    while j < blen && load_u8(buf + j) != '"' { j += 1; }
+                    return alloc_str_copy(buf + vs, j - vs);
+                }
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn json_has_token(buf: i64, blen: i64, key: []u8, val: []u8) -> bool {
+    let kptr: i64 = key.ptr as i64;
+    let klen: i64 = key.len as i64;
+    let vptr: i64 = val.ptr as i64;
+    let vlen: i64 = val.len as i64;
+    var i: i64 = 0;
+    while i + klen + 3 < blen {
+        if load_u8(buf + i) == '"' && raw_eq(buf + i + 1, klen, kptr, klen) && load_u8(buf + i + 1 + klen) == '"' {
+            var j: i64 = i + klen + 2;
+            while j < blen && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t') { j += 1; }
+            if j < blen && load_u8(buf + j) == ':' {
+                j += 1;
+                while j < blen && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t') { j += 1; }
+                if j + vlen <= blen && raw_eq(buf + j, vlen, vptr, vlen) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn load_target_json(json_cstr: i64) -> bool {
+    let (rr, rerr): (ReadResult, Error) = Fs.read_all_cstr(json_cstr);
+    if rerr.is_err() { return false; }
+    let buf: i64 = rr.buf;
+    let blen: i64 = rr.len;
+
+    let tr: i64 = json_extract_str(buf, blen, "llvm_triple");
+    if tr != 0 {
+        g_tgt_triple_ptr = tr;
+        g_tgt_triple_len = cstr_len(tr);
+    }
+    let arch: i64 = json_extract_str(buf, blen, "arch");
+    if arch != 0 && raw_eq(arch, cstr_len(arch), "x86_64".ptr as i64, 6) {
+        g_tgt_is_x86 = 1;
+    } else {
+        g_tgt_is_x86 = 0;
+    }
+    let lnk: i64 = json_extract_str(buf, blen, "linker");
+    if lnk != 0 {
+        g_tgt_linker_ptr = lnk;
+        g_tgt_linker_len = cstr_len(lnk);
+    } else if g_tgt_triple_ptr != 0 && g_tgt_triple_len >= 4 && raw_eq(g_tgt_triple_ptr, 4, "wasm".ptr as i64, 4) {
+        let wl: []u8 = "wasm-ld";
+        g_tgt_linker_ptr = wl.ptr as i64;
+        g_tgt_linker_len = wl.len as i64;
+    } else {
+        let dl: []u8 = "ld.lld";
+        g_tgt_linker_ptr = dl.ptr as i64;
+        g_tgt_linker_len = dl.len as i64;
+    }
+    let ent: i64 = json_extract_str(buf, blen, "entry");
+    if ent != 0 {
+        g_tgt_entry_ptr = ent;
+        g_tgt_entry_len = cstr_len(ent);
+    } else {
+        g_tgt_entry_ptr = 0;
+        g_tgt_entry_len = 0;
+    }
+    let ma: i64 = json_extract_str(buf, blen, "mattr");
+    if ma != 0 {
+        g_tgt_mattr_ptr = ma;
+        g_tgt_mattr_len = cstr_len(ma);
+    } else {
+        g_tgt_mattr_ptr = 0;
+        g_tgt_mattr_len = 0;
+    }
+    if json_has_token(buf, blen, "pointer_width", "32") {
+        g_tgt_ptr_width = 32;
+    } else {
+        g_tgt_ptr_width = 64;
+    }
+    if json_has_token(buf, blen, "freestanding", "true") {
+        g_tgt_freestanding = 1;
+    } else {
+        g_tgt_freestanding = 0;
+    }
+    rr.destroy();
+    return true;
+}
+
 fn target_manifest_exists(t_ptr: i64, t_len: i64) -> bool {
     var sb: StringBuilder = StringBuilder.create();
     sb.append_raw(g_targets_dir_ptr, g_targets_dir_len);
@@ -6069,6 +6197,10 @@ fn handle_target_subcmd(args: Args) -> i64 {
         if target_manifest_exists("aarch64-linux".ptr as i64, 13) { out.writeln("  - aarch64-linux (installed)"); }
         if target_manifest_exists("x86_64-windows".ptr as i64, 14) { out.writeln("  - x86_64-windows (installed)"); }
         if target_manifest_exists("aarch64-windows".ptr as i64, 15) { out.writeln("  - aarch64-windows (installed)"); }
+        if target_manifest_exists("x86_64-unknown-none".ptr as i64, 19) { out.writeln("  - x86_64-unknown-none (installed, freestanding)"); }
+        if target_manifest_exists("aarch64-unknown-none".ptr as i64, 20) { out.writeln("  - aarch64-unknown-none (installed, freestanding)"); }
+        if target_manifest_exists("riscv64-unknown-none".ptr as i64, 20) { out.writeln("  - riscv64-unknown-none (installed, freestanding)"); }
+        if target_manifest_exists("wasm32-unknown-unknown".ptr as i64, 22) { out.writeln("  - wasm32-unknown-unknown (installed, freestanding)"); }
         return 0;
     }
     if args.eq(2, "check") && args.count() >= 4 {
@@ -6192,7 +6324,9 @@ fn main() -> i64 {
     var input_cstr: i64 = 0;
     var output_cstr: i64 = 0;
     var build_cstr: i64 = 0;
+    var linker_script_cstr: i64 = 0;
     var emit_obj: i64 = 0;
+    var no_entry: i64 = 0;
     var opt_flag: i64 = make_cstr("-O2");
     var extra_links: Vec = Vec.create(16);
 
@@ -6204,10 +6338,21 @@ fn main() -> i64 {
         } else if args.eq(i, "--emit-obj") {
             emit_obj = 1;
             i = i + 1;
+        } else if args.eq(i, "--no-entry") {
+            no_entry = 1;
+            i = i + 1;
+        } else if (args.eq(i, "-T") || args.eq(i, "--linker-script")) && i + 1 < args.count() {
+            linker_script_cstr = args.get_cstr(i + 1);
+            i = i + 2;
         } else if args.eq(i, "--target") && i + 1 < args.count() {
             g_target_name_ptr = args.get_cstr(i + 1);
             g_target_name_len = args.get_len(i + 1);
-            if args.eq(i + 1, "x86_64-linux") {
+            g_custom_tdir_ptr = 0;
+            g_custom_tdir_len = 0;
+            g_tgt_is_x86 = 0;
+            if args.eq(i + 1, "aarch64-macos") {
+                g_target_id = 0;
+            } else if args.eq(i + 1, "x86_64-linux") {
                 g_target_id = 1;
             } else if args.eq(i + 1, "aarch64-linux") {
                 g_target_id = 2;
@@ -6219,7 +6364,43 @@ fn main() -> i64 {
                 g_target_id = 4;
                 g_backend_llvm = 1;
             } else {
-                g_target_id = 0;
+                // Data-driven custom / unknown target via target.json
+                g_target_id = 5;
+                g_backend_llvm = 1;
+                g_tgt_triple_ptr = g_target_name_ptr;
+                g_tgt_triple_len = g_target_name_len;
+                var loaded: bool = false;
+                if g_target_name_len > 5 && raw_eq(g_target_name_ptr + g_target_name_len - 5, 5, ".json".ptr as i64, 5) {
+                    loaded = load_target_json(g_target_name_ptr);
+                    if loaded {
+                        let dlen: i64 = dir_len_of(g_target_name_ptr, g_target_name_len);
+                        if dlen > 0 {
+                            g_custom_tdir_ptr = g_target_name_ptr;
+                            g_custom_tdir_len = dlen;
+                        } else {
+                            let dot: []u8 = ".";
+                            g_custom_tdir_ptr = dot.ptr as i64;
+                            g_custom_tdir_len = 1;
+                        }
+                    }
+                } else {
+                    var jsb: StringBuilder = StringBuilder.create();
+                    jsb.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+                    jsb.append_byte('/');
+                    jsb.append_raw(g_target_name_ptr, g_target_name_len);
+                    jsb.append("/target.json");
+                    loaded = load_target_json(jsb.to_cstr());
+                    jsb.destroy();
+                }
+                if !loaded {
+                    // Fallback: treat --target value directly as LLVM triple
+                    let dl: []u8 = "ld.lld";
+                    g_tgt_linker_ptr = dl.ptr as i64;
+                    g_tgt_linker_len = dl.len as i64;
+                    if g_tgt_triple_len >= 6 && raw_eq(g_tgt_triple_ptr, 6, "x86_64".ptr as i64, 6) {
+                        g_tgt_is_x86 = 1;
+                    }
+                }
             }
             i = i + 2;
         } else if args.eq(i, "--targets-dir") && i + 1 < args.count() {
@@ -6533,6 +6714,130 @@ fn main() -> i64 {
             out.write_raw(build_cstr, cstr_len(build_cstr));
             out.write(" ("); out.write_raw(g_target_name_ptr, g_target_name_len);
             out.write(" via "); out.write_raw(lld_link_p, cstr_len(lld_link_p)); out.writeln(")");
+        } else if g_target_id == 5 {
+            // Data-driven custom / unknown / freestanding target (llc + ld.lld / wasm-ld / obj-only)
+            var mtr_sb: StringBuilder = StringBuilder.create();
+            mtr_sb.append("-mtriple=");
+            mtr_sb.append_raw(g_tgt_triple_ptr, g_tgt_triple_len);
+            let mtriple_cstr: i64 = alloc_str_copy(mtr_sb.to_cstr(), mtr_sb.len);
+            mtr_sb.destroy();
+
+            var obj_cstr: i64 = build_cstr;
+            let obj_only: bool = emit_obj == 1 || (g_tgt_linker_len == 4 && raw_eq(g_tgt_linker_ptr, 4, "none".ptr as i64, 4));
+            if !obj_only {
+                var osb: StringBuilder = StringBuilder.create();
+                osb.append_raw(output_cstr, out_len_chk);
+                osb.append(".o");
+                obj_cstr = alloc_str_copy(osb.to_cstr(), osb.len);
+                osb.destroy();
+            }
+
+            let llc_p: i64 = resolve_tool(exe_argv0, "llc");
+            if llc_p == 0 {
+                err.writeln("[mireliac-mirs] Missing llc for custom/unknown target compilation");
+                return 1;
+            }
+            var lla: Vec = Vec.create(16);
+            lla.push(llc_p);
+            lla.push(mtriple_cstr);
+            if g_tgt_mattr_ptr != 0 && g_tgt_mattr_len > 0 {
+                var ma_sb: StringBuilder = StringBuilder.create();
+                ma_sb.append("-mattr=");
+                ma_sb.append_raw(g_tgt_mattr_ptr, g_tgt_mattr_len);
+                lla.push(alloc_str_copy(ma_sb.to_cstr(), ma_sb.len));
+                ma_sb.destroy();
+            }
+            lla.push(opt_flag);
+            lla.push(make_cstr("-filetype=obj"));
+            lla.push(output_cstr);
+            lla.push(make_cstr("-o"));
+            lla.push(obj_cstr);
+            lla.push(0);
+            let (lrc0, lerr0): (i64, Error) = Process.run_argv(llc_p, lla.data);
+            lla.destroy();
+            if lerr0.is_err() || lrc0 != 0 {
+                err.writeln("[mireliac-mirs] llc compilation failed for custom/unknown target");
+                return 1;
+            }
+
+            if obj_only {
+                out.write("[mireliac-mirs] Built object -> ");
+                out.write_raw(obj_cstr, cstr_len(obj_cstr));
+                out.write(" ("); out.write_raw(g_tgt_triple_ptr, g_tgt_triple_len); out.writeln(")");
+            } else if g_tgt_linker_len == 7 && raw_eq(g_tgt_linker_ptr, 7, "wasm-ld".ptr as i64, 7) {
+                let wld_p: i64 = resolve_tool(exe_argv0, "wasm-ld");
+                if wld_p == 0 {
+                    err.writeln("[mireliac-mirs] Missing wasm-ld for WebAssembly linking");
+                    return 1;
+                }
+                var wa: Vec = Vec.create(32);
+                wa.push(wld_p);
+                if no_entry == 1 || g_tgt_entry_ptr == 0 || g_tgt_entry_len == 0 {
+                    wa.push(make_cstr("--no-entry"));
+                } else {
+                    wa.push(make_cstr("--entry"));
+                    wa.push(g_tgt_entry_ptr);
+                }
+                wa.push(make_cstr("--export-all"));
+                wa.push(make_cstr("--allow-undefined"));
+                wa.push(make_cstr("--initial-memory=1048576"));
+                wa.push(obj_cstr);
+                var li: i64 = 0;
+                while li < extra_links.len {
+                    wa.push(extra_links.get(li));
+                    li = li + 1;
+                }
+                wa.push(make_cstr("-o"));
+                wa.push(build_cstr);
+                wa.push(0);
+                let (wrc, werr): (i64, Error) = Process.run_argv(wld_p, wa.data);
+                wa.destroy();
+                if werr.is_err() || wrc != 0 {
+                    err.writeln("[mireliac-mirs] wasm-ld linking failed");
+                    return 1;
+                }
+                out.write("[mireliac-mirs] Built WebAssembly module -> ");
+                out.write_raw(build_cstr, cstr_len(build_cstr));
+                out.write(" ("); out.write_raw(g_tgt_triple_ptr, g_tgt_triple_len);
+                out.write(" via "); out.write_raw(wld_p, cstr_len(wld_p)); out.writeln(")");
+            } else {
+                let ld_p: i64 = resolve_tool(exe_argv0, "ld.lld");
+                if ld_p == 0 {
+                    err.writeln("[mireliac-mirs] Missing ld.lld for freestanding linking");
+                    return 1;
+                }
+                var la: Vec = Vec.create(32);
+                la.push(ld_p);
+                la.push(make_cstr("-static"));
+                la.push(make_cstr("--gc-sections"));
+                if no_entry == 0 && g_tgt_entry_ptr != 0 && g_tgt_entry_len > 0 {
+                    la.push(make_cstr("-e"));
+                    la.push(g_tgt_entry_ptr);
+                }
+                if linker_script_cstr != 0 {
+                    la.push(make_cstr("-T"));
+                    la.push(linker_script_cstr);
+                }
+                la.push(obj_cstr);
+                var li: i64 = 0;
+                while li < extra_links.len {
+                    la.push(extra_links.get(li));
+                    li = li + 1;
+                }
+                la.push(make_cstr("-o"));
+                la.push(build_cstr);
+                la.push(0);
+                let (lrc, lerr): (i64, Error) = Process.run_argv(ld_p, la.data);
+                la.destroy();
+                if lerr.is_err() || lrc != 0 {
+                    err.writeln("[mireliac-mirs] ld.lld freestanding linking failed");
+                    return 1;
+                }
+                out.write("[mireliac-mirs] Built freestanding image -> ");
+                out.write_raw(build_cstr, cstr_len(build_cstr));
+                out.write(" ("); out.write_raw(g_tgt_triple_ptr, g_tgt_triple_len);
+                out.write(" via "); out.write_raw(ld_p, cstr_len(ld_p)); out.writeln(")");
+            }
         } else {
             // aarch64-macos build (prefer Apple /usr/bin/clang for macOS SDK -lSystem, fallback to bundled/PATH clang)
             var clang_path: i64 = make_cstr("/usr/bin/clang");

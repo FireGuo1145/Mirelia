@@ -1,0 +1,28 @@
+// targets/wasm32-unknown-unknown/pal_mem.mirs
+// WebAssembly 32-bit 线性内存 Bump Allocator (默认 128KB..1MB 堆区，配合 wasm-ld --initial-memory=1048576)
+
+export const PAGE_SIZE: i64 = 65536;
+
+var g_heap_base: i64 = 131072; // 128KB (避开 WASM 默认 64KB 栈与 .data/.rodata)
+var g_heap_end: i64 = 1048576; // 1MB
+var g_heap_cur: i64 = 131072;
+
+export fn pal_mem_init(base: i64, size: i64) -> void {
+    g_heap_base = (base + 15) & (-16);
+    g_heap_end = base + size;
+    g_heap_cur = g_heap_base;
+}
+
+export fn pal_alloc_pages(bytes: i64) -> i64 {
+    var sz: i64 = bytes;
+    if sz <= 0 { sz = 4096; }
+    let aligned: i64 = ((sz + 15) / 16) * 16;
+    if g_heap_cur + aligned > g_heap_end {
+        return 0;
+    }
+    let ptr: i64 = g_heap_cur;
+    g_heap_cur = g_heap_cur + aligned;
+    return ptr;
+}
+
+export fn pal_free_pages(ptr: i64, bytes: i64) -> void {}
