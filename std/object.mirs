@@ -1,0 +1,865 @@
+// std/object.mirs
+// 静态类型安全的 JS 风格动态对象与数组（JsObject / JsArray / JsValue）
+// 特性：保留插入顺序、任意深度嵌套、点路径访问 (a.b.c)、Object.assign、完整 JSON 双向互转（零 libc）
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, Str, make_slice, raw_eq } from "std/str";
+import { Error, ERR_INVALID } from "std/err";
+
+export const VAL_NULL: i64 = 0;
+export const VAL_BOOL: i64 = 1;
+export const VAL_INT: i64 = 2;
+export const VAL_STR: i64 = 3;
+export const VAL_ARRAY: i64 = 4;
+export const VAL_OBJECT: i64 = 5;
+
+export struct JsValue {
+    kind: i64,
+    data: i64,
+    aux: i64,
+
+    static fn null_val() -> JsValue {
+        return JsValue { kind: VAL_NULL, data: 0, aux: 0 };
+    }
+
+    static fn from_bool(b: bool) -> JsValue {
+        var v: i64 = 0;
+        if b { v = 1; }
+        return JsValue { kind: VAL_BOOL, data: v, aux: 0 };
+    }
+
+    static fn from_i64(n: i64) -> JsValue {
+        return JsValue { kind: VAL_INT, data: n, aux: 0 };
+    }
+
+    static fn from_str(s: []u8) -> JsValue {
+        return JsValue { kind: VAL_STR, data: s.ptr as i64, aux: s.len as i64 };
+    }
+
+    fn is_null(self) -> bool { return self.kind == VAL_NULL; }
+    fn is_bool(self) -> bool { return self.kind == VAL_BOOL; }
+    fn is_i64(self) -> bool { return self.kind == VAL_INT; }
+    fn is_str(self) -> bool { return self.kind == VAL_STR; }
+    fn is_array(self) -> bool { return self.kind == VAL_ARRAY; }
+    fn is_object(self) -> bool { return self.kind == VAL_OBJECT; }
+
+    fn as_bool(self) -> (bool, bool) {
+        if self.kind != VAL_BOOL { return (false, false); }
+        return (self.data != 0, true);
+    }
+
+    fn as_i64(self) -> (i64, bool) {
+        if self.kind != VAL_INT { return (0, false); }
+        return (self.data, true);
+    }
+
+    fn as_str(self) -> ([]u8, bool) {
+        if self.kind != VAL_STR { return ("", false); }
+        return (make_slice(self.data, self.aux), true);
+    }
+
+    fn type_name(self) -> []u8 {
+        if self.kind == VAL_NULL { return "null"; }
+        if self.kind == VAL_BOOL { return "boolean"; }
+        if self.kind == VAL_INT { return "number"; }
+        if self.kind == VAL_STR { return "string"; }
+        if self.kind == VAL_ARRAY { return "array"; }
+        if self.kind == VAL_OBJECT { return "object"; }
+        return "undefined";
+    }
+}
+
+// =============================================================================
+// 内部字符串存储辅助（基于偏移量，扩容不失效）
+// =============================================================================
+
+fn sbuf_append(hdr: i64, ptr: i64, slen: i64) -> i64 {
+    var sbuf: i64 = load_u64(hdr + 32);
+    let cur_len: i64 = load_u64(hdr + 40);
+    var cap: i64 = load_u64(hdr + 48);
+    if cur_len + slen + 1 > cap {
+        var new_cap: i64 = cap * 2;
+        if new_cap < PAGE_SIZE { new_cap = PAGE_SIZE; }
+        while new_cap < cur_len + slen + 1 { new_cap = new_cap * 2; }
+        let alloc_sz: i64 = ((new_cap + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let nb: i64 = alloc_pages(alloc_sz);
+        if cur_len > 0 { memcpy(nb, sbuf, cur_len); }
+        if sbuf != 0 && cap > 0 { free_pages(sbuf, cap); }
+        sbuf = nb;
+        cap = alloc_sz;
+        store_u64(hdr + 32, sbuf);
+        store_u64(hdr + 48, cap);
+    }
+    if slen > 0 {
+        memcpy(sbuf + cur_len, ptr, slen);
+    }
+    store_u8(sbuf + cur_len + slen, 0);
+    store_u64(hdr + 40, cur_len + slen + 1);
+    return cur_len;
+}
+
+fn json_append_escaped(mut sb: StringBuilder, ptr: i64, slen: i64) -> void {
+    sb.append_byte('"');
+    var i: i64 = 0;
+    while i < slen {
+        let c: i64 = load_u8(ptr + i);
+        if c == '"' { sb.append("\\\""); }
+        else if c == '\\' { sb.append("\\\\"); }
+        else if c == '\n' { sb.append("\\n"); }
+        else if c == '\r' { sb.append("\\r"); }
+        else if c == '\t' { sb.append("\\t"); }
+        else { sb.append_byte(c); }
+        i += 1;
+    }
+    sb.append_byte('"');
+}
+
+// =============================================================================
+// 内部句柄级 JSON 序列化与递归释放（支持任意深度 JsObject <-> JsArray 互嵌）
+// =============================================================================
+
+fn arr_destroy_hdr(hdr: i64) -> void {
+    if hdr == 0 { return; }
+    let items: i64 = load_u64(hdr + 0);
+    let ilen: i64 = load_u64(hdr + 8);
+    let ibytes: i64 = load_u64(hdr + 24);
+    var i: i64 = 0;
+    while i < ilen {
+        let base: i64 = items + i * 24;
+        let kind: i64 = load_u64(base + 0);
+        let data: i64 = load_u64(base + 8);
+        if kind == VAL_OBJECT { obj_destroy_hdr(data); }
+        else if kind == VAL_ARRAY { arr_destroy_hdr(data); }
+        i += 1;
+    }
+    if items != 0 && ibytes > 0 { free_pages(items, ibytes); }
+    let sbuf: i64 = load_u64(hdr + 32);
+    let scap: i64 = load_u64(hdr + 48);
+    if sbuf != 0 && scap > 0 { free_pages(sbuf, scap); }
+    free_pages(hdr, PAGE_SIZE);
+}
+
+fn obj_destroy_hdr(hdr: i64) -> void {
+    if hdr == 0 { return; }
+    let entries: i64 = load_u64(hdr + 0);
+    let elen: i64 = load_u64(hdr + 8);
+    let ebytes: i64 = load_u64(hdr + 24);
+    var i: i64 = 0;
+    while i < elen {
+        let base: i64 = entries + i * 48;
+        let kind: i64 = load_u64(base + 24);
+        let data: i64 = load_u64(base + 32);
+        if kind == VAL_OBJECT { obj_destroy_hdr(data); }
+        else if kind == VAL_ARRAY { arr_destroy_hdr(data); }
+        i += 1;
+    }
+    if entries != 0 && ebytes > 0 { free_pages(entries, ebytes); }
+    let sbuf: i64 = load_u64(hdr + 32);
+    let scap: i64 = load_u64(hdr + 48);
+    if sbuf != 0 && scap > 0 { free_pages(sbuf, scap); }
+    free_pages(hdr, PAGE_SIZE);
+}
+
+fn arr_write_json_hdr(hdr: i64, mut sb: StringBuilder) -> void {
+    sb.append_byte('[');
+    let items: i64 = load_u64(hdr + 0);
+    let ilen: i64 = load_u64(hdr + 8);
+    let sbuf: i64 = load_u64(hdr + 32);
+    var i: i64 = 0;
+    while i < ilen {
+        if i > 0 { sb.append_byte(','); }
+        let base: i64 = items + i * 24;
+        let kind: i64 = load_u64(base + 0);
+        let data: i64 = load_u64(base + 8);
+        let aux: i64 = load_u64(base + 16);
+        if kind == VAL_NULL { sb.append("null"); }
+        else if kind == VAL_BOOL {
+            if data != 0 { sb.append("true"); } else { sb.append("false"); }
+        }
+        else if kind == VAL_INT { sb.append_i64(data); }
+        else if kind == VAL_STR { json_append_escaped(sb, sbuf + data, aux); }
+        else if kind == VAL_ARRAY { arr_write_json_hdr(data, sb); }
+        else if kind == VAL_OBJECT { obj_write_json_hdr(data, sb); }
+        i += 1;
+    }
+    sb.append_byte(']');
+}
+
+fn obj_write_json_hdr(hdr: i64, mut sb: StringBuilder) -> void {
+    sb.append_byte('{');
+    let entries: i64 = load_u64(hdr + 0);
+    let elen: i64 = load_u64(hdr + 8);
+    let sbuf: i64 = load_u64(hdr + 32);
+    var i: i64 = 0;
+    while i < elen {
+        if i > 0 { sb.append_byte(','); }
+        let base: i64 = entries + i * 48;
+        let koff: i64 = load_u64(base + 8);
+        let klen: i64 = load_u64(base + 16);
+        let kind: i64 = load_u64(base + 24);
+        let data: i64 = load_u64(base + 32);
+        let aux: i64 = load_u64(base + 40);
+        json_append_escaped(sb, sbuf + koff, klen);
+        sb.append_byte(':');
+        if kind == VAL_NULL { sb.append("null"); }
+        else if kind == VAL_BOOL {
+            if data != 0 { sb.append("true"); } else { sb.append("false"); }
+        }
+        else if kind == VAL_INT { sb.append_i64(data); }
+        else if kind == VAL_STR { json_append_escaped(sb, sbuf + data, aux); }
+        else if kind == VAL_ARRAY { arr_write_json_hdr(data, sb); }
+        else if kind == VAL_OBJECT { obj_write_json_hdr(data, sb); }
+        i += 1;
+    }
+    sb.append_byte('}');
+}
+
+// =============================================================================
+// JsArray: 动态类型安全数组（支持混合类型与任意深度嵌套）
+// =============================================================================
+
+export class JsArray {
+    hdr: i64,
+
+    static fn create() -> JsArray {
+        let hdr: i64 = alloc_pages(PAGE_SIZE);
+        let items: i64 = alloc_pages(PAGE_SIZE);
+        let sbuf: i64 = alloc_pages(PAGE_SIZE);
+        store_u64(hdr + 0, items);
+        store_u64(hdr + 8, 0);
+        store_u64(hdr + 16, PAGE_SIZE / 24);
+        store_u64(hdr + 24, PAGE_SIZE);
+        store_u64(hdr + 32, sbuf);
+        store_u64(hdr + 40, 0);
+        store_u64(hdr + 48, PAGE_SIZE);
+        return JsArray { hdr: hdr };
+    }
+
+    static fn from_hdr(hdr: i64) -> JsArray {
+        return JsArray { hdr: hdr };
+    }
+
+    fn len(self) -> i64 {
+        return load_u64(self.hdr + 8);
+    }
+
+    fn _ensure_slot(self) -> void {
+        let ilen: i64 = load_u64(self.hdr + 8);
+        let icap: i64 = load_u64(self.hdr + 16);
+        if ilen < icap { return; }
+        let old_p: i64 = load_u64(self.hdr + 0);
+        let old_b: i64 = load_u64(self.hdr + 24);
+        let new_b: i64 = old_b * 2;
+        let new_p: i64 = alloc_pages(new_b);
+        memcpy(new_p, old_p, ilen * 24);
+        free_pages(old_p, old_b);
+        store_u64(self.hdr + 0, new_p);
+        store_u64(self.hdr + 16, new_b / 24);
+        store_u64(self.hdr + 24, new_b);
+    }
+
+    fn _push_raw(self, kind: i64, data: i64, aux: i64) -> void {
+        self._ensure_slot();
+        let items: i64 = load_u64(self.hdr + 0);
+        let ilen: i64 = load_u64(self.hdr + 8);
+        let base: i64 = items + ilen * 24;
+        store_u64(base + 0, kind);
+        store_u64(base + 8, data);
+        store_u64(base + 16, aux);
+        store_u64(self.hdr + 8, ilen + 1);
+    }
+
+    fn push_null(self) -> void { self._push_raw(VAL_NULL, 0, 0); }
+
+    fn push_bool(self, b: bool) -> void {
+        var v: i64 = 0;
+        if b { v = 1; }
+        self._push_raw(VAL_BOOL, v, 0);
+    }
+
+    fn push_i64(self, n: i64) -> void { self._push_raw(VAL_INT, n, 0); }
+
+    fn push_str(self, s: []u8) -> void {
+        let off: i64 = sbuf_append(self.hdr, s.ptr as i64, s.len as i64);
+        self._push_raw(VAL_STR, off, s.len as i64);
+    }
+
+    fn push_array(self, arr: JsArray) -> void {
+        self._push_raw(VAL_ARRAY, arr.hdr, 0);
+    }
+
+    fn push_object_hdr(self, obj_hdr: i64) -> void {
+        self._push_raw(VAL_OBJECT, obj_hdr, 0);
+    }
+
+    fn get(self, idx: i64) -> (JsValue, bool) {
+        let ilen: i64 = load_u64(self.hdr + 8);
+        if idx < 0 || idx >= ilen {
+            return (JsValue.null_val(), false);
+        }
+        let items: i64 = load_u64(self.hdr + 0);
+        let base: i64 = items + idx * 24;
+        let kind: i64 = load_u64(base + 0);
+        var data: i64 = load_u64(base + 8);
+        let aux: i64 = load_u64(base + 16);
+        if kind == VAL_STR {
+            data = load_u64(self.hdr + 32) + data;
+        }
+        return (JsValue { kind: kind, data: data, aux: aux }, true);
+    }
+
+    fn get_i64(self, idx: i64) -> (i64, bool) {
+        let (v, ok): (JsValue, bool) = self.get(idx);
+        if !ok || v.kind != VAL_INT { return (0, false); }
+        return (v.data, true);
+    }
+
+    fn get_bool(self, idx: i64) -> (bool, bool) {
+        let (v, ok): (JsValue, bool) = self.get(idx);
+        if !ok || v.kind != VAL_BOOL { return (false, false); }
+        return (v.data != 0, true);
+    }
+
+    fn get_str(self, idx: i64) -> ([]u8, bool) {
+        let (v, ok): (JsValue, bool) = self.get(idx);
+        if !ok || v.kind != VAL_STR { return ("", false); }
+        return (make_slice(v.data, v.aux), true);
+    }
+
+    fn get_array(self, idx: i64) -> (JsArray, bool) {
+        let (v, ok): (JsValue, bool) = self.get(idx);
+        if !ok || v.kind != VAL_ARRAY { return (JsArray { hdr: 0 }, false); }
+        return (JsArray { hdr: v.data }, true);
+    }
+
+    fn get_object_hdr(self, idx: i64) -> (i64, bool) {
+        let (v, ok): (JsValue, bool) = self.get(idx);
+        if !ok || v.kind != VAL_OBJECT { return (0, false); }
+        return (v.data, true);
+    }
+
+    fn to_json(self) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(128);
+        arr_write_json_hdr(self.hdr, sb);
+        return sb;
+    }
+
+    fn destroy(self) -> void {
+        arr_destroy_hdr(self.hdr);
+        self.hdr = 0;
+    }
+}
+
+// =============================================================================
+// JsObject: 静态类型安全的 JS 风格动态键值对象（保留插入顺序）
+// =============================================================================
+
+export class JsObject {
+    hdr: i64,
+
+    static fn create() -> JsObject {
+        let hdr: i64 = alloc_pages(PAGE_SIZE);
+        let entries: i64 = alloc_pages(PAGE_SIZE);
+        let sbuf: i64 = alloc_pages(PAGE_SIZE);
+        store_u64(hdr + 0, entries);
+        store_u64(hdr + 8, 0);
+        store_u64(hdr + 16, PAGE_SIZE / 48);
+        store_u64(hdr + 24, PAGE_SIZE);
+        store_u64(hdr + 32, sbuf);
+        store_u64(hdr + 40, 0);
+        store_u64(hdr + 48, PAGE_SIZE);
+        return JsObject { hdr: hdr };
+    }
+
+    static fn from_hdr(hdr: i64) -> JsObject {
+        return JsObject { hdr: hdr };
+    }
+
+    fn len(self) -> i64 {
+        return load_u64(self.hdr + 8);
+    }
+
+    fn _find_slot(self, key: []u8) -> i64 {
+        let entries: i64 = load_u64(self.hdr + 0);
+        let elen: i64 = load_u64(self.hdr + 8);
+        let sbuf: i64 = load_u64(self.hdr + 32);
+        let kp: i64 = key.ptr as i64;
+        let kl: i64 = key.len as i64;
+        var i: i64 = 0;
+        while i < elen {
+            let base: i64 = entries + i * 48;
+            let koff: i64 = load_u64(base + 8);
+            let klen: i64 = load_u64(base + 16);
+            if raw_eq(sbuf + koff, klen, kp, kl) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn _ensure_slot(self) -> void {
+        let elen: i64 = load_u64(self.hdr + 8);
+        let ecap: i64 = load_u64(self.hdr + 16);
+        if elen < ecap { return; }
+        let old_p: i64 = load_u64(self.hdr + 0);
+        let old_b: i64 = load_u64(self.hdr + 24);
+        let new_b: i64 = old_b * 2;
+        let new_p: i64 = alloc_pages(new_b);
+        memcpy(new_p, old_p, elen * 48);
+        free_pages(old_p, old_b);
+        store_u64(self.hdr + 0, new_p);
+        store_u64(self.hdr + 16, new_b / 48);
+        store_u64(self.hdr + 24, new_b);
+    }
+
+    fn _set_raw(self, key: []u8, kind: i64, data: i64, aux: i64) -> void {
+        let idx: i64 = self._find_slot(key);
+        if idx >= 0 {
+            let entries: i64 = load_u64(self.hdr + 0);
+            let base: i64 = entries + idx * 48;
+            let old_kind: i64 = load_u64(base + 24);
+            let old_data: i64 = load_u64(base + 32);
+            if old_kind == VAL_OBJECT && old_data != data { obj_destroy_hdr(old_data); }
+            else if old_kind == VAL_ARRAY && old_data != data { arr_destroy_hdr(old_data); }
+            store_u64(base + 24, kind);
+            store_u64(base + 32, data);
+            store_u64(base + 40, aux);
+            return;
+        }
+        self._ensure_slot();
+        let koff: i64 = sbuf_append(self.hdr, key.ptr as i64, key.len as i64);
+        let entries: i64 = load_u64(self.hdr + 0);
+        let elen: i64 = load_u64(self.hdr + 8);
+        let base: i64 = entries + elen * 48;
+        store_u64(base + 0, 1);
+        store_u64(base + 8, koff);
+        store_u64(base + 16, key.len as i64);
+        store_u64(base + 24, kind);
+        store_u64(base + 32, data);
+        store_u64(base + 40, aux);
+        store_u64(self.hdr + 8, elen + 1);
+    }
+
+    fn set_null(self, key: []u8) -> void {
+        self._set_raw(key, VAL_NULL, 0, 0);
+    }
+
+    fn set_bool(self, key: []u8, b: bool) -> void {
+        var v: i64 = 0;
+        if b { v = 1; }
+        self._set_raw(key, VAL_BOOL, v, 0);
+    }
+
+    fn set_i64(self, key: []u8, n: i64) -> void {
+        self._set_raw(key, VAL_INT, n, 0);
+    }
+
+    fn set_str(self, key: []u8, val: []u8) -> void {
+        let voff: i64 = sbuf_append(self.hdr, val.ptr as i64, val.len as i64);
+        self._set_raw(key, VAL_STR, voff, val.len as i64);
+    }
+
+    fn set_array(self, key: []u8, arr: JsArray) -> void {
+        self._set_raw(key, VAL_ARRAY, arr.hdr, 0);
+    }
+
+    fn set_object(self, key: []u8, obj: JsObject) -> void {
+        self._set_raw(key, VAL_OBJECT, obj.hdr, 0);
+    }
+
+    fn has(self, key: []u8) -> bool {
+        return self._find_slot(key) >= 0;
+    }
+
+    fn delete(self, key: []u8) -> bool {
+        let idx: i64 = self._find_slot(key);
+        if idx < 0 { return false; }
+        let entries: i64 = load_u64(self.hdr + 0);
+        let elen: i64 = load_u64(self.hdr + 8);
+        let base: i64 = entries + idx * 48;
+        let old_kind: i64 = load_u64(base + 24);
+        let old_data: i64 = load_u64(base + 32);
+        if old_kind == VAL_OBJECT { obj_destroy_hdr(old_data); }
+        else if old_kind == VAL_ARRAY { arr_destroy_hdr(old_data); }
+        // 左移保持插入顺序
+        var i: i64 = idx;
+        while i + 1 < elen {
+            memcpy(entries + i * 48, entries + (i + 1) * 48, 48);
+            i += 1;
+        }
+        store_u64(self.hdr + 8, elen - 1);
+        return true;
+    }
+
+    fn key_at(self, idx: i64) -> []u8 {
+        let elen: i64 = load_u64(self.hdr + 8);
+        if idx < 0 || idx >= elen { return ""; }
+        let entries: i64 = load_u64(self.hdr + 0);
+        let sbuf: i64 = load_u64(self.hdr + 32);
+        let base: i64 = entries + idx * 48;
+        return make_slice(sbuf + load_u64(base + 8), load_u64(base + 16));
+    }
+
+    fn val_at(self, idx: i64) -> JsValue {
+        let elen: i64 = load_u64(self.hdr + 8);
+        if idx < 0 || idx >= elen { return JsValue.null_val(); }
+        let entries: i64 = load_u64(self.hdr + 0);
+        let base: i64 = entries + idx * 48;
+        let kind: i64 = load_u64(base + 24);
+        var data: i64 = load_u64(base + 32);
+        let aux: i64 = load_u64(base + 40);
+        if kind == VAL_STR {
+            data = load_u64(self.hdr + 32) + data;
+        }
+        return JsValue { kind: kind, data: data, aux: aux };
+    }
+
+    fn get(self, key: []u8) -> (JsValue, bool) {
+        let idx: i64 = self._find_slot(key);
+        if idx < 0 { return (JsValue.null_val(), false); }
+        return (self.val_at(idx), true);
+    }
+
+    fn get_i64(self, key: []u8) -> (i64, bool) {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_INT { return (0, false); }
+        return (v.data, true);
+    }
+
+    fn get_bool(self, key: []u8) -> (bool, bool) {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_BOOL { return (false, false); }
+        return (v.data != 0, true);
+    }
+
+    fn get_str(self, key: []u8) -> ([]u8, bool) {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_STR { return ("", false); }
+        return (make_slice(v.data, v.aux), true);
+    }
+
+    fn get_array(self, key: []u8) -> (JsArray, bool) {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_ARRAY { return (JsArray { hdr: 0 }, false); }
+        return (JsArray { hdr: v.data }, true);
+    }
+
+    fn get_object(self, key: []u8) -> (JsObject, bool) {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_OBJECT { return (JsObject { hdr: 0 }, false); }
+        return (JsObject { hdr: v.data }, true);
+    }
+
+    fn typeof_str(self, key: []u8) -> []u8 {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok { return "undefined"; }
+        return v.type_name();
+    }
+
+    // 点路径深层查找（如 "server.db.host"）
+    fn path_get(self, path: []u8) -> (JsValue, bool) {
+        let pp: i64 = path.ptr as i64;
+        let pl: i64 = path.len as i64;
+        var cur: JsObject = JsObject { hdr: self.hdr };
+        var start: i64 = 0;
+        var i: i64 = 0;
+        while i <= pl {
+            if i == pl || load_u8(pp + i) == '.' {
+                let seg: []u8 = make_slice(pp + start, i - start);
+                let (v, ok): (JsValue, bool) = cur.get(seg);
+                if !ok { return (JsValue.null_val(), false); }
+                if i == pl { return (v, true); }
+                if v.kind != VAL_OBJECT { return (JsValue.null_val(), false); }
+                cur = JsObject { hdr: v.data };
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return (JsValue.null_val(), false);
+    }
+
+    fn path_str(self, path: []u8) -> ([]u8, bool) {
+        let (v, ok): (JsValue, bool) = self.path_get(path);
+        if !ok || v.kind != VAL_STR { return ("", false); }
+        return (make_slice(v.data, v.aux), true);
+    }
+
+    fn path_i64(self, path: []u8) -> (i64, bool) {
+        let (v, ok): (JsValue, bool) = self.path_get(path);
+        if !ok || v.kind != VAL_INT { return (0, false); }
+        return (v.data, true);
+    }
+
+    fn path_bool(self, path: []u8) -> (bool, bool) {
+        let (v, ok): (JsValue, bool) = self.path_get(path);
+        if !ok || v.kind != VAL_BOOL { return (false, false); }
+        return (v.data != 0, true);
+    }
+
+    // 类似 JS Object.assign(self, src)：合并标量字段（覆盖同名 key）
+    fn assign(self, src: JsObject) -> void {
+        let n: i64 = src.len();
+        var i: i64 = 0;
+        while i < n {
+            let k: []u8 = src.key_at(i);
+            let v: JsValue = src.val_at(i);
+            if v.kind == VAL_NULL { self.set_null(k); }
+            else if v.kind == VAL_BOOL { self.set_bool(k, v.data != 0); }
+            else if v.kind == VAL_INT { self.set_i64(k, v.data); }
+            else if v.kind == VAL_STR { self.set_str(k, make_slice(v.data, v.aux)); }
+            i += 1;
+        }
+    }
+
+    fn to_json(self) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(128);
+        obj_write_json_hdr(self.hdr, sb);
+        return sb;
+    }
+
+    // 递归下降 JSON 解析器 -> JsObject
+    static fn from_json(src: []u8) -> (JsObject, Error) {
+        return parse_json_object(src);
+    }
+
+    static fn push_to(arr: JsArray, obj: JsObject) -> void {
+        arr.push_object_hdr(obj.hdr);
+    }
+
+    static fn from_array(arr: JsArray, idx: i64) -> (JsObject, bool) {
+        let (h, ok): (i64, bool) = arr.get_object_hdr(idx);
+        if !ok { return (JsObject { hdr: 0 }, false); }
+        return (JsObject { hdr: h }, true);
+    }
+
+    fn destroy(self) -> void {
+        obj_destroy_hdr(self.hdr);
+        self.hdr = 0;
+    }
+}
+
+// =============================================================================
+// 递归下降 JSON 解析器（支持嵌套 Object/Array、转义字符串、负数、bool、null）
+// =============================================================================
+
+fn match_kw(sp: i64, sl: i64, pos: i64, kw: []u8) -> bool {
+    let kl: i64 = kw.len as i64;
+    if pos + kl > sl { return false; }
+    return raw_eq(sp + pos, kl, kw.ptr as i64, kl);
+}
+
+class JsonCursor {
+    sp: i64,
+    sl: i64,
+    pos: i64,
+
+    fn skip_ws(self) -> void {
+        while self.pos < self.sl {
+            let c: i64 = load_u8(self.sp + self.pos);
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { self.pos += 1; }
+            else { break; }
+        }
+    }
+
+    fn parse_string(self) -> (StringBuilder, Error) {
+        var sb: StringBuilder = StringBuilder.create_with_cap(64);
+        if self.pos >= self.sl || load_u8(self.sp + self.pos) != '"' {
+            return (sb, Error.new(ERR_INVALID, "json: expected '\"'"));
+        }
+        self.pos += 1;
+        while self.pos < self.sl {
+            let c: i64 = load_u8(self.sp + self.pos);
+            if c == '"' {
+                self.pos += 1;
+                return (sb, Error.ok());
+            }
+            if c == '\\' && self.pos + 1 < self.sl {
+                let nxt: i64 = load_u8(self.sp + self.pos + 1);
+                if nxt == '"' { sb.append_byte('"'); }
+                else if nxt == '\\' { sb.append_byte('\\'); }
+                else if nxt == '/' { sb.append_byte('/'); }
+                else if nxt == 'n' { sb.append_byte('\n'); }
+                else if nxt == 'r' { sb.append_byte('\r'); }
+                else if nxt == 't' { sb.append_byte('\t'); }
+                else { sb.append_byte(nxt); }
+                self.pos += 2;
+                continue;
+            }
+            sb.append_byte(c);
+            self.pos += 1;
+        }
+        return (sb, Error.new(ERR_INVALID, "json: unterminated string"));
+    }
+
+    fn parse_int(self) -> (i64, Error) {
+        var neg: bool = false;
+        if self.pos < self.sl && load_u8(self.sp + self.pos) == '-' {
+            neg = true;
+            self.pos += 1;
+        }
+        var val: i64 = 0;
+        var digits: i64 = 0;
+        while self.pos < self.sl {
+            let c: i64 = load_u8(self.sp + self.pos);
+            if c >= '0' && c <= '9' {
+                val = val * 10 + (c - '0');
+                digits += 1;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return (0, Error.new(ERR_INVALID, "json: invalid number"));
+        }
+        if neg { val = 0 - val; }
+        return (val, Error.ok());
+    }
+
+    fn parse_array(self) -> (i64, Error) {
+        var arr: JsArray = JsArray.create();
+        self.pos += 1; // skip '['
+        self.skip_ws();
+        if self.pos < self.sl && load_u8(self.sp + self.pos) == ']' {
+            self.pos += 1;
+            return (arr.hdr, Error.ok());
+        }
+        while self.pos < self.sl {
+            self.skip_ws();
+            if self.pos >= self.sl { return (arr.hdr, Error.new(ERR_INVALID, "json: unexpected EOF in array")); }
+            let c: i64 = load_u8(self.sp + self.pos);
+            if c == '"' {
+                let (s, err): (StringBuilder, Error) = self.parse_string();
+                if err.is_err() { s.destroy(); return (arr.hdr, err); }
+                arr.push_str(s.as_slice());
+                s.destroy();
+            } else if c == '{' {
+                let (ohdr, err): (i64, Error) = self.parse_object();
+                if err.is_err() { if ohdr != 0 { obj_destroy_hdr(ohdr); } return (arr.hdr, err); }
+                arr.push_object_hdr(ohdr);
+            } else if c == '[' {
+                let (ahdr, err): (i64, Error) = self.parse_array();
+                if err.is_err() { if ahdr != 0 { arr_destroy_hdr(ahdr); } return (arr.hdr, err); }
+                let sub_arr: JsArray = JsArray.from_hdr(ahdr);
+                arr.push_array(sub_arr);
+            } else if c == 't' && match_kw(self.sp, self.sl, self.pos, "true") {
+                arr.push_bool(true);
+                self.pos += 4;
+            } else if c == 'f' && match_kw(self.sp, self.sl, self.pos, "false") {
+                arr.push_bool(false);
+                self.pos += 5;
+            } else if c == 'n' && match_kw(self.sp, self.sl, self.pos, "null") {
+                arr.push_null();
+                self.pos += 4;
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                let (num, err): (i64, Error) = self.parse_int();
+                if err.is_err() { return (arr.hdr, err); }
+                arr.push_i64(num);
+            } else {
+                return (arr.hdr, Error.new(ERR_INVALID, "json: unexpected token in array"));
+            }
+
+            self.skip_ws();
+            if self.pos < self.sl && load_u8(self.sp + self.pos) == ',' {
+                self.pos += 1;
+                continue;
+            }
+            if self.pos < self.sl && load_u8(self.sp + self.pos) == ']' {
+                self.pos += 1;
+                return (arr.hdr, Error.ok());
+            }
+            return (arr.hdr, Error.new(ERR_INVALID, "json: expected ',' or ']'"));
+        }
+        return (arr.hdr, Error.new(ERR_INVALID, "json: unterminated array"));
+    }
+
+    fn parse_object(self) -> (i64, Error) {
+        var obj: JsObject = JsObject.create();
+        self.pos += 1; // skip '{'
+        self.skip_ws();
+        if self.pos < self.sl && load_u8(self.sp + self.pos) == '}' {
+            self.pos += 1;
+            return (obj.hdr, Error.ok());
+        }
+        while self.pos < self.sl {
+            self.skip_ws();
+            let (ksb, kerr): (StringBuilder, Error) = self.parse_string();
+            if kerr.is_err() { ksb.destroy(); return (obj.hdr, kerr); }
+            self.skip_ws();
+            if self.pos >= self.sl || load_u8(self.sp + self.pos) != ':' {
+                ksb.destroy();
+                return (obj.hdr, Error.new(ERR_INVALID, "json: expected ':'"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.pos >= self.sl {
+                ksb.destroy();
+                return (obj.hdr, Error.new(ERR_INVALID, "json: unexpected EOF after ':'"));
+            }
+
+            let kslice: []u8 = ksb.as_slice();
+            let c: i64 = load_u8(self.sp + self.pos);
+            if c == '"' {
+                let (vsb, verr): (StringBuilder, Error) = self.parse_string();
+                if verr.is_err() { ksb.destroy(); vsb.destroy(); return (obj.hdr, verr); }
+                obj.set_str(kslice, vsb.as_slice());
+                vsb.destroy();
+            } else if c == '{' {
+                let (ohdr, verr): (i64, Error) = self.parse_object();
+                if verr.is_err() { ksb.destroy(); if ohdr != 0 { obj_destroy_hdr(ohdr); } return (obj.hdr, verr); }
+                let sub_obj: JsObject = JsObject.from_hdr(ohdr);
+                obj.set_object(kslice, sub_obj);
+            } else if c == '[' {
+                let (ahdr, verr): (i64, Error) = self.parse_array();
+                if verr.is_err() { ksb.destroy(); if ahdr != 0 { arr_destroy_hdr(ahdr); } return (obj.hdr, verr); }
+                let sub_arr2: JsArray = JsArray.from_hdr(ahdr);
+                obj.set_array(kslice, sub_arr2);
+            } else if c == 't' && match_kw(self.sp, self.sl, self.pos, "true") {
+                obj.set_bool(kslice, true);
+                self.pos += 4;
+            } else if c == 'f' && match_kw(self.sp, self.sl, self.pos, "false") {
+                obj.set_bool(kslice, false);
+                self.pos += 5;
+            } else if c == 'n' && match_kw(self.sp, self.sl, self.pos, "null") {
+                obj.set_null(kslice);
+                self.pos += 4;
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                let (num, verr): (i64, Error) = self.parse_int();
+                if verr.is_err() { ksb.destroy(); return (obj.hdr, verr); }
+                obj.set_i64(kslice, num);
+            } else {
+                ksb.destroy();
+                return (obj.hdr, Error.new(ERR_INVALID, "json: unexpected value token"));
+            }
+            ksb.destroy();
+
+            self.skip_ws();
+            if self.pos < self.sl && load_u8(self.sp + self.pos) == ',' {
+                self.pos += 1;
+                continue;
+            }
+            if self.pos < self.sl && load_u8(self.sp + self.pos) == '}' {
+                self.pos += 1;
+                return (obj.hdr, Error.ok());
+            }
+            return (obj.hdr, Error.new(ERR_INVALID, "json: expected ',' or '}'"));
+        }
+        return (obj.hdr, Error.new(ERR_INVALID, "json: unterminated object"));
+    }
+}
+
+fn parse_json_object(src: []u8) -> (JsObject, Error) {
+    var cur: JsonCursor = JsonCursor { sp: src.ptr as i64, sl: src.len as i64, pos: 0 };
+    cur.skip_ws();
+    if cur.pos >= cur.sl || load_u8(cur.sp + cur.pos) != '{' {
+        return (JsObject.create(), Error.new(ERR_INVALID, "JsObject.from_json: expected '{'"));
+    }
+    let (hdr, err): (i64, Error) = cur.parse_object();
+    if err.is_err() {
+        if hdr != 0 { obj_destroy_hdr(hdr); }
+        return (JsObject.create(), err);
+    }
+    return (JsObject { hdr: hdr }, Error.ok());
+}

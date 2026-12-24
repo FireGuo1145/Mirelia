@@ -1,0 +1,106 @@
+// examples/object_demo.mirs
+// 验证 std/object：静态类型安全的 JS 风格动态对象 JsObject / JsArray / 点路径访问 / JSON 双向互转
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { JsObject, JsArray, JsValue } from "std/object";
+import { Str, StringBuilder } from "std/str";
+import { Error } from "std/err";
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. 构建嵌套对象 + 数组
+    var root: JsObject = JsObject.create();
+    root.set_str("name", "Mirelia");
+    root.set_i64("version", 1);
+    root.set_bool("zero_libc", true);
+    root.set_null("deprecated");
+
+    var tags: JsArray = JsArray.create();
+    tags.push_str("systems");
+    tags.push_str("llvm");
+    tags.push_i64(-42);
+    tags.push_bool(false);
+    root.set_array("tags", tags);
+
+    var db: JsObject = JsObject.create();
+    db.set_str("host", "127.0.0.1");
+    db.set_i64("port", 5432);
+
+    var server: JsObject = JsObject.create();
+    server.set_i64("port", 8080);
+    server.set_object("db", db);
+    root.set_object("server", server);
+
+    // 2. 类型安全读取 & 类型不匹配保护
+    let (name, ok1): ([]u8, bool) = root.get_str("name");
+    if !ok1 || !Str.eq(name, "Mirelia") { return fail("get_str"); }
+    let (_, bad_type): (i64, bool) = root.get_i64("name");
+    if bad_type { return fail("type safety check"); }
+    if !Str.eq(root.typeof_str("version"), "number") { return fail("typeof_str"); }
+    if !Str.eq(root.typeof_str("missing"), "undefined") { return fail("typeof_str missing"); }
+    println("[1/5] JsObject typed set/get & typeof OK");
+
+    // 3. 点路径深层访问 (server.db.host / server.port)
+    let (db_host, ok_h): ([]u8, bool) = root.path_str("server.db.host");
+    let (srv_port, ok_p): (i64, bool) = root.path_i64("server.port");
+    if !ok_h || !Str.eq(db_host, "127.0.0.1") { return fail("path_str server.db.host"); }
+    if !ok_p || srv_port != 8080 { return fail("path_i64 server.port"); }
+    println("[2/5] JsObject deep dot-path access OK");
+
+    // 4. 动态 delete / has / 插入顺序遍历 / Object.assign
+    if !root.has("deprecated") { return fail("has before delete"); }
+    if !root.delete("deprecated") || root.has("deprecated") { return fail("delete"); }
+    if !Str.eq(root.key_at(0), "name") || !Str.eq(root.key_at(1), "version") {
+        return fail("insertion order");
+    }
+
+    var extra: JsObject = JsObject.create();
+    extra.set_i64("version", 2);
+    extra.set_str("license", "MIT");
+    root.assign(extra);
+    extra.destroy();
+    let (v2, ok_v2): (i64, bool) = root.get_i64("version");
+    let (lic, ok_lic): ([]u8, bool) = root.get_str("license");
+    if !ok_v2 || v2 != 2 || !ok_lic || !Str.eq(lic, "MIT") { return fail("Object.assign"); }
+    println("[3/5] JsObject delete / order / assign OK");
+
+    // 5. JSON 序列化 & 递归反序列化往返测试
+    var j1: StringBuilder = root.to_json();
+    let (parsed, perr): (JsObject, Error) = JsObject.from_json(j1.as_slice());
+    if perr.is_err() {
+        print("parse err: ");
+        println(perr.msg);
+        return fail("JsObject.from_json");
+    }
+    var j2: StringBuilder = parsed.to_json();
+    if !Str.eq(j1.as_slice(), j2.as_slice()) {
+        println(j1.as_slice());
+        println(j2.as_slice());
+        return fail("JSON roundtrip mismatch");
+    }
+    let (p_host, p_ok): ([]u8, bool) = parsed.path_str("server.db.host");
+    if !p_ok || !Str.eq(p_host, "127.0.0.1") { return fail("parsed path_str"); }
+    let (p_tags, t_ok): (JsArray, bool) = parsed.get_array("tags");
+    if !t_ok || p_tags.len() != 4 { return fail("parsed tags array"); }
+    let (neg_v, n_ok): (i64, bool) = p_tags.get_i64(2);
+    if !n_ok || neg_v != -42 { return fail("parsed negative int in array"); }
+    println("[4/5] JsObject to_json / from_json roundtrip OK");
+
+    print("[5/5] JSON: ");
+    println(j2.as_slice());
+
+    j1.destroy();
+    j2.destroy();
+    parsed.destroy();
+    root.destroy();
+
+    println("=== std/object Demo: 5/5 PASSED! ===");
+    return 0;
+}
