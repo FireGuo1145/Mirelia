@@ -111,35 +111,35 @@ fn main() -> i64 {
     defer app.destroy();
 
     // 全局中间件
-    app.use(logger_mw as i64);
-    app.use(cors_mw as i64);
+    app.use(logger_mw);
+    app.use(cors_mw);
 
     // 路径前缀作用域中间件
-    app.use_prefix("/admin", admin_auth_mw as i64);
+    app.use_prefix("/admin", admin_auth_mw);
 
     // 基础路由、通配符路由与 Express 风格内联箭头闭包路由
-    app.get("/", handle_home as i64);
+    app.get("/", handle_home);
     app.get("/ping", (mut req: Req, mut res: Res) => {
         res.json("{\"pong\":true,\"framework\":\"Yumeri\"}");
     });
-    app.get("/redirect", handle_redirect as i64);
-    app.get("/files/*", handle_wildcard as i64);
-    app.get("/admin/dashboard", handle_admin_dash as i64);
+    app.get("/redirect", handle_redirect);
+    app.get("/files/*", handle_wildcard);
+    app.get("/admin/dashboard", handle_admin_dash);
 
     // 模块化子路由 (Router + app.mount)
     var api: Router = Router.create();
     defer api.destroy();
-    api.get("/users/:id", handle_get_user as i64);
-    api.post("/echo", handle_post_echo as i64);
-    api.delete("/items/:id", handle_delete_item as i64);
-    api.get("/me", handle_cookie_me as i64);
+    api.get("/users/:id", handle_get_user);
+    api.post("/echo", handle_post_echo);
+    api.delete("/items/:id", handle_delete_item);
+    api.get("/me", handle_cookie_me);
     app.mount("/api", api);
 
     // 静态文件目录托管
     app.serve_static("/static", "./public");
 
     // 自定义 404
-    app.not_found(handle_custom_404 as i64);
+    app.not_found(handle_custom_404);
 
     // 支持 --once N 参数方便自动化测试；默认永久监听 18080
     var max_reqs: i64 = 0;
