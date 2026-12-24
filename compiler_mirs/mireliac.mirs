@@ -4713,6 +4713,45 @@ fn ll_gen_stmt() -> void {
         return;
     }
 
+    if cur_k() == tk.TK_IDENT && peek_k(1) == tk.TK_LBRACKET {
+        let save_p: i64 = g_pos;
+        let vp: i64 = cur_ptr();
+        let vl: i64 = cur_len();
+        let li: i64 = find_local(vp, vl);
+        if li >= 0 {
+            g_pos = g_pos + 2;
+            let idx_v: i64 = ll_gen_expr();
+            if accept(tk.TK_RBRACKET) && accept(tk.TK_EQ) {
+                let val_v: i64 = ll_gen_expr();
+                expect(tk.TK_SEMI);
+                let ltid: i64 = arr_get(g_loc_tid, li);
+                if ltid == 1 {
+                    let sv: i64 = ll_new_tmp();
+                    let bp_i: i64 = ll_new_tmp();
+                    let bp: i64 = ll_new_tmp();
+                    let ep: i64 = ll_new_tmp();
+                    let bv: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(sv); emit_s(" = load { i64, i64 }, ptr %v_"); emit_i64(li); emit_line(", align 8");
+                    emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = extractvalue { i64, i64 } "); ll_emit_tmp(sv); emit_line(", 0");
+                    emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(bv); emit_s(" = trunc i64 "); ll_emit_tmp(val_v); emit_line(" to i8");
+                    emit_s("  store i8 "); ll_emit_tmp(bv); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 1");
+                } else {
+                    let bp_i: i64 = ll_new_tmp();
+                    let bp: i64 = ll_new_tmp();
+                    let ep: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
+                    emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  store i64 "); ll_emit_tmp(val_v); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 8");
+                }
+                return;
+            }
+            g_pos = save_p;
+        }
+    }
+
     if cur_k() == tk.TK_IDENT && peek_k(1) == tk.TK_EQ {
         let vp: i64 = cur_ptr();
         let vl: i64 = cur_len();

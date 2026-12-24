@@ -2611,9 +2611,25 @@ fn lower_tier3_sugar(src: i64, len: i64) -> StringBuilder {
                     let cs: i64 = skip_ws_cmt(src, len, ins + 2);
                     var ce: i64 = cs;
                     var has_dotdot: i64 = 0;
+                    var dotdot_eq: i64 = -1;
                     while ce < len && load_u8(src + ce) != '{' {
-                        if ce + 1 < len && load_u8(src + ce) == '.' && load_u8(src + ce + 1) == '.' { has_dotdot = 1; }
+                        if ce + 1 < len && load_u8(src + ce) == '.' && load_u8(src + ce + 1) == '.' {
+                            has_dotdot = 1;
+                            if ce + 2 < len && load_u8(src + ce + 2) == '=' { dotdot_eq = ce; }
+                        }
                         ce += 1;
+                    }
+                    if dotdot_eq >= 0 && ce < len && load_u8(src + ce) == '{' {
+                        var ctrim2: i64 = ce;
+                        while ctrim2 > dotdot_eq + 3 && is_ws(load_u8(src + ctrim2 - 1)) { ctrim2 -= 1; }
+                        body_sb.append("for "); body_sb.append_raw(src + vs, ve - vs);
+                        body_sb.append(" in "); body_sb.append_raw(src + cs, dotdot_eq - cs);
+                        body_sb.append("..("); body_sb.append_raw(src + dotdot_eq + 3, ctrim2 - (dotdot_eq + 3));
+                        body_sb.append(" + 1) {");
+                        brace_depth += 1;
+                        at_stmt_start = 1;
+                        i = ce + 1;
+                        continue;
                     }
                     if has_dotdot == 0 && ce < len && load_u8(src + ce) == '{' {
                         var ctrim: i64 = ce;
