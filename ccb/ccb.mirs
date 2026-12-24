@@ -822,8 +822,7 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     ir_sb.append("build/");
     ir_sb.append_raw(mf.mod_name_p(), mf.mod_name_l());
     if suffix.len > 0 { ir_sb.append(suffix); }
-    if is_macos_tgt { ir_sb.append(".o"); }
-    else { ir_sb.append(".ll"); }
+    ir_sb.append(".ll");
 
     var cmsg: StringBuilder = StringBuilder.create();
     defer cmsg.destroy();
@@ -843,10 +842,8 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     cargv.push(entry_p);
     cargv.push(mf.p_dup_lit("--target"));
     cargv.push(mf.p_dup(tgt_p, tgt_l));
-    if !is_macos_tgt {
-        cargv.push(mf.p_dup_lit("--backend"));
-        cargv.push(mf.p_dup_lit("llvm"));
-    }
+    cargv.push(mf.p_dup_lit("--backend"));
+    cargv.push(mf.p_dup_lit("llvm"));
     cargv.push(mf.p_dup_lit("--opt"));
     cargv.push(mf.p_dup(opt_p, opt_l));
     if emit_obj == 1 {

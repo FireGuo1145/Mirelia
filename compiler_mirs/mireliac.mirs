@@ -6385,19 +6385,16 @@ fn main() -> i64 {
     let default_tgt: []u8 = rt.host_target();
     g_target_name_ptr = default_tgt.ptr as i64;
     g_target_name_len = default_tgt.len as i64;
-    g_backend_llvm = 0;
+    g_backend_llvm = 1;
     g_target_id = 0;
     if raw_eq(g_target_name_ptr, g_target_name_len, "x86_64-linux".ptr as i64, 12) {
         g_target_id = 1;
     } else if raw_eq(g_target_name_ptr, g_target_name_len, "aarch64-linux".ptr as i64, 13) {
         g_target_id = 2;
-        g_backend_llvm = 1;
     } else if raw_eq(g_target_name_ptr, g_target_name_len, "x86_64-windows".ptr as i64, 14) {
         g_target_id = 3;
-        g_backend_llvm = 1;
     } else if raw_eq(g_target_name_ptr, g_target_name_len, "aarch64-windows".ptr as i64, 15) {
         g_target_id = 4;
-        g_backend_llvm = 1;
     }
 
     if args.count() >= 2 && (args.eq(1, "init") || args.eq(1, "add") || args.eq(1, "remove") || args.eq(1, "install") || args.eq(1, "list")) {
@@ -6953,8 +6950,14 @@ fn main() -> i64 {
                 argv.push(opt_flag);
                 argv.push(make_cstr("-fno-builtin"));
                 argv.push(make_cstr("-Wno-override-module"));
+                argv.push(make_cstr("-x"));
+                argv.push(make_cstr("ir"));
             }
             argv.push(output_cstr);
+            if g_backend_llvm == 1 && extra_links.len > 0 {
+                argv.push(make_cstr("-x"));
+                argv.push(make_cstr("none"));
+            }
             var li: i64 = 0;
             while li < extra_links.len {
                 argv.push(extra_links.get(li));

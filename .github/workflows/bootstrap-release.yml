@@ -87,17 +87,17 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
             echo "=== Stage 1: previous (${{ steps.prev.outputs.tag }}) -> stage1 ==="
             ./build/mireliac_prev compiler_mirs/mireliac.mirs \
-              --target aarch64-macos -o build/stage1.s --build build/mireliac_stage1
+              --target aarch64-macos --backend llvm -o build/stage1.ll --build build/mireliac_stage1
 
-            echo "=== Stage 2: stage1 -> stage2 (self-host) ==="
+            echo "=== Stage 2: stage1 -> stage2 (self-host, default LLVM backend) ==="
             ./build/mireliac_stage1 compiler_mirs/mireliac.mirs \
-              --target aarch64-macos -o build/stage2.o --build build/mireliac_stage2
+              --target aarch64-macos -o build/stage2.ll --build build/mireliac_stage2
 
             echo "=== Stage 3: fixed-point verification (stage2 == stage3) ==="
             ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
-              --target aarch64-macos -o build/stage3.o
-            diff -q build/stage2.o build/stage3.o
-            echo "Fixed-point Mach-O .o check passed!"
+              --target aarch64-macos -o build/stage3.ll
+            diff -q build/stage2.ll build/stage3.ll
+            echo "Fixed-point LLVM IR check passed!"
           else
             echo "=== Stage 1: previous (${{ steps.prev.outputs.tag }}) -> stage1 ==="
             ./build/mireliac_prev compiler_mirs/mireliac.mirs \
@@ -135,7 +135,7 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
             for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo stdlib_full_demo stdlib_wave2_demo stdlib_enrich_demo async_demo; do
               ./build/mireliac_stage2 "examples/${demo}.mirs" \
-                --target aarch64-macos -o "build/${demo}.o" --build "build/${demo}"
+                --target aarch64-macos -o "build/${demo}.ll" --build "build/${demo}"
               "./build/${demo}"
             done
           else
@@ -163,8 +163,8 @@ jobs:
 
           # Build CCB (Cross-platform Code Builder) & CTMD (Compiler & Target Manager Distribution) for host target
           if [ "${TARGET}" = "aarch64-macos" ]; then
-            ./build/mireliac_stage2 ccb/ccb.mirs --target aarch64-macos -o build/ccb.o --build "dist/ccb-${TARGET}"
-            ./build/mireliac_stage2 ctmd/ctmd.mirs --target aarch64-macos -o build/ctmd.o --build "dist/ctmd-${TARGET}"
+            ./build/mireliac_stage2 ccb/ccb.mirs --target aarch64-macos -o build/ccb.ll --build "dist/ccb-${TARGET}"
+            ./build/mireliac_stage2 ctmd/ctmd.mirs --target aarch64-macos -o build/ctmd.ll --build "dist/ctmd-${TARGET}"
           else
             ./build/mireliac_stage2 ccb/ccb.mirs --target x86_64-linux --backend llvm -o build/ccb.ll --build "dist/ccb-${TARGET}"
             ./build/mireliac_stage2 ctmd/ctmd.mirs --target x86_64-linux --backend llvm -o build/ctmd.ll --build "dist/ctmd-${TARGET}"
