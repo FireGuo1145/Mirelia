@@ -1137,6 +1137,7 @@ fn main() -> i64 {
     if args.eq(1, "target") { return cmd_target(args); }
     if args.eq(1, "ccb") { return cmd_easter_egg(); }
     if args.eq(1, "67") { return cmd_easter_67(); }
+    if args.eq(1, "kskbl") { out.writeln("zdjd"); return 0; }
 
     err.write("[ccb] Unknown command: ");
     err.write_raw(args.get_cstr(1), args.get_len(1));
