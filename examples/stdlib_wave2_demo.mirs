@@ -1,0 +1,131 @@
+// examples/stdlib_wave2_demo.mirs
+// 标准库第二波扩展全套验证：
+//   1. std/collections — Stack, Queue, IntSet
+//   2. std/crypto      — HMAC-SHA256 (RFC 4231 Test Case 2) + constant_time_eq
+//   3. std/uuid        — UUID v4 (RFC 4122 format + validator)
+//   4. std/csv         — CsvWriter + Csv.field_count / get_field (含逗号/引号转义)
+//   5. std/ini         — Config (.env / INI 分段配置解析)
+//   6. std/regex       — Glob 通配符 + Pattern 轻量级正则
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Str } from "std/str";
+import { Rng } from "std/rand";
+import { Stack, Queue, IntSet } from "std/collections";
+import { HmacSha256, constant_time_eq } from "std/crypto";
+import { Uuid } from "std/uuid";
+import { CsvWriter, Csv } from "std/csv";
+import { Config } from "std/ini";
+import { Glob, Pattern } from "std/regex";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed = 0;
+
+    // 1. std/collections: Stack, Queue, IntSet
+    var st = Stack.create(8);
+    st.push(10); st.push(20); st.push(30);
+    let (p1, e1) = st.pop();
+    let (p2, e2) = st.peek();
+
+    var q = Queue.create(16);
+    q.enqueue(100); q.enqueue(200); q.enqueue(300);
+    let (q1, qe1) = q.dequeue();
+    let (q2, qe2) = q.dequeue();
+
+    var iset = IntSet.create(32);
+    let ins1 = iset.insert(42);
+    let ins2 = iset.insert(42);
+    iset.insert(99);
+    let has42 = iset.contains(42);
+    iset.remove(42);
+    let has42_after = iset.contains(42);
+
+    if !e1.is_err() && p1 == 30 && !e2.is_err() && p2 == 20 &&
+       !qe1.is_err() && q1 == 100 && !qe2.is_err() && q2 == 200 &&
+       ins1 && !ins2 && has42 && !has42_after && iset.len() == 1 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/collections");
+        return 1;
+    }
+    st.destroy(); q.destroy(); iset.destroy();
+
+    // 2. std/crypto: RFC 4231 Test Case 2: HMAC-SHA256("Jefe", "what do ya want for nothing?")
+    var mac = HmacSha256.sign_hex("Jefe", "what do ya want for nothing?");
+    let expected_mac = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    if constant_time_eq(mac.as_slice(), expected_mac) && !constant_time_eq("abc", "abd") {
+        passed += 1;
+    } else {
+        out.write("[FAIL] std/crypto got: ");
+        out.writeln(mac.as_slice());
+        return 1;
+    }
+    mac.destroy();
+
+    // 3. std/uuid: RFC 4122 v4 generation + validation
+    var rng = Rng.from_seed(987654);
+    var u1 = Uuid.v4_with_rng(rng);
+    var u2 = Uuid.v4_with_rng(rng);
+    if Uuid.is_valid(u1.as_slice()) && Uuid.is_valid(u2.as_slice()) &&
+       !Str.eq(u1.as_slice(), u2.as_slice()) && !Uuid.is_valid("not-a-uuid") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/uuid");
+        return 1;
+    }
+    u1.destroy(); u2.destroy();
+
+    // 4. std/csv: CsvWriter + Csv parser with quoted commas & escaped quotes
+    var cw = CsvWriter.create();
+    cw.field("Mirelia");
+    cw.field("fast, \"zero-libc\"");
+    cw.field_i64(2026);
+    cw.end_row();
+    let csv_line = Str.trim(cw.as_slice());
+    let fcnt = Csv.field_count(csv_line);
+    var f0 = Csv.get_field(csv_line, 0);
+    var f1 = Csv.get_field(csv_line, 1);
+    var f2 = Csv.get_field(csv_line, 2);
+    if fcnt == 3 && Str.eq(f0.as_slice(), "Mirelia") &&
+       Str.eq(f1.as_slice(), "fast, \"zero-libc\"") && Str.eq(f2.as_slice(), "2026") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/csv");
+        return 1;
+    }
+    cw.destroy(); f0.destroy(); f1.destroy(); f2.destroy();
+
+    // 5. std/ini: .env / INI parser with sections, quotes, comments
+    let ini_src = "# Mirelia config\nAPP_NAME = \"Yumeri\"\n[server]\nhost = 127.0.0.1\nport = 8080\n";
+    let cfg = Config.parse(ini_src);
+    let app = cfg.get_or("APP_NAME", "none");
+    let host = cfg.get_or("server.host", "0.0.0.0");
+    let port = cfg.get_i64("server.port", 3000);
+    let miss = cfg.get_i64("server.timeout", 30);
+    if Str.eq(app, "Yumeri") && Str.eq(host, "127.0.0.1") && port == 8080 && miss == 30 && cfg.has("server.port") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/ini");
+        return 1;
+    }
+
+    // 6. std/regex: Glob + Pattern
+    let g_ok = Glob.match("src/*.mirs", "src/main.mirs") &&
+               Glob.match("file_[0-9]?.txt", "file_4a.txt") &&
+               !Glob.match("src/*.mirs", "src/main.rs");
+    let r_pos = Pattern.find("\\d+", "port=8080/tcp");
+    let r_ok = Pattern.is_match("^Mirelia\\s+v\\d+\\.\\d+$", "Mirelia v0.1") &&
+               !Pattern.is_match("^Mirelia\\s+v\\d+\\.\\d+$", "Mirelia beta");
+    if g_ok && r_pos == 5 && r_ok {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/regex");
+        return 1;
+    }
+
+    out.writeln(`=== Stdlib Wave 2 Demo: ${passed}/6 PASSED ===`);
+    if passed == 6 { return 0; }
+    return 1;
+}

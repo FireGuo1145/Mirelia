@@ -8,6 +8,8 @@ export const ERR_IO: i64 = 1;
 export const ERR_NET: i64 = 2;
 export const ERR_HTTP: i64 = 3;
 export const ERR_INVALID: i64 = 4;
+export const ERR_NOT_FOUND: i64 = 5;
+export const ERR_EOF: i64 = 6;
 
 export struct Error {
     code: i64,

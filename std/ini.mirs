@@ -1,0 +1,104 @@
+// std/ini.mirs
+// 轻量级 INI / .env 配置文件解析器（支持 [section]、KEY=VALUE、#/; 注释、引号剥离，零 libc）
+
+import { load_u8 } from "std/cpu";
+import { Str, StringBuilder, make_slice, raw_eq } from "std/str";
+import { Error, ERR_NOT_FOUND } from "std/err";
+
+export class Config {
+    src_ptr: i64,
+    src_len: i64,
+
+    static fn parse(src: []u8) -> Config {
+        return Config { src_ptr: src.ptr as i64, src_len: src.len as i64 };
+    }
+
+    // 查找 key（支持顶层 "PORT" 或分段 "server.port"），返回 (value_slice, Error)
+    fn get(self, key: []u8) -> ([]u8, Error) {
+        let p: i64 = self.src_ptr;
+        let n: i64 = self.src_len;
+        var sec_ptr: i64 = 0;
+        var sec_len: i64 = 0;
+
+        var i: i64 = 0;
+        while i < n {
+            let ls: i64 = i;
+            while i < n && load_u8(p + i) != 10 { i += 1; }
+            var le: i64 = i;
+            if i < n { i += 1; }
+
+            let raw_line: []u8 = make_slice(p + ls, le - ls);
+            let line: []u8 = Str.trim(raw_line);
+            let ll: i64 = line.len as i64;
+            if ll == 0 { continue; }
+            let lp: i64 = line.ptr as i64;
+            let c0: i64 = load_u8(lp);
+            if c0 == '#' || c0 == ';' { continue; }
+
+            // [section]
+            if c0 == '[' && load_u8(lp + ll - 1) == ']' {
+                let sec: []u8 = Str.trim(make_slice(lp + 1, ll - 2));
+                sec_ptr = sec.ptr as i64;
+                sec_len = sec.len as i64;
+                continue;
+            }
+
+            // KEY = VALUE
+            var eq: i64 = -1;
+            var k: i64 = 0;
+            while k < ll {
+                if load_u8(lp + k) == '=' { eq = k; break; }
+                k += 1;
+            }
+            if eq <= 0 { continue; }
+
+            let kpart: []u8 = Str.trim(make_slice(lp, eq));
+            var vpart: []u8 = Str.trim(make_slice(lp + eq + 1, ll - eq - 1));
+            let vl: i64 = vpart.len as i64;
+            let vp: i64 = vpart.ptr as i64;
+            if vl >= 2 {
+                let q0: i64 = load_u8(vp);
+                let q1: i64 = load_u8(vp + vl - 1);
+                if (q0 == '"' && q1 == '"') || (q0 == 39 && q1 == 39) {
+                    vpart = make_slice(vp + 1, vl - 2);
+                }
+            }
+
+            // 匹配：直接匹配 kpart 或 "section.kpart"
+            if Str.eq(kpart, key) && sec_len == 0 {
+                return (vpart, Error.ok());
+            }
+            if sec_len > 0 {
+                let kl: i64 = key.len as i64;
+                let kp: i64 = key.ptr as i64;
+                let kpl: i64 = kpart.len as i64;
+                if kl == sec_len + 1 + kpl &&
+                   raw_eq(kp, sec_len, sec_ptr, sec_len) &&
+                   load_u8(kp + sec_len) == '.' &&
+                   raw_eq(kp + sec_len + 1, kpl, kpart.ptr as i64, kpl) {
+                    return (vpart, Error.ok());
+                }
+            }
+        }
+        return ("", Error.new(ERR_NOT_FOUND, "config key not found"));
+    }
+
+    fn has(self, key: []u8) -> bool {
+        let (_, err) = self.get(key);
+        return !err.is_err();
+    }
+
+    fn get_or(self, key: []u8, fallback: []u8) -> []u8 {
+        let (v, err) = self.get(key);
+        if err.is_err() { return fallback; }
+        return v;
+    }
+
+    fn get_i64(self, key: []u8, fallback: i64) -> i64 {
+        let (v, err) = self.get(key);
+        if err.is_err() { return fallback; }
+        let (n, perr) = Str.parse_i64(v);
+        if perr.is_err() { return fallback; }
+        return n;
+    }
+}

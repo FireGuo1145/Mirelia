@@ -1,0 +1,156 @@
+// std/csv.mirs
+// RFC 4180 CSV 写入与解析标准库（支持双引号字段与 "" 转义，零 libc）
+
+import { load_u8, store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, PAGE_SIZE } from "std/mem";
+import { StringBuilder, make_slice } from "std/str";
+
+export class CsvWriter {
+    buf: i64,
+    len: i64,
+    cap: i64,
+    col: i64,
+
+    static fn create() -> CsvWriter {
+        let p: i64 = alloc_pages(PAGE_SIZE);
+        return CsvWriter { buf: p, len: 0, cap: PAGE_SIZE, col: 0 };
+    }
+
+    fn ensure(self, extra: i64) -> void {
+        if self.len + extra <= self.cap { return; }
+        var nc: i64 = self.cap * 2;
+        while nc < self.len + extra { nc = nc * 2; }
+        let np: i64 = alloc_pages(nc);
+        if self.len > 0 { memcpy(np, self.buf, self.len); }
+        free_pages(self.buf, self.cap);
+        self.buf = np;
+        self.cap = nc;
+    }
+
+    fn put_byte(self, b: i64) -> void {
+        self.ensure(1);
+        store_u8(self.buf + self.len, b);
+        self.len += 1;
+    }
+
+    fn field(self, val: []u8) -> void {
+        if self.col > 0 { self.put_byte(','); }
+        let p: i64 = val.ptr as i64;
+        let n: i64 = val.len as i64;
+        var need_q: bool = false;
+        var i: i64 = 0;
+        while i < n {
+            let c: i64 = load_u8(p + i);
+            if c == ',' || c == '"' || c == 10 || c == 13 { need_q = true; break; }
+            i += 1;
+        }
+        if !need_q {
+            self.ensure(n);
+            if n > 0 { memcpy(self.buf + self.len, p, n); }
+            self.len += n;
+        } else {
+            self.put_byte('"');
+            i = 0;
+            while i < n {
+                let c: i64 = load_u8(p + i);
+                if c == '"' { self.put_byte('"'); self.put_byte('"'); }
+                else { self.put_byte(c); }
+                i += 1;
+            }
+            self.put_byte('"');
+        }
+        self.col += 1;
+    }
+
+    fn field_i64(self, val: i64) -> void {
+        if self.col > 0 { self.put_byte(','); }
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append_i64(val);
+        self.ensure(sb.len);
+        memcpy(self.buf + self.len, sb.buf, sb.len);
+        self.len += sb.len;
+        sb.destroy();
+        self.col += 1;
+    }
+
+    fn end_row(self) -> void {
+        self.put_byte(10);
+        self.col = 0;
+    }
+
+    fn as_slice(self) -> []u8 { return make_slice(self.buf, self.len); }
+    fn destroy(self) -> void {
+        if self.buf != 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0; self.len = 0; self.cap = 0;
+        }
+    }
+}
+
+export class Csv {
+    // 解析单行 CSV 的字段数量（正确跳过引号内的逗号）
+    static fn field_count(line: []u8) -> i64 {
+        let p: i64 = line.ptr as i64;
+        let n: i64 = line.len as i64;
+        if n == 0 { return 0; }
+        var cnt: i64 = 1;
+        var in_q: bool = false;
+        var i: i64 = 0;
+        while i < n {
+            let c: i64 = load_u8(p + i);
+            if in_q {
+                if c == '"' {
+                    if i + 1 < n && load_u8(p + i + 1) == '"' { i += 2; continue; }
+                    in_q = false;
+                }
+            } else {
+                if c == '"' { in_q = true; }
+                else if c == ',' { cnt += 1; }
+            }
+            i += 1;
+        }
+        return cnt;
+    }
+
+    // 读取单行 CSV 的第 idx 个字段（自动去除外层引号并还原 "" 为 "）
+    static fn get_field(line: []u8, idx: i64) -> StringBuilder {
+        let p: i64 = line.ptr as i64;
+        let n: i64 = line.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(32);
+        var cur: i64 = 0;
+        var in_q: bool = false;
+        var i: i64 = 0;
+        while i < n {
+            let c: i64 = load_u8(p + i);
+            if in_q {
+                if c == '"' {
+                    if i + 1 < n && load_u8(p + i + 1) == '"' {
+                        if cur == idx { sb.append_byte('"'); }
+                        i += 2;
+                        continue;
+                    }
+                    in_q = false;
+                    i += 1;
+                    continue;
+                }
+                if cur == idx { sb.append_byte(c); }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_q = true;
+                i += 1;
+                continue;
+            }
+            if c == ',' {
+                if cur == idx { return sb; }
+                cur += 1;
+                i += 1;
+                continue;
+            }
+            if cur == idx { sb.append_byte(c); }
+            i += 1;
+        }
+        return sb;
+    }
+}

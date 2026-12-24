@@ -1,0 +1,71 @@
+// std/crypto.mirs
+// 跨平台密码学工具标准库：HMAC-SHA256 (RFC 2104 / RFC 4231) 与恒定时间比较（零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder } from "std/str";
+import { Sha256 } from "std/hash";
+import { Hex } from "std/encoding";
+
+// 恒定时间字节切片比较（抵御时序侧信道攻击，用于 Token / HMAC 签名校验）
+export fn constant_time_eq(a: []u8, b: []u8) -> bool {
+    let al: i64 = a.len as i64;
+    let bl: i64 = b.len as i64;
+    if al != bl { return false; }
+    let ap: i64 = a.ptr as i64;
+    let bp: i64 = b.ptr as i64;
+    var diff: i64 = 0;
+    var i: i64 = 0;
+    while i < al {
+        diff = diff | (load_u8(ap + i) ^ load_u8(bp + i));
+        i += 1;
+    }
+    return diff == 0;
+}
+
+export class HmacSha256 {
+    // 计算 HMAC-SHA256(key, msg) 并返回 64 位小写十六进制签名
+    static fn sign_hex(key: []u8, msg: []u8) -> StringBuilder {
+        var key_block: StringBuilder = StringBuilder.create_with_cap(64);
+        let klen: i64 = key.len as i64;
+        if klen > 64 {
+            var kh: StringBuilder = Sha256.hash_hex(key);
+            let (kraw, _) = Hex.decode(kh.as_slice());
+            key_block.append(kraw.as_slice());
+            kraw.destroy();
+            kh.destroy();
+        } else {
+            key_block.append(key);
+        }
+        while key_block.len < 64 {
+            key_block.append_byte(0);
+        }
+
+        // inner = SHA256((K ^ 0x36) || msg)
+        var inner_in: StringBuilder = StringBuilder.create_with_cap(64 + (msg.len as i64));
+        var i: i64 = 0;
+        while i < 64 {
+            inner_in.append_byte(load_u8(key_block.buf + i) ^ 0x36);
+            i += 1;
+        }
+        inner_in.append(msg);
+        var inner_hex: StringBuilder = Sha256.hash_hex(inner_in.as_slice());
+        let (inner_raw, _) = Hex.decode(inner_hex.as_slice());
+        inner_in.destroy();
+        inner_hex.destroy();
+
+        // outer = SHA256((K ^ 0x5c) || inner_raw)
+        var outer_in: StringBuilder = StringBuilder.create_with_cap(96);
+        i = 0;
+        while i < 64 {
+            outer_in.append_byte(load_u8(key_block.buf + i) ^ 0x5c);
+            i += 1;
+        }
+        outer_in.append(inner_raw.as_slice());
+        let out_hex: StringBuilder = Sha256.hash_hex(outer_in.as_slice());
+
+        inner_raw.destroy();
+        outer_in.destroy();
+        key_block.destroy();
+        return out_hex;
+    }
+}

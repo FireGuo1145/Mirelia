@@ -1,0 +1,231 @@
+// std/collections.mirs
+// 常用数据结构标准库：Stack (栈)、Queue (环形队列)、IntSet (开放寻址整数集合)（零 libc）
+
+import { load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, memcpy, PAGE_SIZE } from "std/mem";
+import { Error, ERR_INVALID } from "std/err";
+
+export class Stack {
+    buf: i64,
+    count: i64,
+    cap: i64,
+
+    static fn create(min_cap: i64) -> Stack {
+        var c: i64 = min_cap;
+        if c < 16 { c = 16; }
+        let bytes: i64 = ((c * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ptr: i64 = alloc_pages(bytes);
+        return Stack { buf: ptr, count: 0, cap: bytes / 8 };
+    }
+
+    fn push(self, val: i64) -> void {
+        if self.count >= self.cap {
+            let new_cap: i64 = self.cap * 2;
+            let new_buf: i64 = alloc_pages(new_cap * 8);
+            memcpy(new_buf, self.buf, self.count * 8);
+            free_pages(self.buf, self.cap * 8);
+            self.buf = new_buf;
+            self.cap = new_cap;
+        }
+        store_u64(self.buf + self.count * 8, val);
+        self.count += 1;
+    }
+
+    fn pop(self) -> (i64, Error) {
+        if self.count <= 0 {
+            return (0, Error.new(ERR_INVALID, "Stack is empty"));
+        }
+        self.count -= 1;
+        return (load_u64(self.buf + self.count * 8), Error.ok());
+    }
+
+    fn peek(self) -> (i64, Error) {
+        if self.count <= 0 {
+            return (0, Error.new(ERR_INVALID, "Stack is empty"));
+        }
+        return (load_u64(self.buf + (self.count - 1) * 8), Error.ok());
+    }
+
+    fn len(self) -> i64 { return self.count; }
+    fn is_empty(self) -> bool { return self.count == 0; }
+    fn clear(self) -> void { self.count = 0; }
+    fn destroy(self) -> void {
+        if self.buf != 0 {
+            free_pages(self.buf, self.cap * 8);
+            self.buf = 0; self.count = 0; self.cap = 0;
+        }
+    }
+}
+
+export class Queue {
+    buf: i64,
+    cap: i64,
+    head: i64,
+    tail: i64,
+    count: i64,
+
+    static fn create(min_cap: i64) -> Queue {
+        var c: i64 = min_cap;
+        if c < 16 { c = 16; }
+        let bytes: i64 = ((c * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let actual_cap: i64 = bytes / 8;
+        let ptr: i64 = alloc_pages(bytes);
+        return Queue { buf: ptr, cap: actual_cap, head: 0, tail: 0, count: 0 };
+    }
+
+    fn grow(self) -> void {
+        let new_cap: i64 = self.cap * 2;
+        let new_bytes: i64 = new_cap * 8;
+        let new_buf: i64 = alloc_pages(new_bytes);
+        var i: i64 = 0;
+        while i < self.count {
+            let idx: i64 = (self.head + i) % self.cap;
+            store_u64(new_buf + i * 8, load_u64(self.buf + idx * 8));
+            i += 1;
+        }
+        free_pages(self.buf, self.cap * 8);
+        self.buf = new_buf;
+        self.cap = new_cap;
+        self.head = 0;
+        self.tail = self.count;
+    }
+
+    fn enqueue(self, val: i64) -> void {
+        if self.count >= self.cap { self.grow(); }
+        store_u64(self.buf + self.tail * 8, val);
+        self.tail = (self.tail + 1) % self.cap;
+        self.count += 1;
+    }
+
+    fn dequeue(self) -> (i64, Error) {
+        if self.count <= 0 {
+            return (0, Error.new(ERR_INVALID, "Queue is empty"));
+        }
+        let v: i64 = load_u64(self.buf + self.head * 8);
+        self.head = (self.head + 1) % self.cap;
+        self.count -= 1;
+        return (v, Error.ok());
+    }
+
+    fn peek(self) -> (i64, Error) {
+        if self.count <= 0 {
+            return (0, Error.new(ERR_INVALID, "Queue is empty"));
+        }
+        return (load_u64(self.buf + self.head * 8), Error.ok());
+    }
+
+    fn len(self) -> i64 { return self.count; }
+    fn is_empty(self) -> bool { return self.count == 0; }
+    fn destroy(self) -> void {
+        if self.buf != 0 {
+            free_pages(self.buf, self.cap * 8);
+            self.buf = 0; self.cap = 0; self.count = 0;
+        }
+    }
+}
+
+// 槽位布局 (16 字节): [state: i64 (0=空, 1=占用, 2=墓碑), key: i64]
+export class IntSet {
+    slots: i64,
+    cap: i64,
+    count: i64,
+
+    static fn create(min_cap: i64) -> IntSet {
+        var c: i64 = 64;
+        while c < min_cap { c = c * 2; }
+        let bytes: i64 = ((c * 16 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ptr: i64 = alloc_pages(bytes);
+        memset(ptr, 0, bytes);
+        return IntSet { slots: ptr, cap: bytes / 16, count: 0 };
+    }
+
+    fn hash_idx(self, k: i64) -> i64 {
+        var h: i64 = k ^ ((k >> 33) & 0x7FFFFFFF);
+        h = h * -49064778989728563;
+        h = h ^ ((h >> 33) & 0x7FFFFFFF);
+        if h < 0 { h = -h; }
+        return h % self.cap;
+    }
+
+    fn rehash(self) -> void {
+        let old_slots: i64 = self.slots;
+        let old_cap: i64 = self.cap;
+        let new_cap: i64 = old_cap * 2;
+        let new_bytes: i64 = new_cap * 16;
+        let new_slots: i64 = alloc_pages(new_bytes);
+        memset(new_slots, 0, new_bytes);
+        self.slots = new_slots;
+        self.cap = new_cap;
+        self.count = 0;
+        var i: i64 = 0;
+        while i < old_cap {
+            if load_u64(old_slots + i * 16) == 1 {
+                self.insert(load_u64(old_slots + i * 16 + 8));
+            }
+            i += 1;
+        }
+        free_pages(old_slots, old_cap * 16);
+    }
+
+    fn insert(self, key: i64) -> bool {
+        if (self.count + 1) * 10 >= self.cap * 7 { self.rehash(); }
+        var idx: i64 = self.hash_idx(key);
+        var first_tomb: i64 = -1;
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 16);
+            if st == 0 {
+                let dst: i64 = first_tomb >= 0 ? first_tomb : idx;
+                store_u64(self.slots + dst * 16, 1);
+                store_u64(self.slots + dst * 16 + 8, key);
+                self.count += 1;
+                return true;
+            }
+            if st == 1 && load_u64(self.slots + idx * 16 + 8) == key {
+                return false;
+            }
+            if st == 2 && first_tomb < 0 { first_tomb = idx; }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+        return false;
+    }
+
+    fn contains(self, key: i64) -> bool {
+        var idx: i64 = self.hash_idx(key);
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 16);
+            if st == 0 { return false; }
+            if st == 1 && load_u64(self.slots + idx * 16 + 8) == key { return true; }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+        return false;
+    }
+
+    fn remove(self, key: i64) -> bool {
+        var idx: i64 = self.hash_idx(key);
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 16);
+            if st == 0 { return false; }
+            if st == 1 && load_u64(self.slots + idx * 16 + 8) == key {
+                store_u64(self.slots + idx * 16, 2);
+                self.count -= 1;
+                return true;
+            }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+        return false;
+    }
+
+    fn len(self) -> i64 { return self.count; }
+    fn destroy(self) -> void {
+        if self.slots != 0 {
+            free_pages(self.slots, self.cap * 16);
+            self.slots = 0; self.cap = 0; self.count = 0;
+        }
+    }
+}

@@ -1,0 +1,173 @@
+// std/regex.mirs
+// 跨平台 Glob 通配符匹配 (*, ?, [a-z]) 与轻量级正则引擎 (^, $, ., *, +, ?, \d, \w, \s, [a-z])（零 libc）
+
+import { load_u8 } from "std/cpu";
+
+fn glob_rec(pp: i64, pl: i64, pi: i64, tp: i64, tl: i64, ti: i64) -> bool {
+    if pi >= pl { return ti >= tl; }
+    let pc: i64 = load_u8(pp + pi);
+    if pc == '*' {
+        // 尝试匹配 0 个或多个字符
+        if glob_rec(pp, pl, pi + 1, tp, tl, ti) { return true; }
+        if ti < tl && glob_rec(pp, pl, pi, tp, tl, ti + 1) { return true; }
+        return false;
+    }
+    if ti >= tl { return false; }
+    let tc: i64 = load_u8(tp + ti);
+    if pc == '?' {
+        return glob_rec(pp, pl, pi + 1, tp, tl, ti + 1);
+    }
+    if pc == '[' {
+        var k: i64 = pi + 1;
+        var neg: bool = false;
+        if k < pl && (load_u8(pp + k) == '!' || load_u8(pp + k) == '^') {
+            neg = true;
+            k += 1;
+        }
+        var matched: bool = false;
+        while k < pl && load_u8(pp + k) != ']' {
+            let c1: i64 = load_u8(pp + k);
+            if k + 2 < pl && load_u8(pp + k + 1) == '-' && load_u8(pp + k + 2) != ']' {
+                let c2: i64 = load_u8(pp + k + 2);
+                if tc >= c1 && tc <= c2 { matched = true; }
+                k += 3;
+            } else {
+                if tc == c1 { matched = true; }
+                k += 1;
+            }
+        }
+        if k < pl && load_u8(pp + k) == ']' { k += 1; }
+        if neg { matched = !matched; }
+        if !matched { return false; }
+        return glob_rec(pp, pl, k, tp, tl, ti + 1);
+    }
+    if pc != tc { return false; }
+    return glob_rec(pp, pl, pi + 1, tp, tl, ti + 1);
+}
+
+export class Glob {
+    static fn match(pat: []u8, text: []u8) -> bool {
+        return glob_rec(pat.ptr as i64, pat.len as i64, 0, text.ptr as i64, text.len as i64, 0);
+    }
+}
+
+fn re_is_digit(c: i64) -> bool { return c >= '0' && c <= '9'; }
+fn re_is_word(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+fn re_is_space(c: i64) -> bool { return c == ' ' || c == 9 || c == 10 || c == 13; }
+
+// 返回单个原子的字节长度，并将是否匹配 tc 返回
+fn re_atom_len(pp: i64, pl: i64, pi: i64) -> i64 {
+    let c: i64 = load_u8(pp + pi);
+    if c == '\\' && pi + 1 < pl { return 2; }
+    if c == '[' {
+        var k: i64 = pi + 1;
+        while k < pl && load_u8(pp + k) != ']' { k += 1; }
+        if k < pl { return k - pi + 1; }
+    }
+    return 1;
+}
+
+fn re_atom_match(pp: i64, pl: i64, pi: i64, tc: i64) -> bool {
+    let c: i64 = load_u8(pp + pi);
+    if c == '.' { return tc != 10; }
+    if c == '\\' && pi + 1 < pl {
+        let esc: i64 = load_u8(pp + pi + 1);
+        if esc == 'd' { return re_is_digit(tc); }
+        if esc == 'w' { return re_is_word(tc); }
+        if esc == 's' { return re_is_space(tc); }
+        return tc == esc;
+    }
+    if c == '[' {
+        var k: i64 = pi + 1;
+        var neg: bool = false;
+        if k < pl && load_u8(pp + k) == '^' { neg = true; k += 1; }
+        var ok: bool = false;
+        while k < pl && load_u8(pp + k) != ']' {
+            let c1: i64 = load_u8(pp + k);
+            if k + 2 < pl && load_u8(pp + k + 1) == '-' && load_u8(pp + k + 2) != ']' {
+                let c2: i64 = load_u8(pp + k + 2);
+                if tc >= c1 && tc <= c2 { ok = true; }
+                k += 3;
+            } else {
+                if tc == c1 { ok = true; }
+                k += 1;
+            }
+        }
+        if neg { return !ok; }
+        return ok;
+    }
+    return tc == c;
+}
+
+fn re_match_here(pp: i64, pl: i64, pi: i64, tp: i64, tl: i64, ti: i64) -> bool {
+    if pi >= pl { return true; }
+    let pc: i64 = load_u8(pp + pi);
+    if pc == '$' && pi + 1 == pl { return ti == tl; }
+
+    let alen: i64 = re_atom_len(pp, pl, pi);
+    let next_pi: i64 = pi + alen;
+    var quant: i64 = 0;
+    if next_pi < pl {
+        let qc: i64 = load_u8(pp + next_pi);
+        if qc == '*' || qc == '+' || qc == '?' { quant = qc; }
+    }
+
+    if quant == '*' {
+        // 贪婪回溯：尽量多匹配再回退
+        var cur: i64 = ti;
+        while cur < tl && re_atom_match(pp, pl, pi, load_u8(tp + cur)) { cur += 1; }
+        while cur >= ti {
+            if re_match_here(pp, pl, next_pi + 1, tp, tl, cur) { return true; }
+            cur -= 1;
+        }
+        return false;
+    }
+    if quant == '+' {
+        if ti >= tl || !re_atom_match(pp, pl, pi, load_u8(tp + ti)) { return false; }
+        var cur: i64 = ti + 1;
+        while cur < tl && re_atom_match(pp, pl, pi, load_u8(tp + cur)) { cur += 1; }
+        while cur >= ti + 1 {
+            if re_match_here(pp, pl, next_pi + 1, tp, tl, cur) { return true; }
+            cur -= 1;
+        }
+        return false;
+    }
+    if quant == '?' {
+        if ti < tl && re_atom_match(pp, pl, pi, load_u8(tp + ti)) {
+            if re_match_here(pp, pl, next_pi + 1, tp, tl, ti + 1) { return true; }
+        }
+        return re_match_here(pp, pl, next_pi + 1, tp, tl, ti);
+    }
+
+    if ti < tl && re_atom_match(pp, pl, pi, load_u8(tp + ti)) {
+        return re_match_here(pp, pl, next_pi, tp, tl, ti + 1);
+    }
+    return false;
+}
+
+export class Pattern {
+    // 查找正则首次匹配位置，未找到返回 -1
+    static fn find(pat: []u8, text: []u8) -> i64 {
+        let pp: i64 = pat.ptr as i64;
+        let pl: i64 = pat.len as i64;
+        let tp: i64 = text.ptr as i64;
+        let tl: i64 = text.len as i64;
+        if pl == 0 { return 0; }
+        if load_u8(pp) == '^' {
+            if re_match_here(pp, pl, 1, tp, tl, 0) { return 0; }
+            return -1;
+        }
+        var pos: i64 = 0;
+        while pos <= tl {
+            if re_match_here(pp, pl, 0, tp, tl, pos) { return pos; }
+            pos += 1;
+        }
+        return -1;
+    }
+
+    static fn is_match(pat: []u8, text: []u8) -> bool {
+        return Pattern.find(pat, text) >= 0;
+    }
+}
