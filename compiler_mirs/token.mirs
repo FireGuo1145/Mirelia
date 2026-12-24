@@ -355,6 +355,12 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         if c == '|' && next_c == '|' {
             toks.push(TK_OROR); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
+        if c == '<' && next_c == '<' && i + 2 < slen && load_u8(src + i + 2) == '=' {
+            toks.push(TK_SHLEQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
+        }
+        if c == '>' && next_c == '>' && i + 2 < slen && load_u8(src + i + 2) == '=' {
+            toks.push(TK_SHREQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
+        }
         if c == '<' && next_c == '<' {
             toks.push(TK_SHL); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
@@ -384,12 +390,6 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         }
         if c == '|' && next_c == '=' {
             toks.push(TK_PIPEEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
-        }
-        if c == '<' && next_c == '<' && i + 2 < slen && load_u8(src + i + 2) == '=' {
-            toks.push(TK_SHLEQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
-        }
-        if c == '>' && next_c == '>' && i + 2 < slen && load_u8(src + i + 2) == '=' {
-            toks.push(TK_SHREQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
         }
         if c == '^' && next_c == '=' {
             toks.push(TK_CARETEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;

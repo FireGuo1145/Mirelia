@@ -123,25 +123,19 @@ jobs:
           ./build/mireliac_stage2 target list
 
           if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
-            ./build/mireliac_stage2 examples/full_verify.mirs \
-              --target aarch64-macos -o build/full_verify.o --build build/full_verify
-            ./build/full_verify
-
-            ./build/mireliac_stage2 examples/closures_generics_demo.mirs \
-              --target aarch64-macos -o build/closures_demo.o --build build/closures_demo
-            ./build/closures_demo
+            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo; do
+              ./build/mireliac_stage2 "examples/${demo}.mirs" \
+                --target aarch64-macos -o "build/${demo}.o" --build "build/${demo}"
+              "./build/${demo}"
+            done
           else
-            ./build/mireliac_stage2 examples/full_verify.mirs \
-              --target x86_64-linux --backend llvm -o build/full_verify.ll
-            clang -O2 -fno-builtin -Wno-override-module -c build/full_verify.ll -o build/full_verify.o
-            ld -static -e _start build/full_verify.o -o build/full_verify
-            ./build/full_verify
-
-            ./build/mireliac_stage2 examples/closures_generics_demo.mirs \
-              --target x86_64-linux --backend llvm -o build/closures_demo.ll
-            clang -O2 -fno-builtin -Wno-override-module -c build/closures_demo.ll -o build/closures_demo.o
-            ld -static -e _start build/closures_demo.o -o build/closures_demo
-            ./build/closures_demo
+            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo; do
+              ./build/mireliac_stage2 "examples/${demo}.mirs" \
+                --target x86_64-linux --backend llvm -o "build/${demo}.ll"
+              clang -O2 -fno-builtin -Wno-override-module -c "build/${demo}.ll" -o "build/${demo}.o"
+              ld -static -e _start "build/${demo}.o" -o "build/${demo}"
+              "./build/${demo}"
+            done
           fi
 
       - name: Package release artifacts

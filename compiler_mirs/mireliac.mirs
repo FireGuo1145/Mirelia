@@ -2525,7 +2525,7 @@ fn gen_asm_stmt() -> void {
 }
 
 fn is_compound_eq(k: i64) -> bool {
-    return k >= tk.TK_PLUSEQ && k <= tk.TK_CARETEQ;
+    return (k >= tk.TK_PLUSEQ && k <= tk.TK_CARETEQ) || k == tk.TK_SHLEQ || k == tk.TK_SHREQ;
 }
 
 fn skip_defer_stmt() -> void {
@@ -2577,6 +2577,8 @@ fn emit_arm64_compound_op(op: i64) -> void {
     }
     else if op == tk.TK_AMPEQ { emit_line("    and x0, x1, x0"); }
     else if op == tk.TK_PIPEEQ { emit_line("    orr x0, x1, x0"); }
+    else if op == tk.TK_SHLEQ { emit_line("    lsl x0, x1, x0"); }
+    else if op == tk.TK_SHREQ { emit_line("    asr x0, x1, x0"); }
     else { emit_line("    eor x0, x1, x0"); }
 }
 
@@ -4282,6 +4284,8 @@ fn ll_emit_compound_op(op: i64, lhs: i64, rhs: i64) -> i64 {
     else if op == tk.TK_PERCENTEQ { emit_s(" = srem i64 "); }
     else if op == tk.TK_AMPEQ { emit_s(" = and i64 "); }
     else if op == tk.TK_PIPEEQ { emit_s(" = or i64 "); }
+    else if op == tk.TK_SHLEQ { emit_s(" = shl i64 "); }
+    else if op == tk.TK_SHREQ { emit_s(" = ashr i64 "); }
     else { emit_s(" = xor i64 "); }
     ll_emit_tmp(lhs); emit_s(", "); ll_emit_tmp(rhs); emit_nl();
     return r;
@@ -5520,6 +5524,8 @@ fn emit_x64_compound_op(op: i64) -> void {
     else if op == tk.TK_PERCENTEQ { emit_line("    mov r11, rax"); emit_line("    mov rax, rcx"); emit_line("    cqo"); emit_line("    idiv r11"); emit_line("    mov rax, rdx"); }
     else if op == tk.TK_AMPEQ { emit_line("    and rax, rcx"); }
     else if op == tk.TK_PIPEEQ { emit_line("    or rax, rcx"); }
+    else if op == tk.TK_SHLEQ { emit_line("    mov r11, rax"); emit_line("    mov rax, rcx"); emit_line("    mov rcx, r11"); emit_line("    shl rax, cl"); }
+    else if op == tk.TK_SHREQ { emit_line("    mov r11, rax"); emit_line("    mov rax, rcx"); emit_line("    mov rcx, r11"); emit_line("    sar rax, cl"); }
     else { emit_line("    xor rax, rcx"); }
 }
 

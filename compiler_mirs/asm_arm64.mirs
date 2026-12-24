@@ -209,7 +209,7 @@ fn parse_reg(buf: i64, end: i64) -> i64 {
         g_lp = g_lp + 3;
         return 31;
     }
-    if g_lp < end && (load_u8(buf + g_lp) == 'x' || load_u8(buf + g_lp) == 'w') {
+    if g_lp < end && (load_u8(buf + g_lp) == 'x' || load_u8(buf + g_lp) == 'w' || load_u8(buf + g_lp) == 'd') {
         g_lp = g_lp + 1;
         return parse_int(buf, end);
     }
@@ -392,6 +392,58 @@ fn assemble_line(buf: i64, start: i64, end_raw: i64, cur_sect: i64) -> i64 {
             add_fixup(fkind, rt_r, 0, buf + g_lp, end - g_lp);
         }
         emit_insn(base_op | rt_r);
+        return cur_sect;
+    }
+
+    // Scalar IEEE-754 double (f64) FP instructions
+    if raw_eq(mptr, mlen, "fmov".ptr as i64, 4) {
+        let is_d_dst: bool = g_lp < end && load_u8(buf + g_lp) == 'd';
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        if is_d_dst { emit_insn(0x9E670000 | (rn << 5) | rd); }
+        else { emit_insn(0x9E660000 | (rn << 5) | rd); }
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "scvtf".ptr as i64, 5) {
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0x9E620000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "fcvtzs".ptr as i64, 6) {
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0x9E780000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "fadd".ptr as i64, 4) || raw_eq(mptr, mlen, "fsub".ptr as i64, 4) ||
+       raw_eq(mptr, mlen, "fmul".ptr as i64, 4) || raw_eq(mptr, mlen, "fdiv".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rm: i64 = parse_reg(buf, end);
+        var fop: i64 = 0x1E602800;
+        if raw_eq(mptr, mlen, "fsub".ptr as i64, 4) { fop = 0x1E603800; }
+        else if raw_eq(mptr, mlen, "fmul".ptr as i64, 4) { fop = 0x1E600800; }
+        else if raw_eq(mptr, mlen, "fdiv".ptr as i64, 4) { fop = 0x1E601800; }
+        emit_insn(fop | (rm << 16) | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "fsqrt".ptr as i64, 5) {
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0x1E61C000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "fneg".ptr as i64, 4) {
+        let rd: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rn: i64 = parse_reg(buf, end);
+        emit_insn(0x1E614000 | (rn << 5) | rd);
+        return cur_sect;
+    }
+    if raw_eq(mptr, mlen, "fcmp".ptr as i64, 4) {
+        let rn: i64 = parse_reg(buf, end); skip_comma(buf, end);
+        let rm: i64 = parse_reg(buf, end);
+        emit_insn(0x1E602000 | (rm << 16) | (rn << 5));
         return cur_sect;
     }
 

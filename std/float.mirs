@@ -1,0 +1,26 @@
+// std/float.mirs
+// IEEE-754 双精度浮点数 (f64) 跨平台标准库（底层 100% 硬件 FPU/SSE2 内联汇编，零 libc）
+
+import * as fpu from "target/fpu";
+
+export fn from_i64(x: i64) -> i64 { return fpu.f64_from_i64(x); }
+export fn to_i64(x: i64) -> i64 { return fpu.f64_to_i64(x); }
+export fn add(a: i64, b: i64) -> i64 { return fpu.f64_add(a, b); }
+export fn sub(a: i64, b: i64) -> i64 { return fpu.f64_sub(a, b); }
+export fn mul(a: i64, b: i64) -> i64 { return fpu.f64_mul(a, b); }
+export fn div(a: i64, b: i64) -> i64 { return fpu.f64_div(a, b); }
+export fn sqrt(a: i64) -> i64 { return fpu.f64_sqrt(a); }
+export fn neg(a: i64) -> i64 { return fpu.f64_neg(a); }
+export fn lt(a: i64, b: i64) -> bool { return fpu.f64_lt(a, b); }
+export fn le(a: i64, b: i64) -> bool { return fpu.f64_le(a, b); }
+export fn gt(a: i64, b: i64) -> bool { return fpu.f64_gt(a, b); }
+export fn ge(a: i64, b: i64) -> bool { return fpu.f64_ge(a, b); }
+export fn eq(a: i64, b: i64) -> bool { return fpu.f64_eq(a, b); }
+
+// 从整数部分与小数部分构造精确 IEEE-754 f64（如 3.14 => from_dec(3, 14, 100)）
+export fn from_dec(int_part: i64, frac_part: i64, scale: i64) -> i64 {
+    let ip: i64 = fpu.f64_from_i64(int_part);
+    if frac_part == 0 { return ip; }
+    let fp: i64 = fpu.f64_div(fpu.f64_from_i64(frac_part), fpu.f64_from_i64(scale));
+    return fpu.f64_add(ip, fp);
+}
