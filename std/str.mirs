@@ -1,10 +1,18 @@
 // std/str.mirs
 // 字节切片工具、C 字符串测量与自动扩容 StringBuilder 类（零内置函数）
 
-import { load_u8, store_u8 } from "std/cpu";
+import { load_u8, store_u8, store_u64 } from "std/cpu";
 import { memcmp, memcpy, alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 import { pal_write } from "target/pal_fs";
 import { Error, ERR_INVALID } from "std/err";
+
+export fn make_slice(ptr: i64, slen: i64) -> []u8 {
+    var s: []u8 = "";
+    let p: i64 = &s as i64;
+    store_u64(p, ptr);
+    store_u64(p + 8, slen);
+    return s;
+}
 
 export fn len(s: []u8) -> i64 {
     return s.len as i64;
@@ -130,6 +138,11 @@ export class StringBuilder {
             i = i + 1;
         }
         return digits;
+    }
+
+    // 返回当前缓冲区内容的 []u8 切片视图
+    fn as_slice(self) -> []u8 {
+        return make_slice(self.buf, self.len);
     }
 
     // 返回以 '\0' 结尾的 C 字符串地址（不增加逻辑 len）

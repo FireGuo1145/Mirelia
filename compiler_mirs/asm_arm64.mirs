@@ -17,7 +17,7 @@ var a_arena_off: i64 = 0;
 fn a_alloc(bytes: i64) -> i64 {
     let al: i64 = ((bytes + 7) / 8) * 8;
     if a_arena == 0 {
-        a_arena = alloc_pages(16777216); // 16MB demand-paged
+        a_arena = alloc_pages(33554432); // 32MB demand-paged
         a_arena_off = 0;
     }
     let p: i64 = a_arena + a_arena_off;
@@ -93,29 +93,29 @@ fn asm_init() -> void {
     g_data_len = 0;
 
     g_sym_cnt = 0;
-    g_sym_nptr = a_alloc(8192 * 8);
-    g_sym_nlen = a_alloc(8192 * 8);
-    g_sym_sect = a_alloc(8192 * 8);
-    g_sym_off = a_alloc(8192 * 8);
-    g_sym_globl = a_alloc(8192 * 8);
+    g_sym_nptr = a_alloc(32768 * 8);
+    g_sym_nlen = a_alloc(32768 * 8);
+    g_sym_sect = a_alloc(32768 * 8);
+    g_sym_off = a_alloc(32768 * 8);
+    g_sym_globl = a_alloc(32768 * 8);
 
     g_numlbl_cnt = 0;
-    g_numlbl_num = a_alloc(4096 * 8);
-    g_numlbl_off = a_alloc(4096 * 8);
+    g_numlbl_num = a_alloc(8192 * 8);
+    g_numlbl_off = a_alloc(8192 * 8);
 
     g_fix_cnt = 0;
-    g_fix_off = a_alloc(16384 * 8);
-    g_fix_kind = a_alloc(16384 * 8);
-    g_fix_extra = a_alloc(16384 * 8);
-    g_fix_isnum = a_alloc(16384 * 8);
-    g_fix_tptr = a_alloc(16384 * 8);
-    g_fix_tlen = a_alloc(16384 * 8);
+    g_fix_off = a_alloc(65536 * 8);
+    g_fix_kind = a_alloc(65536 * 8);
+    g_fix_extra = a_alloc(65536 * 8);
+    g_fix_isnum = a_alloc(65536 * 8);
+    g_fix_tptr = a_alloc(65536 * 8);
+    g_fix_tlen = a_alloc(65536 * 8);
 
     g_rel_cnt = 0;
-    g_rel_addr = a_alloc(16384 * 8);
-    g_rel_sym = a_alloc(16384 * 8);
-    g_rel_pcrel = a_alloc(16384 * 8);
-    g_rel_type = a_alloc(16384 * 8);
+    g_rel_addr = a_alloc(65536 * 8);
+    g_rel_sym = a_alloc(65536 * 8);
+    g_rel_pcrel = a_alloc(65536 * 8);
+    g_rel_type = a_alloc(65536 * 8);
 }
 
 fn find_or_add_sym(ptr: i64, len: i64) -> i64 {
@@ -375,7 +375,10 @@ fn assemble_line(buf: i64, start: i64, end_raw: i64, cur_sect: i64) -> i64 {
         emit_insn(0x54000000 | cc);
         return cur_sect;
     }
-    if raw_eq(mptr, mlen, "cbz".ptr as i64, 3) {
+    if raw_eq(mptr, mlen, "cbz".ptr as i64, 3) || raw_eq(mptr, mlen, "cbnz".ptr as i64, 4) {
+        var fkind: i64 = 2;
+        var base_op: i64 = 0xB4000000;
+        if mlen == 4 { fkind = 4; base_op = 0xB5000000; }
         let rt_r: i64 = parse_reg(buf, end);
         skip_comma(buf, end);
         let last_ch: i64 = load_u8(buf + end - 1);
@@ -384,11 +387,11 @@ fn assemble_line(buf: i64, start: i64, end_raw: i64, cur_sect: i64) -> i64 {
             let lnum: i64 = parse_int(buf, end - 1);
             var dir: i64 = 1;
             if last_ch == 'b' { dir = 2; }
-            add_fixup(2, rt_r, dir, lnum, 0);
+            add_fixup(fkind, rt_r, dir, lnum, 0);
         } else {
-            add_fixup(2, rt_r, 0, buf + g_lp, end - g_lp);
+            add_fixup(fkind, rt_r, 0, buf + g_lp, end - g_lp);
         }
-        emit_insn(0xB4000000 | rt_r);
+        emit_insn(base_op | rt_r);
         return cur_sect;
     }
 
@@ -734,6 +737,8 @@ fn resolve_fixups() -> void {
             put_u32(g_text_buf, foff, 0xB4000000 | ((rel_words & 524287) << 5) | extra);
         } else if kind == 3 {
             put_u32(g_text_buf, foff, 0x54000000 | ((rel_words & 524287) << 5) | extra);
+        } else if kind == 4 {
+            put_u32(g_text_buf, foff, 0xB5000000 | ((rel_words & 524287) << 5) | extra);
         }
         i = i + 1;
     }

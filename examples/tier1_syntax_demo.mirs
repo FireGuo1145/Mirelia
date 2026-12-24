@@ -1,0 +1,146 @@
+// examples/tier1_syntax_demo.mirs
+// 第一梯队语法验证：
+//   1. && / || 真正短路求值（防空指针解引用 + 副作用验证）
+//   2. 局部变量与双返回值解构类型推导（省略 : Type）
+//   3. 双返回值错误传播操作符 ?（let v = call()?; 与 call()?;）
+//   4. 模板字符串插值（`Hello ${name}, port=${port}`）
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { load_u8 } from "std/cpu";
+import { Error, ERR_INVALID } from "std/err";
+import { StringBuilder, Str } from "std/str";
+
+struct Point {
+    x: i64,
+    y: i64
+}
+
+var g_side_effects: i64 = 0;
+
+fn bump() -> bool {
+    g_side_effects += 1;
+    return true;
+}
+
+fn safe_div(a: i64, b: i64) -> (i64, Error) {
+    if b == 0 {
+        return (0, Error.new(ERR_INVALID, "division by zero"));
+    }
+    return (a / b, Error.ok());
+}
+
+fn check_positive(v: i64) -> (i64, Error) {
+    if v <= 0 {
+        return (0, Error.new(ERR_INVALID, "must be positive"));
+    }
+    return (v, Error.ok());
+}
+
+fn pipeline_calc(a: i64, b: i64) -> (i64, Error) {
+    let q = safe_div(a, b)?;
+    check_positive(q)?;
+    return (q + 100, Error.ok());
+}
+
+fn make_point_checked(a: i64, b: i64) -> (Point, Error) {
+    let q = safe_div(a, b)?;
+    return (Point { x: q, y: q * 2 }, Error.ok());
+}
+
+fn format_info(name: []u8, port: i64) -> []u8 {
+    let msg = `Service=${name}, Port=${port}, Next=${port + 1}`;
+    return msg;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed = 0;
+
+    // 1. Short-circuit && (null pointer guard — would SIGSEGV without short-circuit!)
+    let null_ptr: i64 = 0;
+    if null_ptr != 0 && load_u8(null_ptr) == 'A' {
+        out.writeln("[FAIL] short-circuit && null guard");
+        return 1;
+    }
+    passed += 1;
+
+    // 2. Short-circuit && / || side-effect check
+    g_side_effects = 0;
+    let r1 = false && bump();
+    let r2 = true || bump();
+    if !r1 && r2 && g_side_effects == 0 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] short-circuit side effects");
+        return 1;
+    }
+
+    // 3. Local type inference (scalar, slice, struct, method, tuple)
+    let x = 21;
+    let s = "Mirelia";
+    let pt = Point { x: x, y: x * 2 };
+    var sb = StringBuilder.create();
+    sb.append(s);
+    let sl = sb.as_slice();
+    let (q0, e0) = safe_div(84, 2);
+    if !e0.is_err() && q0 == 42 && pt.x + pt.y == 63 && Str.eq(sl, "Mirelia") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] local type inference");
+        return 1;
+    }
+    sb.destroy();
+
+    // 4. Error propagation ? (success path)
+    let (res1, err1) = pipeline_calc(84, 2);
+    if !err1.is_err() && res1 == 142 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] ? operator success path");
+        return 1;
+    }
+
+    // 5. Error propagation ? (error path)
+    let (_, err2) = pipeline_calc(10, 0);
+    if err2.is_err() && Str.eq(err2.msg, "division by zero") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] ? operator div-by-zero propagation");
+        return 1;
+    }
+
+    // 6. Error propagation ? (bare statement check_positive)
+    let (_, err3) = pipeline_calc(-10, 2);
+    if err3.is_err() && Str.eq(err3.msg, "must be positive") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] ? operator bare statement propagation");
+        return 1;
+    }
+
+    // 7. Error propagation ? in struct-returning function
+    let (pt2, err4) = make_point_checked(20, 4);
+    let (_, err5) = make_point_checked(20, 0);
+    if !err4.is_err() && pt2.x == 5 && pt2.y == 10 && err5.is_err() {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] ? operator struct return");
+        return 1;
+    }
+
+    // 8. Template string interpolation
+    let info = format_info("Yumeri", 8080);
+    if Str.eq(info, "Service=Yumeri, Port=8080, Next=8081") {
+        passed += 1;
+    } else {
+        out.write("[FAIL] template string got: ");
+        out.writeln(info);
+        return 1;
+    }
+
+    out.writeln(`=== Tier 1 Syntax Demo: ${passed}/8 PASSED ===`);
+    if passed == 8 { return 0; }
+    return 1;
+}
