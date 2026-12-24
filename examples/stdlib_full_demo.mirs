@@ -1,0 +1,151 @@
+// examples/stdlib_full_demo.mirs
+// 标准库扩展全套验证：
+//   1. std/rand   — Rng (from_seed, next_range, shuffle)
+//   2. std/hash   — FNV-1a 64-bit, CRC32 (IEEE 802.3), SHA-256 (标准 NIST 测试向量)
+//   3. std/encoding — Hex / Base64 / Url 编解码
+//   4. std/sort   — quicksort, reverse, is_sorted, binary_search, unique
+//   5. std/fmt    — i64_to_hex, i64_to_bin, f64_to_str, pad_left, pad_right
+//   6. std/buf    — ByteBuf 大小端读写 + EOF 错误检查
+//   7. std/str    — Str.trim / to_upper / to_lower / replace / repeat / split_count / split_at
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Str, StringBuilder } from "std/str";
+import { Rng } from "std/rand";
+import { fnv1a_64, crc32, Sha256 } from "std/hash";
+import { Hex, Base64, Url } from "std/encoding";
+import { Sort } from "std/sort";
+import { Fmt } from "std/fmt";
+import { ByteBuf } from "std/buf";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed = 0;
+
+    // 1. std/rand: deterministic PRNG + range + shuffle
+    var rng1 = Rng.from_seed(12345);
+    var rng2 = Rng.from_seed(12345);
+    let r1 = rng1.next_range(10, 100);
+    let r2 = rng2.next_range(10, 100);
+    let deck = [1, 2, 3, 4, 5, 6, 7, 8];
+    rng1.shuffle(deck);
+    var deck_sum = 0;
+    for card in deck { deck_sum += card; }
+    if r1 == r2 && r1 >= 10 && r1 < 100 && deck_sum == 36 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/rand");
+        return 1;
+    }
+
+    // 2. std/hash: FNV-1a, CRC32("123456789") == 0xCBF43926, SHA-256("abc")
+    let c32 = crc32("123456789");
+    let h64 = fnv1a_64("Mirelia");
+    var sha_abc = Sha256.hash_hex("abc");
+    let expected_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    if c32 == 0xCBF43926 && h64 != 0 && Str.eq(sha_abc.as_slice(), expected_sha) {
+        passed += 1;
+    } else {
+        out.write("[FAIL] std/hash sha=");
+        out.writeln(sha_abc.as_slice());
+        return 1;
+    }
+    sha_abc.destroy();
+
+    // 3. std/encoding: Hex, Base64, Url round-trips
+    var hx = Hex.encode("Mirelia");
+    let (hx_dec, hx_err) = Hex.decode(hx.as_slice());
+    var b64 = Base64.encode("Hello, Mirelia!");
+    let (b64_dec, b64_err) = Base64.decode(b64.as_slice());
+    var uenc = Url.encode("a b+c=1&x=2");
+    var udec = Url.decode(uenc.as_slice());
+    if !hx_err.is_err() && Str.eq(hx_dec.as_slice(), "Mirelia") &&
+       !b64_err.is_err() && Str.eq(b64.as_slice(), "SGVsbG8sIE1pcmVsaWEh") &&
+       Str.eq(b64_dec.as_slice(), "Hello, Mirelia!") &&
+       Str.eq(udec.as_slice(), "a b+c=1&x=2") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/encoding");
+        return 1;
+    }
+    hx.destroy(); hx_dec.destroy(); b64.destroy(); b64_dec.destroy(); uenc.destroy(); udec.destroy();
+
+    // 4. std/sort: quicksort, is_sorted, binary_search, unique, reverse
+    let arr = [42, 7, 19, 7, 100, 3, 42, 19];
+    Sort.quicksort(arr);
+    let sorted_ok = Sort.is_sorted(arr);
+    let idx42 = Sort.binary_search(arr, 42);
+    let ulen = Sort.unique(arr);
+    Sort.reverse(arr);
+    if sorted_ok && idx42 >= 0 && arr.get(idx42) != 0 && ulen == 5 && arr.get(0) == 100 && arr.get(4) == 3 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/sort");
+        return 1;
+    }
+
+    // 5. std/fmt: hex, bin, f64_to_str, pad_left, pad_right
+    var f_hex = Fmt.i64_to_hex(0xBEEF);
+    var f_bin = Fmt.i64_to_bin(42);
+    let pi: f64 = 3.14159;
+    var f_pi = Fmt.f64_to_str(pi, 3);
+    var f_pl = Fmt.pad_left("7", 4, '0');
+    var f_pr = Fmt.pad_right("hi", 5, '.');
+    if Str.eq(f_hex.as_slice(), "0xbeef") && Str.eq(f_bin.as_slice(), "0b101010") &&
+       Str.eq(f_pi.as_slice(), "3.142") && Str.eq(f_pl.as_slice(), "0007") &&
+       Str.eq(f_pr.as_slice(), "hi...") {
+        passed += 1;
+    } else {
+        out.write("[FAIL] std/fmt pi=");
+        out.writeln(f_pi.as_slice());
+        return 1;
+    }
+    f_hex.destroy(); f_bin.destroy(); f_pi.destroy(); f_pl.destroy(); f_pr.destroy();
+
+    // 6. std/buf: ByteBuf BE/LE round-trip + EOF error
+    var bb = ByteBuf.create();
+    bb.write_u8(0xAB);
+    bb.write_u16_be(0x1234);
+    bb.write_u32_le(0xDEADBEEF);
+    bb.write_u64_be(0x0102030405060708);
+    bb.rewind();
+    let (v8, e8) = bb.read_u8();
+    let (v16, e16) = bb.read_u16_be();
+    let (v32, e32) = bb.read_u32_le();
+    let (v64, e64) = bb.read_u64_be();
+    let (_, e_eof) = bb.read_u8();
+    if !e8.is_err() && v8 == 0xAB &&
+       !e16.is_err() && v16 == 0x1234 &&
+       !e32.is_err() && v32 == 0xDEADBEEF &&
+       !e64.is_err() && v64 == 0x0102030405060708 &&
+       e_eof.is_err() {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/buf");
+        return 1;
+    }
+    bb.destroy();
+
+    // 7. Enhanced std/str: trim, to_upper, to_lower, replace, repeat, split
+    let trimmed = Str.trim("  \t Hello Mirelia \r\n ");
+    var up = Str.to_upper("mirelia");
+    var lo = Str.to_lower("MIRELIA");
+    var rep = Str.replace("foo-bar-foo", "foo", "baz");
+    var rpt = Str.repeat("ab", 3);
+    let sc = Str.split_count("a,b,c,d", ',');
+    let s2 = Str.split_at("a,b,c,d", ',', 2);
+    if Str.eq(trimmed, "Hello Mirelia") && Str.eq(up.as_slice(), "MIRELIA") &&
+       Str.eq(lo.as_slice(), "mirelia") && Str.eq(rep.as_slice(), "baz-bar-baz") &&
+       Str.eq(rpt.as_slice(), "ababab") && sc == 4 && Str.eq(s2, "c") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/str enhancements");
+        return 1;
+    }
+    up.destroy(); lo.destroy(); rep.destroy(); rpt.destroy();
+
+    out.writeln(`=== Stdlib Full Demo: ${passed}/7 PASSED ===`);
+    if passed == 7 { return 0; }
+    return 1;
+}

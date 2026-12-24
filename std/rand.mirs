@@ -1,0 +1,56 @@
+// std/rand.mirs
+// 跨平台伪随机数生成器 (xorshift64* / splitmix64)，纯 Mirelia 实现，零 libc
+
+import { Time } from "std/time";
+import { Vec } from "std/vec";
+
+export class Rng {
+    state: i64,
+
+    static fn from_seed(seed: i64) -> Rng {
+        var s: i64 = seed;
+        if s == 0 { s = 0x9E3779B97F4A7C15; }
+        return Rng { state: s };
+    }
+
+    static fn from_time() -> Rng {
+        let t: i64 = Time.now_us();
+        return Rng.from_seed(t ^ 0x517CC1B727220A95);
+    }
+
+    // 生成下一个非负 63 位伪随机数 (0 .. 0x7FFFFFFFFFFFFFFF)
+    fn next_i64(self) -> i64 {
+        var x: i64 = self.state;
+        // xorshift64* (使用无符号安全掩码避免符号位算术右移污染)
+        x = x ^ ((x >> 12) & 0x000FFFFFFFFFFFFF);
+        x = x ^ (x << 25);
+        x = x ^ ((x >> 27) & 0x0000001FFFFFFFFF);
+        self.state = x;
+        let mixed: i64 = x * 2685821657736338717;
+        return mixed & 0x7FFFFFFFFFFFFFFF;
+    }
+
+    // 生成 [min_val, max_val) 区间内的随机整数
+    fn next_range(self, min_val: i64, max_val: i64) -> i64 {
+        if max_val <= min_val { return min_val; }
+        let span: i64 = max_val - min_val;
+        let r: i64 = self.next_i64();
+        return min_val + (r % span);
+    }
+
+    fn next_bool(self) -> bool {
+        return (self.next_i64() & 1) == 1;
+    }
+
+    // Fisher-Yates 原地洗牌
+    fn shuffle(self, mut v: Vec) -> void {
+        var i: i64 = v.len - 1;
+        while i > 0 {
+            let j: i64 = self.next_range(0, i + 1);
+            let tmp: i64 = v.get(i);
+            v.set(i, v.get(j));
+            v.set(j, tmp);
+            i -= 1;
+        }
+    }
+}

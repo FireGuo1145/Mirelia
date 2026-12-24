@@ -1,0 +1,81 @@
+// std/sort.mirs
+// 跨平台排序与二分查找算法库（基于 std/vec，零 libc）
+
+import { Vec } from "std/vec";
+
+fn qsort_range(mut v: Vec, lo: i64, hi: i64) -> void {
+    if lo >= hi { return; }
+    let pivot: i64 = v.get((lo + hi) / 2);
+    var i: i64 = lo;
+    var j: i64 = hi;
+    while i <= j {
+        while v.get(i) < pivot { i += 1; }
+        while v.get(j) > pivot { j -= 1; }
+        if i <= j {
+            let tmp: i64 = v.get(i);
+            v.set(i, v.get(j));
+            v.set(j, tmp);
+            i += 1;
+            j -= 1;
+        }
+    }
+    if lo < j { qsort_range(v, lo, j); }
+    if i < hi { qsort_range(v, i, hi); }
+}
+
+export class Sort {
+    static fn quicksort(mut v: Vec) -> void {
+        if v.len <= 1 { return; }
+        qsort_range(v, 0, v.len - 1);
+    }
+
+    static fn reverse(mut v: Vec) -> void {
+        var l: i64 = 0;
+        var r: i64 = v.len - 1;
+        while l < r {
+            let tmp: i64 = v.get(l);
+            v.set(l, v.get(r));
+            v.set(r, tmp);
+            l += 1;
+            r -= 1;
+        }
+    }
+
+    static fn is_sorted(v: Vec) -> bool {
+        var i: i64 = 1;
+        while i < v.len {
+            if v.get(i - 1) > v.get(i) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    static fn binary_search(v: Vec, target: i64) -> i64 {
+        var lo: i64 = 0;
+        var hi: i64 = v.len - 1;
+        while lo <= hi {
+            let mid: i64 = lo + (hi - lo) / 2;
+            let mv: i64 = v.get(mid);
+            if mv == target { return mid; }
+            if mv < target { lo = mid + 1; }
+            else { hi = mid - 1; }
+        }
+        return -1;
+    }
+
+    // 对已排序的 Vec 原地去重，返回去重后的新长度
+    static fn unique(mut v: Vec) -> i64 {
+        if v.len <= 1 { return v.len; }
+        var w: i64 = 1;
+        var r: i64 = 1;
+        while r < v.len {
+            if v.get(r) != v.get(w - 1) {
+                v.set(w, v.get(r));
+                w += 1;
+            }
+            r += 1;
+        }
+        v.len = w;
+        return w;
+    }
+}

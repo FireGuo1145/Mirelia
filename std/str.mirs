@@ -244,4 +244,114 @@ export class Str {
         if neg { return (-val, Error.ok()); }
         return (val, Error.ok());
     }
+
+    static fn trim_left(s: []u8) -> []u8 {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var i: i64 = 0;
+        while i < sl {
+            let c: i64 = load_u8(sp + i);
+            if c == ' ' || c == 9 || c == 10 || c == 13 { i += 1; } else { break; }
+        }
+        return make_slice(sp + i, sl - i);
+    }
+
+    static fn trim_right(s: []u8) -> []u8 {
+        let sp: i64 = s.ptr as i64;
+        var e: i64 = s.len as i64;
+        while e > 0 {
+            let c: i64 = load_u8(sp + e - 1);
+            if c == ' ' || c == 9 || c == 10 || c == 13 { e -= 1; } else { break; }
+        }
+        return make_slice(sp, e);
+    }
+
+    static fn trim(s: []u8) -> []u8 {
+        return Str.trim_right(Str.trim_left(s));
+    }
+
+    static fn to_upper(s: []u8) -> StringBuilder {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(sl + 1);
+        var i: i64 = 0;
+        while i < sl {
+            let c: i64 = load_u8(sp + i);
+            if c >= 'a' && c <= 'z' { sb.append_byte(c - 32); } else { sb.append_byte(c); }
+            i += 1;
+        }
+        return sb;
+    }
+
+    static fn to_lower(s: []u8) -> StringBuilder {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(sl + 1);
+        var i: i64 = 0;
+        while i < sl {
+            let c: i64 = load_u8(sp + i);
+            if c >= 'A' && c <= 'Z' { sb.append_byte(c + 32); } else { sb.append_byte(c); }
+            i += 1;
+        }
+        return sb;
+    }
+
+    static fn replace(s: []u8, old_s: []u8, new_s: []u8) -> StringBuilder {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        let op: i64 = old_s.ptr as i64;
+        let ol: i64 = old_s.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(sl + 16);
+        if ol <= 0 { sb.append(s); return sb; }
+        var i: i64 = 0;
+        while i < sl {
+            if i + ol <= sl && raw_eq(sp + i, ol, op, ol) {
+                sb.append(new_s);
+                i += ol;
+            } else {
+                sb.append_byte(load_u8(sp + i));
+                i += 1;
+            }
+        }
+        return sb;
+    }
+
+    static fn repeat(s: []u8, count: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap((s.len as i64) * count + 1);
+        var i: i64 = 0;
+        while i < count {
+            sb.append(s);
+            i += 1;
+        }
+        return sb;
+    }
+
+    static fn split_count(s: []u8, delim: i64) -> i64 {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var cnt: i64 = 1;
+        var i: i64 = 0;
+        while i < sl {
+            if load_u8(sp + i) == delim { cnt += 1; }
+            i += 1;
+        }
+        return cnt;
+    }
+
+    static fn split_at(s: []u8, delim: i64, idx: i64) -> []u8 {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var cur: i64 = 0;
+        var start: i64 = 0;
+        var i: i64 = 0;
+        while i <= sl {
+            if i == sl || load_u8(sp + i) == delim {
+                if cur == idx { return make_slice(sp + start, i - start); }
+                cur += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return "";
+    }
 }

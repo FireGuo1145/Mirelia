@@ -1,0 +1,208 @@
+// std/hash.mirs
+// 跨平台哈希标准库：FNV-1a 64-bit、CRC32 (IEEE 802.3)、SHA-256（纯 Mirelia 实现，零 libc）
+
+import { load_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder } from "std/str";
+
+const M32: i64 = 4294967295; // 0xFFFFFFFF
+
+fn ror32(x: i64, n: i64) -> i64 {
+    let v: i64 = x & M32;
+    return (((v >> n) & M32) | ((v << (32 - n)) & M32)) & M32;
+}
+
+fn shr32(x: i64, n: i64) -> i64 {
+    return ((x & M32) >> n) & M32;
+}
+
+export fn fnv1a_64(data: []u8) -> i64 {
+    var h: i64 = -3750763034362895579; // 0xCBF29CE484222325
+    let ptr: i64 = data.ptr as i64;
+    let n: i64 = data.len as i64;
+    var i: i64 = 0;
+    while i < n {
+        h = h ^ load_u8(ptr + i);
+        h = h * 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+export fn crc32(data: []u8) -> i64 {
+    var crc: i64 = M32;
+    let ptr: i64 = data.ptr as i64;
+    let n: i64 = data.len as i64;
+    var i: i64 = 0;
+    while i < n {
+        crc = (crc ^ load_u8(ptr + i)) & M32;
+        var b: i64 = 0;
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (shr32(crc, 1) ^ 0xEDB88320) & M32;
+            } else {
+                crc = shr32(crc, 1);
+            }
+            b += 1;
+        }
+        i += 1;
+    }
+    return (crc ^ M32) & M32;
+}
+
+fn sha256_k(idx: i64) -> i64 {
+    if idx == 0 { return 0x428a2f98; }  if idx == 1 { return 0x71374491; }
+    if idx == 2 { return 0xb5c0fbcf; }  if idx == 3 { return 0xe9b5dba5; }
+    if idx == 4 { return 0x3956c25b; }  if idx == 5 { return 0x59f111f1; }
+    if idx == 6 { return 0x923f82a4; }  if idx == 7 { return 0xab1c5ed5; }
+    if idx == 8 { return 0xd807aa98; }  if idx == 9 { return 0x12835b01; }
+    if idx == 10 { return 0x243185be; } if idx == 11 { return 0x550c7dc3; }
+    if idx == 12 { return 0x72be5d74; } if idx == 13 { return 0x80deb1fe; }
+    if idx == 14 { return 0x9bdc06a7; } if idx == 15 { return 0xc19bf174; }
+    if idx == 16 { return 0xe49b69c1; } if idx == 17 { return 0xefbe4786; }
+    if idx == 18 { return 0x0fc19dc6; } if idx == 19 { return 0x240ca1cc; }
+    if idx == 20 { return 0x2de92c6f; } if idx == 21 { return 0x4a7484aa; }
+    if idx == 22 { return 0x5cb0a9dc; } if idx == 23 { return 0x76f988da; }
+    if idx == 24 { return 0x983e5152; } if idx == 25 { return 0xa831c66d; }
+    if idx == 26 { return 0xb00327c8; } if idx == 27 { return 0xbf597fc7; }
+    if idx == 28 { return 0xc6e00bf3; } if idx == 29 { return 0xd5a79147; }
+    if idx == 30 { return 0x06ca6351; } if idx == 31 { return 0x14292967; }
+    if idx == 32 { return 0x27b70a85; } if idx == 33 { return 0x2e1b2138; }
+    if idx == 34 { return 0x4d2c6dfc; } if idx == 35 { return 0x53380d13; }
+    if idx == 36 { return 0x650a7354; } if idx == 37 { return 0x766a0abb; }
+    if idx == 38 { return 0x81c2c92e; } if idx == 39 { return 0x92722c85; }
+    if idx == 40 { return 0xa2bfe8a1; } if idx == 41 { return 0xa81a664b; }
+    if idx == 42 { return 0xc24b8b70; } if idx == 43 { return 0xc76c51a3; }
+    if idx == 44 { return 0xd192e819; } if idx == 45 { return 0xd6990624; }
+    if idx == 46 { return 0xf40e3585; } if idx == 47 { return 0x106aa070; }
+    if idx == 48 { return 0x19a4c116; } if idx == 49 { return 0x1e376c08; }
+    if idx == 50 { return 0x2748774c; } if idx == 51 { return 0x34b0bcb5; }
+    if idx == 52 { return 0x391c0cb3; } if idx == 53 { return 0x4ed8aa4a; }
+    if idx == 54 { return 0x5b9cca4f; } if idx == 55 { return 0x682e6ff3; }
+    if idx == 56 { return 0x748f82ee; } if idx == 57 { return 0x78a5636f; }
+    if idx == 58 { return 0x84c87814; } if idx == 59 { return 0x8cc70208; }
+    if idx == 60 { return 0x90befffa; } if idx == 61 { return 0xa4506ceb; }
+    if idx == 62 { return 0xbef9a3f7; }
+    return 0xc67178f2;
+}
+
+fn hex_nibble(v: i64) -> i64 {
+    let n: i64 = v & 15;
+    if n < 10 { return '0' + n; }
+    return 'a' + (n - 10);
+}
+
+fn append_u32_hex(mut sb: StringBuilder, w: i64) -> void {
+    var shift: i64 = 28;
+    while shift >= 0 {
+        sb.append_byte(hex_nibble(shr32(w, shift)));
+        shift -= 4;
+    }
+}
+
+export class Sha256 {
+    // 计算任意字节切片的 SHA-256 并返回 64 位小写十六进制字符串
+    static fn hash_hex(data: []u8) -> StringBuilder {
+        let ptr: i64 = data.ptr as i64;
+        let msg_len: i64 = data.len as i64;
+        let bit_len: i64 = msg_len * 8;
+
+        // 计算填充后总字节数（64 字节块对齐）
+        let rem: i64 = (msg_len + 9) % 64;
+        var padded_len: i64 = msg_len + 9;
+        if rem != 0 { padded_len = padded_len + (64 - rem); }
+        let buf_pages: i64 = ((padded_len + 512 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let buf: i64 = alloc_pages(buf_pages);
+        memset(buf, 0, buf_pages);
+
+        var i: i64 = 0;
+        while i < msg_len {
+            let b: i64 = load_u8(ptr + i);
+            store_u64(buf + i, b); // byte-by-byte write below
+            i += 1;
+        }
+        // 用安全逐字节写入重新填好消息与 padding
+        memset(buf, 0, padded_len);
+        // 借助 StringBuilder 或字节拷贝写消息
+        var tmp_msg: StringBuilder = StringBuilder.create_with_cap(padded_len + 16);
+        tmp_msg.append(data);
+        tmp_msg.append_byte(0x80);
+        while tmp_msg.len < padded_len - 8 {
+            tmp_msg.append_byte(0);
+        }
+        // 大端 64 位比特长度
+        var sh: i64 = 56;
+        while sh >= 0 {
+            tmp_msg.append_byte((bit_len >> sh) & 255);
+            sh -= 8;
+        }
+
+        let wbuf: i64 = buf; // 64 * 8 = 512 bytes for W[0..63]
+        var h0: i64 = 0x6a09e667;
+        var h1: i64 = 0xbb67ae85;
+        var h2: i64 = 0x3c6ef372;
+        var h3: i64 = 0xa54ff53a;
+        var h4: i64 = 0x510e527f;
+        var h5: i64 = 0x9b05688c;
+        var h6: i64 = 0x1f83d9ab;
+        var h7: i64 = 0x5be0cd19;
+
+        var blk: i64 = 0;
+        while blk < padded_len {
+            let bp: i64 = tmp_msg.buf + blk;
+            var t: i64 = 0;
+            while t < 16 {
+                let w: i64 = ((load_u8(bp + t * 4) << 24) |
+                              (load_u8(bp + t * 4 + 1) << 16) |
+                              (load_u8(bp + t * 4 + 2) << 8) |
+                              load_u8(bp + t * 4 + 3)) & M32;
+                store_u64(wbuf + t * 8, w);
+                t += 1;
+            }
+            while t < 64 {
+                let wm15: i64 = load_u64(wbuf + (t - 15) * 8);
+                let wm2: i64 = load_u64(wbuf + (t - 2) * 8);
+                let s0: i64 = (ror32(wm15, 7) ^ ror32(wm15, 18) ^ shr32(wm15, 3)) & M32;
+                let s1: i64 = (ror32(wm2, 17) ^ ror32(wm2, 19) ^ shr32(wm2, 10)) & M32;
+                let wt: i64 = (load_u64(wbuf + (t - 16) * 8) + s0 + load_u64(wbuf + (t - 7) * 8) + s1) & M32;
+                store_u64(wbuf + t * 8, wt);
+                t += 1;
+            }
+
+            var a: i64 = h0; var b: i64 = h1; var c: i64 = h2; var d: i64 = h3;
+            var e: i64 = h4; var f: i64 = h5; var g: i64 = h6; var h: i64 = h7;
+
+            t = 0;
+            while t < 64 {
+                let S1: i64 = (ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25)) & M32;
+                let ch: i64 = ((e & f) ^ (((~e) & M32) & g)) & M32;
+                let temp1: i64 = (h + S1 + ch + sha256_k(t) + load_u64(wbuf + t * 8)) & M32;
+                let S0: i64 = (ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22)) & M32;
+                let maj: i64 = ((a & b) ^ (a & c) ^ (b & c)) & M32;
+                let temp2: i64 = (S0 + maj) & M32;
+
+                h = g; g = f; f = e;
+                e = (d + temp1) & M32;
+                d = c; c = b; b = a;
+                a = (temp1 + temp2) & M32;
+                t += 1;
+            }
+
+            h0 = (h0 + a) & M32; h1 = (h1 + b) & M32;
+            h2 = (h2 + c) & M32; h3 = (h3 + d) & M32;
+            h4 = (h4 + e) & M32; h5 = (h5 + f) & M32;
+            h6 = (h6 + g) & M32; h7 = (h7 + h) & M32;
+            blk += 64;
+        }
+
+        tmp_msg.destroy();
+        free_pages(buf, buf_pages);
+
+        var out: StringBuilder = StringBuilder.create_with_cap(64);
+        append_u32_hex(out, h0); append_u32_hex(out, h1);
+        append_u32_hex(out, h2); append_u32_hex(out, h3);
+        append_u32_hex(out, h4); append_u32_hex(out, h5);
+        append_u32_hex(out, h6); append_u32_hex(out, h7);
+        return out;
+    }
+}

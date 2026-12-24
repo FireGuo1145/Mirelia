@@ -1,0 +1,181 @@
+// std/encoding.mirs
+// 跨平台编解码标准库：Hex、Base64、URL 百分号编解码（零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder } from "std/str";
+import { Error, ERR_INVALID } from "std/err";
+
+fn hex_char(n: i64) -> i64 {
+    let v: i64 = n & 15;
+    if v < 10 { return '0' + v; }
+    return 'a' + (v - 10);
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a'); }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A'); }
+    return -1;
+}
+
+export class Hex {
+    static fn encode(data: []u8) -> StringBuilder {
+        let ptr: i64 = data.ptr as i64;
+        let n: i64 = data.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(n * 2 + 1);
+        var i: i64 = 0;
+        while i < n {
+            let b: i64 = load_u8(ptr + i);
+            sb.append_byte(hex_char((b >> 4) & 15));
+            sb.append_byte(hex_char(b & 15));
+            i += 1;
+        }
+        return sb;
+    }
+
+    static fn decode(hex: []u8) -> (StringBuilder, Error) {
+        let ptr: i64 = hex.ptr as i64;
+        let n: i64 = hex.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(n / 2 + 1);
+        if (n & 1) != 0 {
+            return (sb, Error.new(ERR_INVALID, "odd hex length"));
+        }
+        var i: i64 = 0;
+        while i < n {
+            let hi: i64 = hex_val(load_u8(ptr + i));
+            let lo: i64 = hex_val(load_u8(ptr + i + 1));
+            if hi < 0 || lo < 0 {
+                return (sb, Error.new(ERR_INVALID, "invalid hex digit"));
+            }
+            sb.append_byte((hi << 4) | lo);
+            i += 2;
+        }
+        return (sb, Error.ok());
+    }
+}
+
+fn b64_enc_char(v: i64) -> i64 {
+    let table: []u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    return load_u8((table.ptr as i64) + (v & 63));
+}
+
+fn b64_dec_val(c: i64) -> i64 {
+    if c >= 'A' && c <= 'Z' { return c - 'A'; }
+    if c >= 'a' && c <= 'z' { return 26 + (c - 'a'); }
+    if c >= '0' && c <= '9' { return 52 + (c - '0'); }
+    if c == '+' { return 62; }
+    if c == '/' { return 63; }
+    return -1;
+}
+
+export class Base64 {
+    static fn encode(data: []u8) -> StringBuilder {
+        let ptr: i64 = data.ptr as i64;
+        let n: i64 = data.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(((n + 2) / 3) * 4 + 1);
+        var i: i64 = 0;
+        while i < n {
+            let b0: i64 = load_u8(ptr + i);
+            let has1: bool = i + 1 < n;
+            let has2: bool = i + 2 < n;
+            var b1: i64 = 0;
+            var b2: i64 = 0;
+            if has1 { b1 = load_u8(ptr + i + 1); }
+            if has2 { b2 = load_u8(ptr + i + 2); }
+            let triple: i64 = (b0 << 16) | (b1 << 8) | b2;
+            sb.append_byte(b64_enc_char((triple >> 18) & 63));
+            sb.append_byte(b64_enc_char((triple >> 12) & 63));
+            if has1 { sb.append_byte(b64_enc_char((triple >> 6) & 63)); } else { sb.append_byte('='); }
+            if has2 { sb.append_byte(b64_enc_char(triple & 63)); } else { sb.append_byte('='); }
+            i += 3;
+        }
+        return sb;
+    }
+
+    static fn decode(b64: []u8) -> (StringBuilder, Error) {
+        let ptr: i64 = b64.ptr as i64;
+        let n: i64 = b64.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap((n * 3) / 4 + 1);
+        if n == 0 { return (sb, Error.ok()); }
+        if (n % 4) != 0 {
+            return (sb, Error.new(ERR_INVALID, "invalid base64 length"));
+        }
+        var i: i64 = 0;
+        while i < n {
+            let c0: i64 = load_u8(ptr + i);
+            let c1: i64 = load_u8(ptr + i + 1);
+            let c2: i64 = load_u8(ptr + i + 2);
+            let c3: i64 = load_u8(ptr + i + 3);
+            let v0: i64 = b64_dec_val(c0);
+            let v1: i64 = b64_dec_val(c1);
+            if v0 < 0 || v1 < 0 {
+                return (sb, Error.new(ERR_INVALID, "invalid base64 character"));
+            }
+            sb.append_byte(((v0 << 2) | (v1 >> 4)) & 255);
+            if c2 != '=' {
+                let v2: i64 = b64_dec_val(c2);
+                if v2 < 0 { return (sb, Error.new(ERR_INVALID, "invalid base64 character")); }
+                sb.append_byte(((v1 << 4) | (v2 >> 2)) & 255);
+                if c3 != '=' {
+                    let v3: i64 = b64_dec_val(c3);
+                    if v3 < 0 { return (sb, Error.new(ERR_INVALID, "invalid base64 character")); }
+                    sb.append_byte(((v2 << 6) | v3) & 255);
+                }
+            }
+            i += 4;
+        }
+        return (sb, Error.ok());
+    }
+}
+
+fn is_url_unreserved(c: i64) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+export class Url {
+    static fn encode(s: []u8) -> StringBuilder {
+        let ptr: i64 = s.ptr as i64;
+        let n: i64 = s.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(n + 16);
+        var i: i64 = 0;
+        while i < n {
+            let c: i64 = load_u8(ptr + i);
+            if is_url_unreserved(c) {
+                sb.append_byte(c);
+            } else {
+                sb.append_byte('%');
+                sb.append_byte(hex_char((c >> 4) & 15));
+                sb.append_byte(hex_char(c & 15));
+            }
+            i += 1;
+        }
+        return sb;
+    }
+
+    static fn decode(s: []u8) -> StringBuilder {
+        let ptr: i64 = s.ptr as i64;
+        let n: i64 = s.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(n + 1);
+        var i: i64 = 0;
+        while i < n {
+            let c: i64 = load_u8(ptr + i);
+            if c == '%' && i + 2 < n {
+                let hi: i64 = hex_val(load_u8(ptr + i + 1));
+                let lo: i64 = hex_val(load_u8(ptr + i + 2));
+                if hi >= 0 && lo >= 0 {
+                    sb.append_byte((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            } else if c == '+' {
+                sb.append_byte(' ');
+                i += 1;
+                continue;
+            }
+            sb.append_byte(c);
+            i += 1;
+        }
+        return sb;
+    }
+}

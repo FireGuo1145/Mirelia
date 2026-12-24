@@ -1,0 +1,112 @@
+// std/fmt.mirs
+// 跨平台格式化工具类（整数十六进制/二进制、硬件 f64 浮点转字符串、左右填充）
+
+import * as flt from "std/float";
+import { StringBuilder } from "std/str";
+
+fn fmt_hex_ch(n: i64) -> i64 {
+    let v: i64 = n & 15;
+    if v < 10 { return '0' + v; }
+    return 'a' + (v - 10);
+}
+
+export class Fmt {
+    static fn i64_to_hex(val: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(20);
+        if val == 0 {
+            sb.append("0x0");
+            return sb;
+        }
+        sb.append("0x");
+        var started: i64 = 0;
+        var sh: i64 = 60;
+        while sh >= 0 {
+            let nib: i64 = (val >> sh) & 15;
+            if nib != 0 || started == 1 || sh == 0 {
+                sb.append_byte(fmt_hex_ch(nib));
+                started = 1;
+            }
+            sh -= 4;
+        }
+        return sb;
+    }
+
+    static fn i64_to_bin(val: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(68);
+        if val == 0 {
+            sb.append("0b0");
+            return sb;
+        }
+        sb.append("0b");
+        var started: i64 = 0;
+        var sh: i64 = 63;
+        while sh >= 0 {
+            let bit: i64 = (val >> sh) & 1;
+            if bit != 0 || started == 1 || sh == 0 {
+                sb.append_byte('0' + bit);
+                started = 1;
+            }
+            sh -= 1;
+        }
+        return sb;
+    }
+
+    static fn f64_to_str(val: f64, decimals: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(32);
+        var x: f64 = val;
+        let zero: f64 = flt.from_i64(0);
+        if flt.lt(x, zero) {
+            sb.append_byte('-');
+            x = flt.neg(x);
+        }
+        let ip: i64 = flt.to_i64(x);
+        sb.append_i64(ip);
+        if decimals <= 0 { return sb; }
+
+        sb.append_byte('.');
+        var frac: f64 = flt.sub(x, flt.from_i64(ip));
+        var scale: i64 = 1;
+        var d: i64 = 0;
+        while d < decimals {
+            scale = scale * 10;
+            d += 1;
+        }
+        // 四舍五入到最后一位小数
+        let scaled: f64 = flt.add(flt.mul(frac, flt.from_i64(scale)), flt.from_dec(0, 5, 10));
+        var fi: i64 = flt.to_i64(scaled);
+        if fi >= scale { fi = scale - 1; }
+        if fi < 0 { fi = 0; }
+
+        var div: i64 = scale / 10;
+        while div > 0 {
+            let digit: i64 = (fi / div) % 10;
+            sb.append_byte('0' + digit);
+            div = div / 10;
+        }
+        return sb;
+    }
+
+    static fn pad_left(s: []u8, width: i64, ch: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(width + 8);
+        let slen: i64 = s.len as i64;
+        var pad: i64 = width - slen;
+        while pad > 0 {
+            sb.append_byte(ch);
+            pad -= 1;
+        }
+        sb.append(s);
+        return sb;
+    }
+
+    static fn pad_right(s: []u8, width: i64, ch: i64) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap(width + 8);
+        let slen: i64 = s.len as i64;
+        sb.append(s);
+        var pad: i64 = width - slen;
+        while pad > 0 {
+            sb.append_byte(ch);
+            pad -= 1;
+        }
+        return sb;
+    }
+}
