@@ -40,6 +40,15 @@ jobs:
           clang --version
           if [ "${{ matrix.target }}" = "x86_64-linux" ]; then
             ld --version | head -n 1
+            if ! command -v ld.lld >/dev/null 2>&1 || ! command -v llc >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq lld llvm patchelf >/dev/null
+            fi
+            ld.lld --version
+            llc --version | head -n 2
+          else
+            if [ -x /opt/homebrew/opt/lld/bin/ld.lld ]; then
+              /opt/homebrew/opt/lld/bin/ld.lld --version
+            fi
           fi
 
       - name: Download previous release compiler
@@ -146,10 +155,79 @@ jobs:
 
           STAGE_DIR="build/pkg-${TARGET}"
           rm -rf "${STAGE_DIR}"
-          mkdir -p "${STAGE_DIR}/targets"
+          mkdir -p "${STAGE_DIR}/targets" "${STAGE_DIR}/toolchain/bin" "${STAGE_DIR}/toolchain/lib"
           cp build/mireliac_stage2 "${STAGE_DIR}/mireliac"
           cp -R std "${STAGE_DIR}/std"
           cp -R "targets/${TARGET}" "${STAGE_DIR}/targets/${TARGET}"
+
+          # Bundle relocatable LLVM toolchain (llc + lld / ld.lld / ld64.lld / lld-link / wasm-ld)
+          if [ "${TARGET}" = "aarch64-macos" ]; then
+            LLD_DIR="/opt/homebrew/opt/lld"
+            LLVM_DIR="/opt/homebrew/opt/llvm"
+            if [ -x "${LLD_DIR}/bin/lld" ] && [ -x "${LLVM_DIR}/bin/llc" ]; then
+              cp "${LLD_DIR}/bin/lld" "${STAGE_DIR}/toolchain/bin/lld"
+              cp "${LLVM_DIR}/bin/llc" "${STAGE_DIR}/toolchain/bin/llc"
+              chmod u+w "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/ld.lld"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/ld64.lld"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/lld-link"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/wasm-ld"
+
+              # Copy liblld*.dylib and libLLVM*.dylib (resolve symlinks to real files)
+              for dylib in "${LLD_DIR}"/lib/liblld*.dylib; do
+                [ -L "${dylib}" ] && continue
+                cp "${dylib}" "${STAGE_DIR}/toolchain/lib/"
+                chmod u+w "${STAGE_DIR}/toolchain/lib/$(basename "${dylib}")"
+              done
+              LLVM_DYLIB=$(otool -L "${LLD_DIR}/bin/lld" | awk '/libLLVM/{print $1}' | head -n 1)
+              if [ -n "${LLVM_DYLIB}" ] && [ -f "${LLVM_DYLIB}" ]; then
+                LLVM_BASE=$(basename "${LLVM_DYLIB}")
+                cp -L "${LLVM_DYLIB}" "${STAGE_DIR}/toolchain/lib/${LLVM_BASE}"
+                chmod u+w "${STAGE_DIR}/toolchain/lib/${LLVM_BASE}"
+                # Rewrite rpaths & install names to @loader_path/../lib so bundle is 100% portable
+                install_name_tool -add_rpath "@loader_path/../lib" "${STAGE_DIR}/toolchain/bin/lld" 2>/dev/null || true
+                install_name_tool -add_rpath "@loader_path/../lib" "${STAGE_DIR}/toolchain/bin/llc" 2>/dev/null || true
+                install_name_tool -change "${LLVM_DYLIB}" "@rpath/${LLVM_BASE}" "${STAGE_DIR}/toolchain/bin/lld" 2>/dev/null || true
+                for f in "${STAGE_DIR}"/toolchain/lib/*.dylib; do
+                  install_name_tool -add_rpath "@loader_path" "${f}" 2>/dev/null || true
+                  install_name_tool -change "${LLVM_DYLIB}" "@rpath/${LLVM_BASE}" "${f}" 2>/dev/null || true
+                  codesign --force --sign - "${f}" 2>/dev/null || true
+                done
+                codesign --force --sign - "${STAGE_DIR}/toolchain/bin/lld" 2>/dev/null || true
+                codesign --force --sign - "${STAGE_DIR}/toolchain/bin/llc" 2>/dev/null || true
+              fi
+              "${STAGE_DIR}/toolchain/bin/ld.lld" --version
+              "${STAGE_DIR}/toolchain/bin/llc" --version | head -n 2
+            fi
+          else
+            LLD_BIN=$(command -v lld || true)
+            LLC_BIN=$(command -v llc || true)
+            if [ -n "${LLD_BIN}" ] && [ -n "${LLC_BIN}" ]; then
+              cp -L "${LLD_BIN}" "${STAGE_DIR}/toolchain/bin/lld"
+              cp -L "${LLC_BIN}" "${STAGE_DIR}/toolchain/bin/llc"
+              chmod +x "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/ld.lld"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/ld64.lld"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/lld-link"
+              ln -sf lld "${STAGE_DIR}/toolchain/bin/wasm-ld"
+              for bin in "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"; do
+                ldd "${bin}" | awk '/libLLVM|liblld/{print $3}' | while read -r lib; do
+                  [ -f "${lib}" ] && cp -L "${lib}" "${STAGE_DIR}/toolchain/lib/"
+                done
+                if command -v patchelf >/dev/null 2>&1; then
+                  patchelf --set-rpath '$ORIGIN/../lib' "${bin}" || true
+                fi
+              done
+              if command -v patchelf >/dev/null 2>&1; then
+                for so in "${STAGE_DIR}"/toolchain/lib/*.so*; do
+                  [ -f "${so}" ] && patchelf --set-rpath '$ORIGIN' "${so}" || true
+                done
+              fi
+              "${STAGE_DIR}/toolchain/bin/ld.lld" --version
+              "${STAGE_DIR}/toolchain/bin/llc" --version | head -n 2
+            fi
+          fi
+
           tar -czf "dist/mireliac-${TARGET}.tar.gz" -C "${STAGE_DIR}" .
 
           (
@@ -231,9 +309,9 @@ jobs:
             - \`aarch64-macos\`: \`${PREV_MACOS}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
             - \`x86_64-linux\`: \`${PREV_LINUX}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
 
-          ### Compiler + Standard Library Bundles
-          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\`)
-          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\`)
+          ### Compiler + Standard Library + Bundled LLVM Toolchain (`llc` + `lld`)
+          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\` + \`toolchain/\`)
+          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\` + \`toolchain/\`)
           - Standalone binaries: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`
 
           ### Standalone Target Packages (\`tar -xzf target-<triple>.tar.gz -C targets/\`)

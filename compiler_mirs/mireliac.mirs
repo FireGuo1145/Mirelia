@@ -4,7 +4,7 @@
 
 import * as rt from "std/rt";
 import { File } from "std/io";
-import { Args } from "std/env";
+import { Args, Env } from "std/env";
 import { Fs, ReadResult } from "std/fs";
 import { Process } from "std/proc";
 import { Error } from "std/err";
@@ -5947,11 +5947,87 @@ fn target_manifest_exists(t_ptr: i64, t_len: i64) -> bool {
     return ok;
 }
 
+fn try_tool_path(dir_ptr: i64, dir_len: i64, sub: []u8, name: []u8) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append_raw(dir_ptr, dir_len);
+    sb.append(sub);
+    sb.append(name);
+    let cp: i64 = sb.to_cstr();
+    if Fs.exists_cstr(cp) {
+        let res: i64 = alloc_str_copy(cp, sb.len);
+        sb.destroy();
+        return res;
+    }
+    sb.destroy();
+    return 0;
+}
+
+fn resolve_tool(exe_cstr: i64, name: []u8) -> i64 {
+    // 1. $MIRELIA_TOOLCHAIN/bin/<name>
+    let env_tc: i64 = Env.get_cstr("MIRELIA_TOOLCHAIN");
+    if env_tc != 0 {
+        let el: i64 = cstr_len(env_tc);
+        if el > 0 {
+            let p: i64 = try_tool_path(env_tc, el, "/bin/", name);
+            if p != 0 { return p; }
+        }
+    }
+
+    // 2. Bundled toolchain relative to mireliac executable: <exe_dir>/toolchain/bin/<name> & <exe_dir>/bin/<name>
+    if exe_cstr != 0 {
+        let exl: i64 = cstr_len(exe_cstr);
+        var last_sl: i64 = -1;
+        var k: i64 = 0;
+        while k < exl {
+            if load_u8(exe_cstr + k) == '/' { last_sl = k; }
+            k += 1;
+        }
+        if last_sl > 0 {
+            let p1: i64 = try_tool_path(exe_cstr, last_sl, "/toolchain/bin/", name);
+            if p1 != 0 { return p1; }
+            let p2: i64 = try_tool_path(exe_cstr, last_sl, "/bin/", name);
+            if p2 != 0 { return p2; }
+        }
+    }
+
+    // 3. Relative ./toolchain/bin/<name>
+    let p_rel: i64 = try_tool_path("toolchain".ptr as i64, 9, "/bin/", name);
+    if p_rel != 0 { return p_rel; }
+
+    // 4. Standard Homebrew / system paths
+    let p_hb_lld: i64 = try_tool_path("/opt/homebrew/opt/lld".ptr as i64, 21, "/bin/", name);
+    if p_hb_lld != 0 { return p_hb_lld; }
+    let p_hb_llvm: i64 = try_tool_path("/opt/homebrew/opt/llvm".ptr as i64, 22, "/bin/", name);
+    if p_hb_llvm != 0 { return p_hb_llvm; }
+    let p_hb: i64 = try_tool_path("/opt/homebrew".ptr as i64, 13, "/bin/", name);
+    if p_hb != 0 { return p_hb; }
+    let p_ul: i64 = try_tool_path("/usr/local".ptr as i64, 10, "/bin/", name);
+    if p_ul != 0 { return p_ul; }
+    let p_usr: i64 = try_tool_path("/usr".ptr as i64, 4, "/bin/", name);
+    if p_usr != 0 { return p_usr; }
+    let p_bin: i64 = try_tool_path("".ptr as i64, 0, "/bin/", name);
+    if p_bin != 0 { return p_bin; }
+    return 0;
+}
+
+fn run_shell_cmd(cmd_cstr: i64) -> i64 {
+    var argv: Vec = Vec.create(8);
+    let sh_path: i64 = make_cstr("/bin/sh");
+    argv.push(sh_path);
+    argv.push(make_cstr("-c"));
+    argv.push(cmd_cstr);
+    argv.push(0);
+    let (rc, perr): (i64, Error) = Process.run_argv(sh_path, argv.data);
+    argv.destroy();
+    if perr.is_err() { return 1; }
+    return rc;
+}
+
 fn handle_target_subcmd(args: Args) -> i64 {
     let out: File = File.stdout();
     let err: File = File.stderr();
     if args.count() < 3 {
-        err.writeln("Usage: mireliac target <list|check <name>>");
+        err.writeln("Usage: mireliac target <list|check <name>|install <name> [--version <tag>]|uninstall <name>>");
         return 1;
     }
     if args.eq(2, "list") {
@@ -5971,7 +6047,57 @@ fn handle_target_subcmd(args: Args) -> i64 {
         err.write("Target '"); err.write_raw(tp, tl); err.writeln("' is NOT installed.");
         return 1;
     }
-    err.writeln("Unknown target subcommand. Use: list | check <name>");
+    if args.eq(2, "install") && args.count() >= 4 {
+        let tp: i64 = args.get_cstr(3);
+        let tl: i64 = args.get_len(3);
+        var ver_p: i64 = 0;
+        var ver_l: i64 = 0;
+        if args.count() >= 6 && args.eq(4, "--version") {
+            ver_p = args.get_cstr(5);
+            ver_l = args.get_len(5);
+        }
+        var cmd: StringBuilder = StringBuilder.create();
+        cmd.append("mkdir -p ");
+        cmd.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+        cmd.append(" && curl -fsSL 'https://github.com/FireGuo1145/Mirelia/releases/");
+        if ver_p != 0 && ver_l > 0 {
+            cmd.append("download/");
+            cmd.append_raw(ver_p, ver_l);
+        } else {
+            cmd.append("latest/download");
+        }
+        cmd.append("/target-");
+        cmd.append_raw(tp, tl);
+        cmd.append(".tar.gz' | tar -xz -C ");
+        cmd.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+        out.write("[mireliac] Installing target '"); out.write_raw(tp, tl); out.writeln("'...");
+        let rc: i64 = run_shell_cmd(cmd.to_cstr());
+        cmd.destroy();
+        if rc != 0 || !target_manifest_exists(tp, tl) {
+            err.write("[mireliac] Failed to install target '"); err.write_raw(tp, tl); err.writeln("'.");
+            return 1;
+        }
+        out.write("[mireliac] Installed target '"); out.write_raw(tp, tl); out.writeln("' successfully.");
+        return 0;
+    }
+    if args.eq(2, "uninstall") && args.count() >= 4 {
+        let tp: i64 = args.get_cstr(3);
+        let tl: i64 = args.get_len(3);
+        var cmd: StringBuilder = StringBuilder.create();
+        cmd.append("rm -rf ");
+        cmd.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+        cmd.append_byte('/');
+        cmd.append_raw(tp, tl);
+        let rc: i64 = run_shell_cmd(cmd.to_cstr());
+        cmd.destroy();
+        if rc != 0 {
+            err.writeln("[mireliac] Failed to uninstall target.");
+            return 1;
+        }
+        out.write("[mireliac] Uninstalled target '"); out.write_raw(tp, tl); out.writeln("'.");
+        return 0;
+    }
+    err.writeln("Unknown target subcommand. Use: list | check <name> | install <name> | uninstall <name>");
     return 1;
 }
 
@@ -6131,37 +6257,150 @@ fn main() -> i64 {
     }
 
     if build_cstr != 0 {
-        var argv: Vec = Vec.create(32);
-        let clang_path: i64 = make_cstr("/usr/bin/clang");
-        argv.push(clang_path);
-        argv.push(make_cstr("-nostdlib"));
-        argv.push(make_cstr("-e"));
-        argv.push(make_cstr("_start"));
-        argv.push(make_cstr("-lSystem"));
-        if g_backend_llvm == 1 {
-            argv.push(opt_flag);
-            argv.push(make_cstr("-fno-builtin"));
-            argv.push(make_cstr("-Wno-override-module"));
-        }
-        argv.push(output_cstr);
-        var li: i64 = 0;
-        while li < extra_links.len {
-            argv.push(extra_links.get(li));
-            li = li + 1;
-        }
-        argv.push(make_cstr("-o"));
-        argv.push(build_cstr);
-        argv.push(0);
+        let exe_argv0: i64 = args.get_cstr(0);
+        if g_target_linux_x64 == 1 {
+            // Cross/native build for x86_64-linux:
+            // Step 1: compile .ll / .s -> ELF64 .o
+            var obj_cstr: i64 = output_cstr;
+            if emit_obj == 0 {
+                var osb: StringBuilder = StringBuilder.create();
+                osb.append_raw(output_cstr, out_len_chk);
+                osb.append(".o");
+                obj_cstr = alloc_str_copy(osb.to_cstr(), osb.len);
+                osb.destroy();
 
-        let (rc, perr): (i64, Error) = Process.run_argv(clang_path, argv.data);
-        argv.destroy();
-        if perr.is_err() || rc != 0 {
-            err.writeln("[mireliac-mirs] Linker failed");
-            return 1;
+                let llc_p: i64 = resolve_tool(exe_argv0, "llc");
+                let clang_p: i64 = resolve_tool(exe_argv0, "clang");
+                if g_backend_llvm == 1 && llc_p != 0 {
+                    var lla: Vec = Vec.create(16);
+                    lla.push(llc_p);
+                    lla.push(make_cstr("-mtriple=x86_64-unknown-linux-gnu"));
+                    lla.push(opt_flag);
+                    lla.push(make_cstr("-filetype=obj"));
+                    lla.push(output_cstr);
+                    lla.push(make_cstr("-o"));
+                    lla.push(obj_cstr);
+                    lla.push(0);
+                    let (lrc0, lerr0): (i64, Error) = Process.run_argv(llc_p, lla.data);
+                    lla.destroy();
+                    if lerr0.is_err() || lrc0 != 0 {
+                        err.writeln("[mireliac-mirs] x86_64-linux llc compilation failed");
+                        return 1;
+                    }
+                } else if clang_p != 0 {
+                    var cargv: Vec = Vec.create(24);
+                    cargv.push(clang_p);
+                    cargv.push(make_cstr("-target"));
+                    cargv.push(make_cstr("x86_64-unknown-linux-gnu"));
+                    if g_backend_llvm == 1 {
+                        cargv.push(opt_flag);
+                        cargv.push(make_cstr("-fno-builtin"));
+                        cargv.push(make_cstr("-Wno-override-module"));
+                    }
+                    cargv.push(make_cstr("-c"));
+                    cargv.push(output_cstr);
+                    cargv.push(make_cstr("-o"));
+                    cargv.push(obj_cstr);
+                    cargv.push(0);
+                    let (crc, cerr): (i64, Error) = Process.run_argv(clang_p, cargv.data);
+                    cargv.destroy();
+                    if cerr.is_err() || crc != 0 {
+                        err.writeln("[mireliac-mirs] x86_64-linux object compilation failed");
+                        return 1;
+                    }
+                } else if g_backend_llvm == 0 {
+                    let as_p: i64 = resolve_tool(exe_argv0, "as");
+                    if as_p == 0 {
+                        err.writeln("[mireliac-mirs] Missing clang or as to assemble x86_64-linux");
+                        return 1;
+                    }
+                    var aargv: Vec = Vec.create(8);
+                    aargv.push(as_p);
+                    aargv.push(output_cstr);
+                    aargv.push(make_cstr("-o"));
+                    aargv.push(obj_cstr);
+                    aargv.push(0);
+                    let (arc, aerr): (i64, Error) = Process.run_argv(as_p, aargv.data);
+                    aargv.destroy();
+                    if aerr.is_err() || arc != 0 {
+                        err.writeln("[mireliac-mirs] x86_64-linux assembler failed");
+                        return 1;
+                    }
+                } else {
+                    err.writeln("[mireliac-mirs] Missing clang to compile LLVM IR for x86_64-linux");
+                    return 1;
+                }
+            }
+
+            // Step 2: link static ELF64 executable (prefer bundled/system ld.lld, fallback to ld)
+            var ld_p: i64 = resolve_tool(exe_argv0, "ld.lld");
+            if ld_p == 0 { ld_p = resolve_tool(exe_argv0, "ld"); }
+            if ld_p == 0 {
+                err.writeln("[mireliac-mirs] Missing ld.lld (or ld) for x86_64-linux linking");
+                return 1;
+            }
+            var largv: Vec = Vec.create(32);
+            largv.push(ld_p);
+            largv.push(make_cstr("-static"));
+            largv.push(make_cstr("-e"));
+            largv.push(make_cstr("_start"));
+            largv.push(obj_cstr);
+            var li: i64 = 0;
+            while li < extra_links.len {
+                largv.push(extra_links.get(li));
+                li = li + 1;
+            }
+            largv.push(make_cstr("-o"));
+            largv.push(build_cstr);
+            largv.push(0);
+            let (lrc, lerr): (i64, Error) = Process.run_argv(ld_p, largv.data);
+            largv.destroy();
+            if lerr.is_err() || lrc != 0 {
+                err.writeln("[mireliac-mirs] x86_64-linux linker failed");
+                return 1;
+            }
+            out.write("[mireliac-mirs] Built executable -> ");
+            out.write_raw(build_cstr, cstr_len(build_cstr));
+            out.write(" (x86_64-linux via ");
+            out.write_raw(ld_p, cstr_len(ld_p));
+            out.writeln(")");
+        } else {
+            // aarch64-macos build (prefer Apple /usr/bin/clang for macOS SDK -lSystem, fallback to bundled/PATH clang)
+            var clang_path: i64 = make_cstr("/usr/bin/clang");
+            if !Fs.exists_cstr(clang_path) {
+                clang_path = resolve_tool(exe_argv0, "clang");
+            }
+            var argv: Vec = Vec.create(32);
+            argv.push(clang_path);
+            argv.push(make_cstr("-nostdlib"));
+            argv.push(make_cstr("-e"));
+            argv.push(make_cstr("_start"));
+            argv.push(make_cstr("-lSystem"));
+            if g_backend_llvm == 1 {
+                argv.push(opt_flag);
+                argv.push(make_cstr("-fno-builtin"));
+                argv.push(make_cstr("-Wno-override-module"));
+            }
+            argv.push(output_cstr);
+            var li: i64 = 0;
+            while li < extra_links.len {
+                argv.push(extra_links.get(li));
+                li = li + 1;
+            }
+            argv.push(make_cstr("-o"));
+            argv.push(build_cstr);
+            argv.push(0);
+
+            let (rc, perr): (i64, Error) = Process.run_argv(clang_path, argv.data);
+            argv.destroy();
+            if perr.is_err() || rc != 0 {
+                err.writeln("[mireliac-mirs] Linker failed");
+                return 1;
+            }
+            out.write("[mireliac-mirs] Built executable -> ");
+            out.write_raw(build_cstr, cstr_len(build_cstr));
+            out.writeln("");
         }
-        out.write("[mireliac-mirs] Built executable -> ");
-        out.write_raw(build_cstr, cstr_len(build_cstr));
-        out.writeln("");
     }
     extra_links.destroy();
     return 0;
