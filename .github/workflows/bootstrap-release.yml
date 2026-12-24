@@ -235,12 +235,37 @@ jobs:
 
           tar -czf "dist/mireliac-${TARGET}.tar.gz" -C "${STAGE_DIR}" .
 
+          # Cross-compile mireliac for aarch64-linux, x86_64-windows, aarch64-windows (once, on ubuntu-latest)
+          if [ "${TARGET}" = "x86_64-linux" ]; then
+            echo "=== Cross-compiling mireliac for aarch64-linux ==="
+            ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
+              --target aarch64-linux -o build/mireliac_arm64_linux.ll --build dist/mireliac-aarch64-linux
+            chmod +x dist/mireliac-aarch64-linux
+            mkdir -p build/pkg-aarch64-linux/targets
+            cp dist/mireliac-aarch64-linux build/pkg-aarch64-linux/mireliac
+            cp -R std build/pkg-aarch64-linux/std
+            cp -R targets/aarch64-linux build/pkg-aarch64-linux/targets/aarch64-linux
+            tar -czf dist/mireliac-aarch64-linux.tar.gz -C build/pkg-aarch64-linux .
+
+            for WTGT in x86_64-windows aarch64-windows; do
+              echo "=== Cross-compiling mireliac for ${WTGT} ==="
+              ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
+                --target "${WTGT}" -o "build/mireliac_${WTGT}.ll" --build "dist/mireliac-${WTGT}.exe"
+              mkdir -p "build/pkg-${WTGT}/targets"
+              cp "dist/mireliac-${WTGT}.exe" "build/pkg-${WTGT}/mireliac.exe"
+              cp -R std "build/pkg-${WTGT}/std"
+              cp -R "targets/${WTGT}" "build/pkg-${WTGT}/targets/${WTGT}"
+              (cd "build/pkg-${WTGT}" && zip -qr "../../dist/mireliac-${WTGT}.zip" .)
+            done
+          fi
+
           (
             cd dist
+            FILES=$(ls mireliac-* 2>/dev/null)
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "mireliac-${TARGET}" "mireliac-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              sha256sum ${FILES} > "SHA256SUMS-${TARGET}.txt"
             else
-              shasum -a 256 "mireliac-${TARGET}" "mireliac-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              shasum -a 256 ${FILES} > "SHA256SUMS-${TARGET}.txt"
             fi
           )
           ls -lh dist/
@@ -315,21 +340,21 @@ jobs:
             - \`aarch64-macos\`: \`${PREV_MACOS}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
             - \`x86_64-linux\`: \`${PREV_LINUX}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
 
-          ### Compiler + Standard Library + Bundled LLVM Toolchain (`llc` + `lld`)
-          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\` + \`toolchain/\`)
-          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\` + \`toolchain/\`)
-          - Standalone binaries: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`
+          ### Compiler Bundles (5 Platforms)
+          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\` + bundled LLVM \`toolchain/\`)
+          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\` + bundled LLVM \`toolchain/\`)
+          - \`mireliac-aarch64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-linux/\`)
+          - \`mireliac-x86_64-windows.zip\` (\`mireliac.exe\` + \`std/\` + \`targets/x86_64-windows/\`)
+          - \`mireliac-aarch64-windows.zip\` (\`mireliac.exe\` + \`std/\` + \`targets/aarch64-windows/\`)
+          - Standalone binaries: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`, \`mireliac-aarch64-linux\`, \`mireliac-x86_64-windows.exe\`, \`mireliac-aarch64-windows.exe\`
 
-          ### Standalone Target Packages (\`tar -xzf target-<triple>.tar.gz -C targets/\`)
+          ### Standalone Target Packages (\`mireliac target install <triple>\`)
           ${TARGET_LIST}
           - \`SHA256SUMS.txt\`
           EOF
 
           ASSETS=(
-            mireliac-aarch64-macos
-            mireliac-aarch64-macos.tar.gz
-            mireliac-x86_64-linux
-            mireliac-x86_64-linux.tar.gz
+            mireliac-*
             ${TARGET_ARCHIVES}
             SHA256SUMS.txt
           )

@@ -216,6 +216,7 @@ var g_target_id: i64 = 0;
 
 // LLVM IR 后端状态
 var g_ll_tmp: i64 = 0;
+var g_ll_sc_depth: i64 = 0;
 var g_ll_term: i64 = 0;
 var g_ll_last_slice: i64 = 0;
 var g_ll_cur_ret_tid: i64 = 0;
@@ -3654,10 +3655,12 @@ fn ll_gen_ternary() -> i64 {
         let then_l: i64 = new_lbl();
         let else_l: i64 = new_lbl();
         let end_l: i64 = new_lbl();
+        let depth_off: i64 = g_ll_sc_depth * 8;
+        g_ll_sc_depth = g_ll_sc_depth + 1;
         if is_sl {
-            emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca { i64, i64 }, align 8");
+            emit_s("  "); ll_emit_tmp(slot); emit_line(" = getelementptr i8, ptr %__sc_sl, i64 0");
         } else {
-            emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca i64, align 8");
+            emit_s("  "); ll_emit_tmp(slot); emit_s(" = getelementptr i8, ptr %__sc_arr, i64 "); emit_i64(depth_off); emit_nl();
         }
         emit_s("  "); ll_emit_tmp(c1); emit_s(" = icmp ne i64 "); ll_emit_tmp(cond); emit_line(", 0");
         emit_s("  br i1 "); ll_emit_tmp(c1); emit_s(", label %"); emit_lbl(then_l); emit_s(", label %"); emit_lbl(else_l); emit_nl();
@@ -3679,6 +3682,7 @@ fn ll_gen_ternary() -> i64 {
         }
         emit_s("  br label %"); emit_lbl(end_l); emit_nl();
         emit_lbl(end_l); emit_line(":");
+        g_ll_sc_depth = g_ll_sc_depth - 1;
         let r: i64 = ll_new_tmp();
         if is_sl {
             emit_s("  "); ll_emit_tmp(r); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
@@ -3699,7 +3703,9 @@ fn ll_gen_or() -> i64 {
         let c1: i64 = ll_new_tmp();
         let rhs_l: i64 = new_lbl();
         let end_l: i64 = new_lbl();
-        emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca i64, align 8");
+        let depth_off: i64 = g_ll_sc_depth * 8;
+        g_ll_sc_depth = g_ll_sc_depth + 1;
+        emit_s("  "); ll_emit_tmp(slot); emit_s(" = getelementptr i8, ptr %__sc_arr, i64 "); emit_i64(depth_off); emit_nl();
         emit_s("  store i64 1, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         emit_s("  "); ll_emit_tmp(c1); emit_s(" = icmp ne i64 "); ll_emit_tmp(lhs); emit_line(", 0");
         emit_s("  br i1 "); ll_emit_tmp(c1); emit_s(", label %"); emit_lbl(end_l); emit_s(", label %"); emit_lbl(rhs_l); emit_nl();
@@ -3712,6 +3718,7 @@ fn ll_gen_or() -> i64 {
         emit_s("  store i64 "); ll_emit_tmp(z2); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         emit_s("  br label %"); emit_lbl(end_l); emit_nl();
         emit_lbl(end_l); emit_line(":");
+        g_ll_sc_depth = g_ll_sc_depth - 1;
         let r: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         lhs = r;
@@ -3727,7 +3734,9 @@ fn ll_gen_and() -> i64 {
         let c1: i64 = ll_new_tmp();
         let rhs_l: i64 = new_lbl();
         let end_l: i64 = new_lbl();
-        emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca i64, align 8");
+        let depth_off: i64 = g_ll_sc_depth * 8;
+        g_ll_sc_depth = g_ll_sc_depth + 1;
+        emit_s("  "); ll_emit_tmp(slot); emit_s(" = getelementptr i8, ptr %__sc_arr, i64 "); emit_i64(depth_off); emit_nl();
         emit_s("  store i64 0, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         emit_s("  "); ll_emit_tmp(c1); emit_s(" = icmp ne i64 "); ll_emit_tmp(lhs); emit_line(", 0");
         emit_s("  br i1 "); ll_emit_tmp(c1); emit_s(", label %"); emit_lbl(rhs_l); emit_s(", label %"); emit_lbl(end_l); emit_nl();
@@ -3740,6 +3749,7 @@ fn ll_gen_and() -> i64 {
         emit_s("  store i64 "); ll_emit_tmp(z2); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         emit_s("  br label %"); emit_lbl(end_l); emit_nl();
         emit_lbl(end_l); emit_line(":");
+        g_ll_sc_depth = g_ll_sc_depth - 1;
         let r: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
         lhs = r;
@@ -4877,6 +4887,9 @@ fn gen_all_llvm() -> void {
         prescan_locals(mid, g_pos, 0);
 
         // Emit entry allocas
+        g_ll_sc_depth = 0;
+        emit_line("  %__sc_arr = alloca [16 x i64], align 8");
+        emit_line("  %__sc_sl = alloca { i64, i64 }, align 8");
         var li: i64 = 0;
         while li < g_loc_count {
             let ltid: i64 = arr_get(g_loc_tid, li);
