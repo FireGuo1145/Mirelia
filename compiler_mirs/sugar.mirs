@@ -8,6 +8,7 @@
 import { load_u8, load_u64, store_u64 } from "std/cpu";
 import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
 import { StringBuilder, raw_eq } from "std/str";
+import { lower_operators } from "compiler_mirs/sugar_op";
 import { lower_nil_and_optionals } from "compiler_mirs/sugar_nil";
 
 const MAX_GEN: i64 = 64;
@@ -2712,8 +2713,10 @@ fn lower_tier3_sugar(src: i64, len: i64) -> StringBuilder {
 export fn lower_source(src: i64, len: i64) -> StringBuilder {
     s_init();
     var s0: StringBuilder = lower_type_aliases(src, len);
-    var s0n: StringBuilder = lower_nil_and_optionals(s0.buf, s0.len);
+    var s0o: StringBuilder = lower_operators(s0.buf, s0.len);
     s0.destroy();
+    var s0n: StringBuilder = lower_nil_and_optionals(s0o.buf, s0o.len);
+    s0o.destroy();
     var s1: StringBuilder = lower_generics(s0n.buf, s0n.len);
     s0n.destroy();
     var s2: StringBuilder = lower_tagged_enums_and_match(s1.buf, s1.len);

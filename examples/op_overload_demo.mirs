@@ -1,0 +1,78 @@
+// examples/op_overload_demo.mirs
+// 端到端验证运算符重载 (op +, op -, op ==, op !=, op [], op .) 与 JsObject 点号动态属性访问（缺失返回 nil）
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { JsObject, JsValue } from "std/object";
+import { Str } from "std/str";
+
+struct Vec2 {
+    x: i64,
+    y: i64,
+
+    op +(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y };
+    }
+
+    op -(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x - other.x, y: self.y - other.y };
+    }
+
+    op ==(self, other: Vec2) -> bool {
+        return self.x == other.x && self.y == other.y;
+    }
+
+    op [](self, idx: i64) -> i64 {
+        if idx == 0 { return self.x; }
+        return self.y;
+    }
+}
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. 算术与比较运算符重载 (op +, op -, op ==, op !=, op [])
+    let p1: Vec2 = Vec2 { x: 10, y: 20 };
+    let p2: Vec2 = Vec2 { x: 3, y: 7 };
+    let p3 = p1 + p2;
+    let p4 = p3 - p1;
+    if p3[0] != 13 || p3[1] != 27 { return fail("Vec2 op + / op []"); }
+    if !(p4 == p2) { return fail("Vec2 op - / op =="); }
+    if !(p1 != p2) { return fail("Vec2 op !="); }
+    println("[1/3] Vec2 op +, op -, op ==, op !=, op [] OK");
+
+    // 2. JsObject 点号重载 (op .)：直接用 user.name / user.age 访问属性！
+    var user: JsObject = JsObject.create();
+    user.set_str("name", "Mirelia");
+    user.set_i64("age", 2);
+
+    let name_opt = user.name;
+    let age_opt = user.age;
+    let miss_opt = user.email;
+
+    if name_opt == nil { return fail("user.name should not be nil"); }
+    if age_opt == nil { return fail("user.age should not be nil"); }
+    if miss_opt != nil { return fail("user.email should be nil"); }
+
+    let name_val: JsValue = name_opt!;
+    let age_val: JsValue = age_opt!;
+    let (name_str, ok_s): ([]u8, bool) = name_val.as_str();
+    let (age_num, ok_n): (i64, bool) = age_val.as_i64();
+    if !ok_s || !Str.eq(name_str, "Mirelia") { return fail("user.name value"); }
+    if !ok_n || age_num != 2 { return fail("user.age value"); }
+    println("[2/3] JsObject op . (user.name / user.age / missing -> nil) OK");
+
+    // 3. 直接在 if 条件中判空：if user.name != nil / if user.not_exist == nil
+    if user.name == nil { return fail("if user.name == nil"); }
+    if user.not_exist != nil { return fail("if user.not_exist != nil"); }
+    println("[3/3] Direct dot-access nil check (if user.not_exist == nil) OK");
+
+    user.destroy();
+    println("=== Operator Overloading & Dot-Access Demo: 3/3 PASSED! ===");
+    return 0;
+}

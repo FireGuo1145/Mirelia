@@ -1,0 +1,152 @@
+// compiler_mirs/sugar_op.mirs
+// 简洁运算符重载语法降糖器 (Operator Overloading Lowering Pass)：
+// 在 struct / class 内部支持：
+//   op .(self, key: []u8) -> T?       => fn __op_dot(self, key: []u8) -> T?
+//   op [](self, idx: i64) -> T        => fn __op_index(self, idx: i64) -> T
+//   op +(self, rhs: Self) -> Self     => fn __op_add(self, rhs: Self) -> Self
+//   op -(self, rhs: Self) -> Self     => fn __op_sub(self, rhs: Self) -> Self
+//   op *(self, rhs: Self) -> Self     => fn __op_mul(self, rhs: Self) -> Self
+//   op /(self, rhs: Self) -> Self     => fn __op_div(self, rhs: Self) -> Self
+//   op ==(self, rhs: Self) -> bool    => fn __op_eq(self, rhs: Self) -> bool
+//   op !=(self, rhs: Self) -> bool    => fn __op_ne(self, rhs: Self) -> bool
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder, raw_eq } from "std/str";
+
+fn o_is_ws(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn o_is_id_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+fn o_is_id_char(c: i64) -> bool {
+    return o_is_id_start(c) || (c >= '0' && c <= '9');
+}
+
+fn o_skip_str(src: i64, len: i64, pos: i64) -> i64 {
+    let q: i64 = load_u8(src + pos);
+    var i: i64 = pos + 1;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '\\' && i + 1 < len { i += 2; continue; }
+        if c == q { return i + 1; }
+        i += 1;
+    }
+    return len;
+}
+
+fn o_skip_ws(src: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len && o_is_ws(load_u8(src + i)) { i += 1; }
+    return i;
+}
+
+fn has_op_decl(src: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i + 3 < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' { i = o_skip_str(src, len, i); continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == 'o' && load_u8(src + i + 1) == 'p' && o_is_ws(load_u8(src + i + 2)) {
+            if i == 0 || !o_is_id_char(load_u8(src + i - 1)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+export fn lower_operators(src: i64, len: i64) -> StringBuilder {
+    if !has_op_decl(src, len) {
+        var copy: StringBuilder = StringBuilder.create_with_cap(len + 1);
+        copy.append_raw(src, len);
+        return copy;
+    }
+
+    var out: StringBuilder = StringBuilder.create_with_cap(len + 128);
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' {
+            let es: i64 = o_skip_str(src, len, i);
+            out.append_raw(src + i, es - i);
+            i = es;
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            out.append_raw(src + cs, i - cs);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i;
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            out.append_raw(src + cs, i - cs);
+            continue;
+        }
+        if o_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && o_is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+            if wl == 2 && load_u8(src + ws) == 'o' && load_u8(src + ws + 1) == 'p' {
+                let p: i64 = o_skip_ws(src, len, i);
+                if p < len {
+                    let c1: i64 = load_u8(src + p);
+                    var c2: i64 = 0;
+                    if p + 1 < len { c2 = load_u8(src + p + 1); }
+
+                    if c1 == '.' && o_skip_ws(src, len, p + 1) < len && load_u8(src + o_skip_ws(src, len, p + 1)) == '(' {
+                        out.append("fn __op_dot");
+                        i = p + 1;
+                        continue;
+                    }
+                    if c1 == '[' && c2 == ']' && o_skip_ws(src, len, p + 2) < len && load_u8(src + o_skip_ws(src, len, p + 2)) == '(' {
+                        out.append("fn __op_index");
+                        i = p + 2;
+                        continue;
+                    }
+                    if c1 == '=' && c2 == '=' && o_skip_ws(src, len, p + 2) < len && load_u8(src + o_skip_ws(src, len, p + 2)) == '(' {
+                        out.append("fn __op_eq");
+                        i = p + 2;
+                        continue;
+                    }
+                    if c1 == '!' && c2 == '=' && o_skip_ws(src, len, p + 2) < len && load_u8(src + o_skip_ws(src, len, p + 2)) == '(' {
+                        out.append("fn __op_ne");
+                        i = p + 2;
+                        continue;
+                    }
+                    if c1 == '+' && o_skip_ws(src, len, p + 1) < len && load_u8(src + o_skip_ws(src, len, p + 1)) == '(' {
+                        out.append("fn __op_add");
+                        i = p + 1;
+                        continue;
+                    }
+                    if c1 == '-' && o_skip_ws(src, len, p + 1) < len && load_u8(src + o_skip_ws(src, len, p + 1)) == '(' {
+                        out.append("fn __op_sub");
+                        i = p + 1;
+                        continue;
+                    }
+                    if c1 == '*' && o_skip_ws(src, len, p + 1) < len && load_u8(src + o_skip_ws(src, len, p + 1)) == '(' {
+                        out.append("fn __op_mul");
+                        i = p + 1;
+                        continue;
+                    }
+                    if c1 == '/' && o_skip_ws(src, len, p + 1) < len && load_u8(src + o_skip_ws(src, len, p + 1)) == '(' {
+                        out.append("fn __op_div");
+                        i = p + 1;
+                        continue;
+                    }
+                }
+            }
+            out.append_raw(src + ws, wl);
+            continue;
+        }
+        out.append_byte(c);
+        i += 1;
+    }
+    return out;
+}

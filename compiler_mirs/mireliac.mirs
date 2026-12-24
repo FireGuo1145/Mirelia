@@ -1613,15 +1613,39 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
                         infer_skip_parens();
                     } else {
                         let fi: i64 = find_field(res - 100, mp, ml);
-                        if fi >= 0 { res = arr_get(g_field_tid, fi); } else { res = 0; }
+                        if fi >= 0 {
+                            res = arr_get(g_field_tid, fi);
+                        } else {
+                            let op_dot: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                            if op_dot >= 0 { res = arr_get(g_fn_ret_tid, op_dot); } else { res = 0; }
+                        }
                     }
                 } else {
                     res = 0;
                     infer_skip_parens();
                 }
             }
-            if cur_k() == tk.TK_LBRACKET { res = 0; }
-            if is_binop_tok(cur_k()) { res = 0; }
+            if cur_k() == tk.TK_LBRACKET {
+                if res >= 100 {
+                    let op_idx: i64 = find_method(res - 100, "__op_index".ptr as i64, 10);
+                    if op_idx >= 0 { res = arr_get(g_fn_ret_tid, op_idx); } else { res = 0; }
+                } else {
+                    res = 0;
+                }
+            }
+            if is_binop_tok(cur_k()) {
+                if res >= 100 {
+                    var op_bin: i64 = -1;
+                    let bk: i64 = cur_k();
+                    if bk == tk.TK_PLUS { op_bin = find_method(res - 100, "__op_add".ptr as i64, 8); }
+                    else if bk == tk.TK_MINUS { op_bin = find_method(res - 100, "__op_sub".ptr as i64, 8); }
+                    else if bk == tk.TK_STAR { op_bin = find_method(res - 100, "__op_mul".ptr as i64, 8); }
+                    else if bk == tk.TK_SLASH { op_bin = find_method(res - 100, "__op_div".ptr as i64, 8); }
+                    if op_bin >= 0 { res = arr_get(g_fn_ret_tid, op_bin); } else { res = 0; }
+                } else {
+                    res = 0;
+                }
+            }
             g_pos = saved_pos;
             return res;
         }
@@ -3508,6 +3532,70 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     return res_tmp;
 }
 
+fn ll_emit_op_dot_call(fid: i64, self_li: i64, kp: i64, kl: i64, dst_kind: i64, dst_id: i64) -> i64 {
+    let sbuf: i64 = arena_alloc(kl + 1);
+    var i: i64 = 0;
+    while i < kl {
+        store_u8(sbuf + i, load_u8(kp + i));
+        i += 1;
+    }
+    store_u8(sbuf + kl, 0);
+    let sid: i64 = g_str_count;
+    arr_set(g_str_ptr, sid, sbuf);
+    arr_set(g_str_len, sid, kl);
+    g_str_count = g_str_count + 1;
+
+    let p: i64 = ll_new_tmp();
+    let s1: i64 = ll_new_tmp();
+    let s2: i64 = ll_new_tmp();
+    emit_s("  "); ll_emit_tmp(p); emit_s(" = ptrtoint ptr @L_str_"); emit_i64(sid); emit_line(" to i64");
+    emit_s("  "); ll_emit_tmp(s1); emit_s(" = insertvalue { i64, i64 } undef, i64 "); ll_emit_tmp(p); emit_line(", 0");
+    emit_s("  "); ll_emit_tmp(s2); emit_s(" = insertvalue { i64, i64 } "); ll_emit_tmp(s1); emit_s(", i64 "); emit_i64(kl); emit_line(", 1");
+
+    let sp: i64 = ll_load_loc_ptr(self_li);
+    let rtid: i64 = arr_get(g_fn_ret_tid, fid);
+    if rtid >= 100 {
+        emit_s("  call void "); ll_emit_fn_sym(fid); emit_s("(ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_s(", ptr "); ll_emit_tmp(sp);
+        emit_s(", { i64, i64 } "); ll_emit_tmp(s2); emit_line(")");
+        g_ll_last_slice = 0;
+        return 0;
+    }
+    let res: i64 = ll_new_tmp();
+    emit_s("  "); ll_emit_tmp(res);
+    if rtid == 1 { emit_s(" = call { i64, i64 } "); g_ll_last_slice = 1; }
+    else { emit_s(" = call i64 "); g_ll_last_slice = 0; }
+    ll_emit_fn_sym(fid); emit_s("(ptr "); ll_emit_tmp(sp);
+    emit_s(", { i64, i64 } "); ll_emit_tmp(s2); emit_line(")");
+    return res;
+}
+
+fn ll_emit_op_bin_call(fid: i64, lhs_li: i64, rhs_li: i64, dst_kind: i64, dst_id: i64) -> i64 {
+    let lp: i64 = ll_load_loc_ptr(lhs_li);
+    let rp: i64 = ll_load_loc_ptr(rhs_li);
+    let rtid: i64 = arr_get(g_fn_ret_tid, fid);
+    if rtid >= 100 {
+        emit_s("  call void "); ll_emit_fn_sym(fid); emit_s("(ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_s(", ptr "); ll_emit_tmp(lp);
+        emit_s(", ptr "); ll_emit_tmp(rp); emit_line(")");
+        g_ll_last_slice = 0;
+        return 0;
+    }
+    let res: i64 = ll_new_tmp();
+    emit_s("  "); ll_emit_tmp(res);
+    if rtid == 1 { emit_s(" = call { i64, i64 } "); g_ll_last_slice = 1; }
+    else { emit_s(" = call i64 "); g_ll_last_slice = 0; }
+    ll_emit_fn_sym(fid); emit_s("(ptr "); ll_emit_tmp(lp);
+    emit_s(", ptr "); ll_emit_tmp(rp); emit_line(")");
+    return res;
+}
+
 fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
     expect(tk.TK_LBRACE);
     while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
@@ -3669,17 +3757,59 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
         if li_f >= 0 {
             let ltid_f: i64 = arr_get(g_loc_tid, li_f);
             let fi_f: i64 = find_field(ltid_f - 100, p2, l2);
-            let foff_f: i64 = arr_get(g_field_off, fi_f);
-            let ftid_f: i64 = arr_get(g_field_tid, fi_f);
-            let fsz: i64 = type_size_of(ftid_f);
-            let bp_f: i64 = ll_load_loc_ptr(li_f);
-            let sp_f: i64 = ll_new_tmp();
-            emit_s("  "); ll_emit_tmp(sp_f); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp_f); emit_s(", i64 "); emit_i64(foff_f); emit_nl();
-            ll_emit_copy_bytes(dst_kind, dst_id, 0, sp_f, fsz);
-            return;
+            if fi_f >= 0 {
+                let foff_f: i64 = arr_get(g_field_off, fi_f);
+                let ftid_f: i64 = arr_get(g_field_tid, fi_f);
+                let fsz: i64 = type_size_of(ftid_f);
+                let bp_f: i64 = ll_load_loc_ptr(li_f);
+                let sp_f: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(sp_f); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp_f); emit_s(", i64 "); emit_i64(foff_f); emit_nl();
+                ll_emit_copy_bytes(dst_kind, dst_id, 0, sp_f, fsz);
+                return;
+            }
+            let op_dot: i64 = find_method(ltid_f - 100, "__op_dot".ptr as i64, 8);
+            if op_dot >= 0 {
+                ll_emit_op_dot_call(op_dot, li_f, p2, l2, dst_kind, dst_id);
+                return;
+            }
         }
     }
     let li: i64 = find_local(p1, l1);
+    let ltid_b: i64 = arr_get(g_loc_tid, li);
+    if ltid_b >= 100 {
+        if accept(tk.TK_LBRACKET) {
+            let idx_v: i64 = ll_gen_expr();
+            expect(tk.TK_RBRACKET);
+            let op_idx: i64 = find_method(ltid_b - 100, "__op_index".ptr as i64, 10);
+            if op_idx >= 0 {
+                let sp_i: i64 = ll_load_loc_ptr(li);
+                emit_s("  call void "); ll_emit_fn_sym(op_idx); emit_s("(ptr ");
+                if dst_kind == 1 { emit_s("%__sret"); }
+                else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+                else { ll_emit_tmp(dst_id); }
+                emit_s(", ptr "); ll_emit_tmp(sp_i);
+                emit_s(", i64 "); ll_emit_tmp(idx_v); emit_line(")");
+                return;
+            }
+        }
+        let bk: i64 = cur_k();
+        if bk == tk.TK_PLUS || bk == tk.TK_MINUS || bk == tk.TK_STAR || bk == tk.TK_SLASH {
+            var op_bin: i64 = -1;
+            if bk == tk.TK_PLUS { op_bin = find_method(ltid_b - 100, "__op_add".ptr as i64, 8); }
+            else if bk == tk.TK_MINUS { op_bin = find_method(ltid_b - 100, "__op_sub".ptr as i64, 8); }
+            else if bk == tk.TK_STAR { op_bin = find_method(ltid_b - 100, "__op_mul".ptr as i64, 8); }
+            else { op_bin = find_method(ltid_b - 100, "__op_div".ptr as i64, 8); }
+            if op_bin >= 0 {
+                g_pos = g_pos + 1;
+                let rp1: i64 = cur_ptr();
+                let rl1: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                let rli: i64 = find_local(rp1, rl1);
+                ll_emit_op_bin_call(op_bin, li, rli, dst_kind, dst_id);
+                return;
+            }
+        }
+    }
     let sp: i64 = ll_load_loc_ptr(li);
     let sz: i64 = type_size_of(arr_get(g_loc_tid, li));
     ll_emit_copy_bytes(dst_kind, dst_id, 0, sp, sz);
@@ -3818,6 +3948,46 @@ fn ll_gen_bit() -> i64 {
 }
 
 fn ll_gen_cmp() -> i64 {
+    // Check struct/class operator `==` / `!=` overload (`op ==` / `op !=`)
+    if cur_k() == tk.TK_IDENT && g_pos + 2 < g_tok_count {
+        let nk: i64 = arr_get(g_tok_data, (g_pos + 1) * 5);
+        if nk == tk.TK_EQEQ || nk == tk.TK_NEQ {
+            let li_l: i64 = find_local(cur_ptr(), cur_len());
+            if li_l >= 0 {
+                let ltid_l: i64 = arr_get(g_loc_tid, li_l);
+                if ltid_l >= 100 {
+                    var op_eq: i64 = -1;
+                    var invert: i64 = 0;
+                    if nk == tk.TK_NEQ {
+                        op_eq = find_method(ltid_l - 100, "__op_ne".ptr as i64, 7);
+                        if op_eq < 0 {
+                            op_eq = find_method(ltid_l - 100, "__op_eq".ptr as i64, 7);
+                            invert = 1;
+                        }
+                    } else {
+                        op_eq = find_method(ltid_l - 100, "__op_eq".ptr as i64, 7);
+                    }
+                    if op_eq >= 0 {
+                        g_pos = g_pos + 2;
+                        let rp: i64 = cur_ptr();
+                        let rl: i64 = cur_len();
+                        expect(tk.TK_IDENT);
+                        let rli: i64 = find_local(rp, rl);
+                        let res: i64 = ll_emit_op_bin_call(op_eq, li_l, rli, 0, 0);
+                        if invert == 1 {
+                            let c0: i64 = ll_new_tmp();
+                            let r0: i64 = ll_new_tmp();
+                            emit_s("  "); ll_emit_tmp(c0); emit_s(" = icmp eq i64 "); ll_emit_tmp(res); emit_line(", 0");
+                            emit_s("  "); ll_emit_tmp(r0); emit_s(" = zext i1 "); ll_emit_tmp(c0); emit_line(" to i64");
+                            g_ll_last_slice = 0;
+                            return r0;
+                        }
+                        return res;
+                    }
+                }
+            }
+        }
+    }
     var lhs: i64 = ll_gen_shift();
     while cur_k() == tk.TK_EQEQ || cur_k() == tk.TK_NEQ || cur_k() == tk.TK_LT || cur_k() == tk.TK_LE || cur_k() == tk.TK_GT || cur_k() == tk.TK_GE {
         let op: i64 = cur_k();
@@ -4076,20 +4246,26 @@ fn ll_gen_primary() -> i64 {
                 }
                 if ltid >= 100 {
                     let fi: i64 = find_field(ltid - 100, p2, l2);
-                    let foff: i64 = arr_get(g_field_off, fi);
-                    let ftid: i64 = arr_get(g_field_tid, fi);
-                    let bp: i64 = ll_load_loc_ptr(li);
-                    let fp: i64 = ll_new_tmp();
-                    let fv: i64 = ll_new_tmp();
-                    emit_s("  "); ll_emit_tmp(fp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); emit_i64(foff); emit_nl();
-                    if ftid == 1 {
-                        emit_s("  "); ll_emit_tmp(fv); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
-                        g_ll_last_slice = 1;
-                    } else {
-                        emit_s("  "); ll_emit_tmp(fv); emit_s(" = load i64, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
-                        g_ll_last_slice = 0;
+                    if fi >= 0 {
+                        let foff: i64 = arr_get(g_field_off, fi);
+                        let ftid: i64 = arr_get(g_field_tid, fi);
+                        let bp: i64 = ll_load_loc_ptr(li);
+                        let fp: i64 = ll_new_tmp();
+                        let fv: i64 = ll_new_tmp();
+                        emit_s("  "); ll_emit_tmp(fp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); emit_i64(foff); emit_nl();
+                        if ftid == 1 {
+                            emit_s("  "); ll_emit_tmp(fv); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
+                            g_ll_last_slice = 1;
+                        } else {
+                            emit_s("  "); ll_emit_tmp(fv); emit_s(" = load i64, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
+                            g_ll_last_slice = 0;
+                        }
+                        return fv;
                     }
-                    return fv;
+                    let op_dot: i64 = find_method(ltid - 100, "__op_dot".ptr as i64, 8);
+                    if op_dot >= 0 {
+                        return ll_emit_op_dot_call(op_dot, li, p2, l2, 0, 0);
+                    }
                 }
             }
 
@@ -4113,6 +4289,20 @@ fn ll_gen_primary() -> i64 {
             if accept(tk.TK_LBRACKET) {
                 let idx_v: i64 = ll_gen_expr();
                 expect(tk.TK_RBRACKET);
+                if ltid >= 100 {
+                    let op_idx: i64 = find_method(ltid - 100, "__op_index".ptr as i64, 10);
+                    if op_idx >= 0 {
+                        let sp_i: i64 = ll_load_loc_ptr(li);
+                        let rtid_i: i64 = arr_get(g_fn_ret_tid, op_idx);
+                        let rv: i64 = ll_new_tmp();
+                        emit_s("  "); ll_emit_tmp(rv);
+                        if rtid_i == 1 { emit_s(" = call { i64, i64 } "); g_ll_last_slice = 1; }
+                        else { emit_s(" = call i64 "); g_ll_last_slice = 0; }
+                        ll_emit_fn_sym(op_idx); emit_s("(ptr "); ll_emit_tmp(sp_i);
+                        emit_s(", i64 "); ll_emit_tmp(idx_v); emit_line(")");
+                        return rv;
+                    }
+                }
                 if ltid == 1 {
                     let sv: i64 = ll_new_tmp();
                     let bp_i: i64 = ll_new_tmp();

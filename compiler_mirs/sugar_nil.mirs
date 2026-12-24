@@ -448,6 +448,12 @@ fn scan_decls(src: i64, len: i64) -> void {
                         while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
                         let fl: i64 = p - fs;
                         if n_eq_lit(src + fs, fl, "fn") || n_eq_lit(src + fs, fl, "static") {
+                            // Skip method signature until its body '{' (so params aren't treated as fields)
+                            while p < len && load_u8(src + p) != '{' && load_u8(src + p) != '}' {
+                                let cm: i64 = load_u8(src + p);
+                                if cm == '"' || cm == '\'' { p = n_skip_str(src, len, p); continue; }
+                                p += 1;
+                            }
                             continue;
                         }
                         let col: i64 = n_skip_ws_cmt(src, len, p);
@@ -757,6 +763,33 @@ fn lower_expr_slice(ep: i64, el: i64, mut pre: StringBuilder, mut expr_out: Stri
             while i < l && n_is_id_char(load_u8(p + i)) { i += 1; }
             let wl: i64 = i - ws;
 
+            // Check `ident.prop == nil` / `ident.prop != nil` (for `op .` returning T?)
+            if i < l && load_u8(p + i) == '.' {
+                var p2s: i64 = i + 1;
+                var p2e: i64 = p2s;
+                while p2e < l && n_is_id_char(load_u8(p + p2e)) { p2e += 1; }
+                let op_dot: i64 = n_skip_ws_cmt(p, l, p2e);
+                if p2e > p2s && op_dot + 1 < l &&
+                   ((load_u8(p + op_dot) == '=' && load_u8(p + op_dot + 1) == '=') ||
+                    (load_u8(p + op_dot) == '!' && load_u8(p + op_dot + 1) == '=')) {
+                    let rhs_s2: i64 = n_skip_ws_cmt(p, l, op_dot + 2);
+                    var rhs_e2: i64 = rhs_s2;
+                    while rhs_e2 < l && n_is_id_char(load_u8(p + rhs_e2)) { rhs_e2 += 1; }
+                    if n_eq_lit(p + rhs_s2, rhs_e2 - rhs_s2, "nil") {
+                        let is_eq2: bool = load_u8(p + op_dot) == '=';
+                        let seq2: i64 = g_nil_seq;
+                        g_nil_seq += 1;
+                        pre.append("let __dn_"); pre.append_i64(seq2); pre.append(" = ");
+                        pre.append_raw(p + ws, p2e - ws); pre.append(";\n");
+                        expr_out.append("(__dn_"); expr_out.append_i64(seq2);
+                        if is_eq2 { expr_out.append(".has_val == 0)"); }
+                        else { expr_out.append(".has_val != 0)"); }
+                        i = rhs_e2;
+                        continue;
+                    }
+                }
+            }
+
             // Check `ident == nil` or `ident != nil`
             let op_pos: i64 = n_skip_ws_cmt(p, l, i);
             if op_pos + 1 < l && ((load_u8(p + op_pos) == '=' && load_u8(p + op_pos + 1) == '=') ||
@@ -777,12 +810,10 @@ fn lower_expr_slice(ep: i64, el: i64, mut pre: StringBuilder, mut expr_out: Stri
 
             // Check postfix force-unwrap `x!` (not `!=`)
             if i < l && load_u8(p + i) == '!' && (i + 1 >= l || load_u8(p + i + 1) != '=') {
-                if find_local_opt(p + ws, wl) >= 0 {
-                    expr_out.append_raw(p + ws, wl);
-                    expr_out.append(".val");
-                    i += 1;
-                    continue;
-                }
+                expr_out.append_raw(p + ws, wl);
+                expr_out.append(".val");
+                i += 1;
+                continue;
             }
 
             // Check struct literal optional field: `field: nil` or `field: expr`
@@ -1499,7 +1530,7 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
         let obl: i64 = n_get(g_opt_bl, oi);
         if n_eq_lit(obp, obl, "i64") || n_eq_lit(obp, obl, "bool") ||
            n_eq_lit(obp, obl, "[]u8") || n_eq_lit(obp, obl, "u8") || n_eq_lit(obp, obl, "i32") {
-            out.append("\nstruct ");
+            out.append("\nexport struct ");
             out.append_raw(n_get(g_opt_mp, oi), n_get(g_opt_ml, oi));
             out.append(" { has_val: i64, val: ");
             out.append_raw(obp, obl);
@@ -1548,7 +1579,7 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
                         if n_get(emitted, oi) == 0 && raw_eq(n_get(g_opt_bp, oi), n_get(g_opt_bl, oi), bp + ns3, nl3) {
                             out.append_raw(bp + cur, sb3 - cur);
                             cur = sb3;
-                            out.append("\nstruct ");
+                            out.append("\nexport struct ");
                             out.append_raw(n_get(g_opt_mp, oi), n_get(g_opt_ml, oi));
                             out.append(" { has_val: i64, val: ");
                             out.append_raw(bp + ns3, nl3);

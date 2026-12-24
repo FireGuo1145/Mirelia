@@ -522,6 +522,13 @@ export class JsObject {
         return (self.val_at(idx), true);
     }
 
+    // 点号运算符重载：user.name 自动查找内部属性，不存在则返回 nil (JsValue?)！
+    op .(self, key: []u8) -> JsValue? {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok { return nil; }
+        return v;
+    }
+
     fn get_i64(self, key: []u8) -> (i64, bool) {
         let (v, ok): (JsValue, bool) = self.get(key);
         if !ok || v.kind != VAL_INT { return (0, false); }
