@@ -1,0 +1,847 @@
+// ctmd/ctmd.mirs
+// CTMD — Compiler & Target Manager Distribution for Mirelia (rustup 风格工具链与目标管理器)
+// 零内置函数、零 libc，纯 Mirelia 编写，支持 macOS / Linux / Windows 全平台
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Args, Env } from "std/env";
+import { Fs, ReadResult } from "std/fs";
+import { Process } from "std/proc";
+import { Vec } from "std/vec";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { load_u8 } from "std/cpu";
+import { Error } from "std/err";
+import * as mf from "ccb/manifest.mirs";
+
+// =============================================================================
+// 1. 路径与环境配置 ($CTMD_HOME / ~/.mirelia)
+// =============================================================================
+
+fn get_repo() -> []u8 {
+    return "FireGuo1145/Mirelia";
+}
+
+fn ctmd_home_dir() -> StringBuilder {
+    var sb: StringBuilder = StringBuilder.create();
+    let custom: i64 = Env.get_cstr("CTMD_HOME");
+    if custom != 0 {
+        let cl: i64 = cstr_len(custom);
+        if cl > 0 {
+            sb.append_raw(custom, cl);
+            return sb;
+        }
+    }
+    let home: i64 = Env.get_cstr("HOME");
+    if home != 0 {
+        let hl: i64 = cstr_len(home);
+        if hl > 0 {
+            sb.append_raw(home, hl);
+            sb.append("/.mirelia");
+            return sb;
+        }
+    }
+    if rt.is_windows() {
+        let up: i64 = Env.get_cstr("USERPROFILE");
+        if up != 0 {
+            let ul: i64 = cstr_len(up);
+            if ul > 0 {
+                sb.append_raw(up, ul);
+                sb.append("/.mirelia");
+                return sb;
+            }
+        }
+        sb.append(".mirelia");
+        return sb;
+    }
+    sb.append("/tmp/.mirelia");
+    return sb;
+}
+
+fn run_shell(cmd_cstr: i64) -> i64 {
+    var argv: Vec = Vec.create(8);
+    defer argv.destroy();
+    var sh_sb: StringBuilder = StringBuilder.create();
+    defer sh_sb.destroy();
+    var fl_sb: StringBuilder = StringBuilder.create();
+    defer fl_sb.destroy();
+    if rt.is_windows() {
+        sh_sb.append("cmd.exe");
+        fl_sb.append("/C");
+    } else {
+        sh_sb.append("/bin/sh");
+        fl_sb.append("-c");
+    }
+    argv.push(sh_sb.to_cstr());
+    argv.push(fl_sb.to_cstr());
+    argv.push(cmd_cstr);
+    argv.push(0);
+    let (rc, perr): (i64, Error) = Process.run_argv(sh_sb.to_cstr(), argv.data);
+    if perr.is_err() { return -1; }
+    return rc;
+}
+
+fn ensure_dir(dir_p: i64, dir_l: i64) -> void {
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("if not exist \""); cmd.append_raw(dir_p, dir_l);
+        cmd.append("\" mkdir \""); cmd.append_raw(dir_p, dir_l); cmd.append("\"");
+    } else {
+        cmd.append("mkdir -p '"); cmd.append_raw(dir_p, dir_l); cmd.append("'");
+    }
+    run_shell(cmd.to_cstr());
+}
+
+// =============================================================================
+// 2. settings.json 读写 (记录当前默认工具链)
+// =============================================================================
+
+fn settings_path() -> StringBuilder {
+    var sb: StringBuilder = ctmd_home_dir();
+    sb.append("/settings.json");
+    return sb;
+}
+
+fn read_default_toolchain() -> StringBuilder {
+    var res: StringBuilder = StringBuilder.create();
+    var sp: StringBuilder = settings_path();
+    defer sp.destroy();
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(sp.to_cstr());
+    if rerr.is_err() || rd.buf == 0 { return res; }
+    let pos: i64 = mf.find_obj_key(rd.buf, 0, rd.len, "default_toolchain");
+    if pos >= 0 {
+        let s: mf.JsonSpan = mf.read_json_str(rd.buf, rd.len, pos);
+        if s.ptr != 0 && s.len > 0 {
+            res.append_raw(s.ptr, s.len);
+        }
+    }
+    Fs.free_read_result(rd);
+    return res;
+}
+
+fn write_default_toolchain(tc_p: i64, tc_l: i64) -> Error {
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    ensure_dir(h.buf, h.len);
+
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append("{\n  \"default_toolchain\": \"");
+    sb.append_raw(tc_p, tc_l);
+    sb.append("\",\n  \"repo\": \"");
+    sb.append(get_repo());
+    sb.append("\"\n}\n");
+
+    var sp: StringBuilder = settings_path();
+    defer sp.destroy();
+    let (_, werr): (i64, Error) = Fs.write_all_cstr(sp.to_cstr(), sb.buf, sb.len);
+    return werr;
+}
+
+// 解析当前活跃 targets 目录：优先活跃工具链的 targets/，否则回退本地 ./targets
+fn resolve_active_targets_dir() -> StringBuilder {
+    var def_tc: StringBuilder = read_default_toolchain();
+    defer def_tc.destroy();
+    if def_tc.len > 0 {
+        var td: StringBuilder = ctmd_home_dir();
+        td.append("/toolchains/");
+        td.append_raw(def_tc.buf, def_tc.len);
+        td.append("/targets");
+        return td;
+    }
+    var local_td: StringBuilder = StringBuilder.create();
+    local_td.append("targets");
+    return local_td;
+}
+
+fn target_is_installed(tdir_p: i64, tdir_l: i64, tname: []u8) -> bool {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append_raw(tdir_p, tdir_l);
+    sb.append_byte('/');
+    sb.append(tname);
+    sb.append("/target.json");
+    return Fs.exists_cstr(sb.to_cstr());
+}
+
+// =============================================================================
+// 3. GitHub Release 标签解析 (latest / stable / exact tag)
+// =============================================================================
+
+fn extract_tag_after(buf: i64, blen: i64, needle: []u8) -> StringBuilder {
+    var out: StringBuilder = StringBuilder.create();
+    let np: i64 = needle.ptr as i64;
+    let nl: i64 = needle.len as i64;
+    var i: i64 = 0;
+    while i + nl < blen {
+        if raw_eq(buf + i, nl, np, nl) {
+            let s: i64 = i + nl;
+            var j: i64 = s;
+            while j < blen {
+                let c: i64 = load_u8(buf + j);
+                if c == '"' || c == '<' || c == '>' || c == '\'' || c == 10 || c == 13 || c == ' ' || c == '?' {
+                    break;
+                }
+                j += 1;
+            }
+            if j > s {
+                out.append_raw(buf + s, j - s);
+                return out;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn fetch_latest_tag(stable_only: i64) -> StringBuilder {
+    var res: StringBuilder = StringBuilder.create();
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    ensure_dir(h.buf, h.len);
+
+    var tmp_f: StringBuilder = StringBuilder.create();
+    defer tmp_f.destroy();
+    tmp_f.append_raw(h.buf, h.len);
+    tmp_f.append("/.latest_tag.tmp");
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        if stable_only == 1 {
+            cmd.append("curl -fsSL -o nul -w \"%{url_effective}\" https://github.com/");
+            cmd.append(get_repo());
+            cmd.append("/releases/latest > \"");
+            cmd.append_raw(tmp_f.buf, tmp_f.len);
+            cmd.append("\" 2>nul");
+        } else {
+            cmd.append("curl -fsSL https://github.com/");
+            cmd.append(get_repo());
+            cmd.append("/releases > \"");
+            cmd.append_raw(tmp_f.buf, tmp_f.len);
+            cmd.append("\" 2>nul");
+        }
+    } else {
+        cmd.append("export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; ");
+        if stable_only == 1 {
+            cmd.append("curl -fsSL -o /dev/null -w '%{url_effective}' 'https://github.com/");
+            cmd.append(get_repo());
+            cmd.append("/releases/latest' > '");
+            cmd.append_raw(tmp_f.buf, tmp_f.len);
+            cmd.append("' 2>/dev/null");
+        } else {
+            cmd.append("curl -fsSL 'https://github.com/");
+            cmd.append(get_repo());
+            cmd.append("/releases' > '");
+            cmd.append_raw(tmp_f.buf, tmp_f.len);
+            cmd.append("' 2>/dev/null");
+        }
+    }
+
+    let rc: i64 = run_shell(cmd.to_cstr());
+    if rc != 0 { return res; }
+
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(tmp_f.to_cstr());
+    let (_, _): (i64, Error) = Fs.remove_cstr(tmp_f.to_cstr());
+    if rerr.is_err() || rd.buf == 0 { return res; }
+
+    if stable_only == 1 {
+        var st: StringBuilder = extract_tag_after(rd.buf, rd.len, "/releases/tag/");
+        res.append_raw(st.buf, st.len);
+        st.destroy();
+    } else {
+        // Prefer newest chronological dev-* pre-release, fallback to first release tag
+        var dt: StringBuilder = extract_tag_after(rd.buf, rd.len, "/releases/tag/dev-");
+        if dt.len > 0 {
+            res.append("dev-");
+            res.append_raw(dt.buf, dt.len);
+            dt.destroy();
+        } else {
+            dt.destroy();
+            var ft: StringBuilder = extract_tag_after(rd.buf, rd.len, "/releases/tag/");
+            res.append_raw(ft.buf, ft.len);
+            ft.destroy();
+        }
+    }
+    Fs.free_read_result(rd);
+    return res;
+}
+
+// 将 ~/.mirelia/bin/{mireliac,ccb} 指向指定工具链
+fn link_active_toolchain_bins(tc_p: i64, tc_l: i64) -> void {
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var bin_dir: StringBuilder = StringBuilder.create();
+    defer bin_dir.destroy();
+    bin_dir.append_raw(h.buf, h.len);
+    bin_dir.append("/bin");
+    ensure_dir(bin_dir.buf, bin_dir.len);
+
+    var tc_dir: StringBuilder = StringBuilder.create();
+    defer tc_dir.destroy();
+    tc_dir.append_raw(h.buf, h.len);
+    tc_dir.append("/toolchains/");
+    tc_dir.append_raw(tc_p, tc_l);
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("copy /Y \""); cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("\\mireliac.exe\" \"");
+        cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("\\mireliac.exe\" >nul 2>nul & ");
+        cmd.append("if exist \""); cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("\\ccb.exe\" copy /Y \"");
+        cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("\\ccb.exe\" \"");
+        cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("\\ccb.exe\" >nul 2>nul");
+    } else {
+        cmd.append("ln -sf '"); cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("/mireliac' '");
+        cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("/mireliac' && ");
+        cmd.append("if [ -x '"); cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("/ccb' ]; then ln -sf '");
+        cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("/ccb' '");
+        cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("/ccb'; fi");
+    }
+    run_shell(cmd.to_cstr());
+}
+
+// =============================================================================
+// 4. 命令实现：show / check / which
+// =============================================================================
+
+fn print_target_row(out: File, tdir_p: i64, tdir_l: i64, name: []u8, desc: []u8, installed_only: i64) -> void {
+    let inst: bool = target_is_installed(tdir_p, tdir_l, name);
+    if installed_only == 1 && !inst { return; }
+    out.write("  ");
+    if inst { out.write("[installed] "); }
+    else { out.write("[available] "); }
+    out.write(name);
+    var pad: i64 = 24 - (name.len as i64);
+    while pad > 0 { out.write(" "); pad -= 1; }
+    out.writeln(desc);
+}
+
+fn cmd_target_list(installed_only: i64) -> i64 {
+    let out: File = File.stdout();
+    var tdir: StringBuilder = resolve_active_targets_dir();
+    defer tdir.destroy();
+
+    out.write("Targets directory: "); out.write_raw(tdir.buf, tdir.len); out.writeln("");
+    out.writeln("");
+    out.writeln("Hosted OS Targets:");
+    print_target_row(out, tdir.buf, tdir.len, "aarch64-macos", "macOS Apple Silicon (ARM64 Mach-O)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "x86_64-linux", "Linux x86-64 (static ELF64)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "aarch64-linux", "Linux ARM64 (static ELF64)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "x86_64-windows", "Windows x86-64 (zero-libc PE32+)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "aarch64-windows", "Windows ARM64 (zero-libc PE32+)", installed_only);
+    out.writeln("");
+    out.writeln("Freestanding / Unknown Targets:");
+    print_target_row(out, tdir.buf, tdir.len, "x86_64-unknown-none", "Bare-metal x86-64 (no OS / ELF64)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "aarch64-unknown-none", "Bare-metal ARM64 (no OS / ELF64)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "riscv64-unknown-none", "Bare-metal RISC-V 64 (RV64IMAC ELF64)", installed_only);
+    print_target_row(out, tdir.buf, tdir.len, "wasm32-unknown-unknown", "WebAssembly 32-bit (no WASI / .wasm)", installed_only);
+    return 0;
+}
+
+fn cmd_show() -> i64 {
+    let out: File = File.stdout();
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var def_tc: StringBuilder = read_default_toolchain();
+    defer def_tc.destroy();
+    var tdir: StringBuilder = resolve_active_targets_dir();
+    defer tdir.destroy();
+
+    out.write("Default host:      "); out.writeln(rt.host_target());
+    out.write("CTMD home:         "); out.write_raw(h.buf, h.len); out.writeln("");
+    out.write("Active toolchain:  ");
+    if def_tc.len > 0 { out.write_raw(def_tc.buf, def_tc.len); out.writeln(""); }
+    else { out.writeln("(none installed — run `ctmd install latest`)"); }
+    out.write("Targets directory: "); out.write_raw(tdir.buf, tdir.len); out.writeln("");
+    out.writeln("");
+    out.writeln("Installed targets:");
+    cmd_target_list(1);
+    return 0;
+}
+
+fn cmd_check() -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    var def_tc: StringBuilder = read_default_toolchain();
+    defer def_tc.destroy();
+
+    out.writeln("[ctmd] Checking latest Mirelia release on GitHub...");
+    var latest: StringBuilder = fetch_latest_tag(0);
+    defer latest.destroy();
+    if latest.len == 0 {
+        err.writeln("[ctmd] Error: unable to reach GitHub API.");
+        return 1;
+    }
+
+    out.write("  Current toolchain: ");
+    if def_tc.len > 0 { out.write_raw(def_tc.buf, def_tc.len); out.writeln(""); }
+    else { out.writeln("(none)"); }
+    out.write("  Latest available:  "); out.write_raw(latest.buf, latest.len); out.writeln("");
+
+    if def_tc.len > 0 && raw_eq(def_tc.buf, def_tc.len, latest.buf, latest.len) {
+        out.writeln("  Status: Up to date!");
+    } else {
+        out.writeln("  Status: Update available — run `ctmd update` to install.");
+    }
+    return 0;
+}
+
+fn cmd_which(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 3 {
+        err.writeln("Usage: ctmd which <mireliac|ccb>");
+        return 1;
+    }
+    let tool_p: i64 = args.get_cstr(2);
+    let tool_l: i64 = args.get_len(2);
+    var def_tc: StringBuilder = read_default_toolchain();
+    defer def_tc.destroy();
+    if def_tc.len == 0 {
+        err.writeln("[ctmd] No active toolchain. Run `ctmd install latest` first.");
+        return 1;
+    }
+    var p: StringBuilder = ctmd_home_dir();
+    defer p.destroy();
+    p.append("/toolchains/");
+    p.append_raw(def_tc.buf, def_tc.len);
+    p.append_byte('/');
+    p.append_raw(tool_p, tool_l);
+    if rt.is_windows() { p.append(".exe"); }
+    if !Fs.exists_cstr(p.to_cstr()) {
+        err.write("[ctmd] Binary not found in active toolchain: ");
+        err.write_raw(p.buf, p.len); err.writeln("");
+        return 1;
+    }
+    out.write_raw(p.buf, p.len); out.writeln("");
+    return 0;
+}
+
+// =============================================================================
+// 5. 工具链管理：toolchain list / install / uninstall / default / update
+// =============================================================================
+
+fn cmd_toolchain_list() -> i64 {
+    let out: File = File.stdout();
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var def_tc: StringBuilder = read_default_toolchain();
+    defer def_tc.destroy();
+
+    out.writeln("Installed toolchains:");
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("if exist \""); cmd.append_raw(h.buf, h.len);
+        cmd.append("\\toolchains\" (dir /b /ad \""); cmd.append_raw(h.buf, h.len);
+        cmd.append("\\toolchains\") else (echo   (none))");
+    } else {
+        cmd.append("if [ -d '"); cmd.append_raw(h.buf, h.len);
+        cmd.append("/toolchains' ] && [ -n \"$(ls -A '"); cmd.append_raw(h.buf, h.len);
+        cmd.append("/toolchains' 2>/dev/null)\" ]; then for d in '");
+        cmd.append_raw(h.buf, h.len);
+        cmd.append("/toolchains'/*; do b=$(basename \"$d\"); if [ \"$b\" = '");
+        cmd.append_raw(def_tc.buf, def_tc.len);
+        cmd.append("' ]; then echo \"  * $b (default)\"; else echo \"    $b\"; fi; done; else echo '  (none)'; fi");
+    }
+    run_shell(cmd.to_cstr());
+    return 0;
+}
+
+fn do_install_toolchain(spec_p: i64, spec_l: i64) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    var tag_sb: StringBuilder = StringBuilder.create();
+    defer tag_sb.destroy();
+
+    if spec_l == 0 || raw_eq(spec_p, spec_l, "latest".ptr as i64, 6) {
+        out.writeln("[ctmd] Resolving latest Mirelia release...");
+        var latest: StringBuilder = fetch_latest_tag(0);
+        tag_sb.append_raw(latest.buf, latest.len);
+        latest.destroy();
+    } else if raw_eq(spec_p, spec_l, "stable".ptr as i64, 6) {
+        out.writeln("[ctmd] Resolving latest stable Mirelia release...");
+        var stable: StringBuilder = fetch_latest_tag(1);
+        tag_sb.append_raw(stable.buf, stable.len);
+        stable.destroy();
+    } else {
+        tag_sb.append_raw(spec_p, spec_l);
+    }
+
+    if tag_sb.len == 0 {
+        err.writeln("[ctmd] Error: failed to resolve release tag from GitHub.");
+        return 1;
+    }
+
+    let host: []u8 = rt.host_target();
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var tc_dir: StringBuilder = StringBuilder.create();
+    defer tc_dir.destroy();
+    tc_dir.append_raw(h.buf, h.len);
+    tc_dir.append("/toolchains/");
+    tc_dir.append_raw(tag_sb.buf, tag_sb.len);
+    ensure_dir(tc_dir.buf, tc_dir.len);
+
+    var url: StringBuilder = StringBuilder.create();
+    defer url.destroy();
+    url.append("https://github.com/");
+    url.append(get_repo());
+    url.append("/releases/download/");
+    url.append_raw(tag_sb.buf, tag_sb.len);
+    url.append("/mireliac-");
+    url.append(host);
+    if rt.is_windows() { url.append(".zip"); }
+    else { url.append(".tar.gz"); }
+
+    out.write("[ctmd] Downloading toolchain ");
+    out.write_raw(tag_sb.buf, tag_sb.len);
+    out.write(" for "); out.write(host); out.writeln("...");
+    out.write("       "); out.write_raw(url.buf, url.len); out.writeln("");
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        var zip_p: StringBuilder = StringBuilder.create();
+        defer zip_p.destroy();
+        zip_p.append_raw(tc_dir.buf, tc_dir.len);
+        zip_p.append("\\bundle.zip");
+        cmd.append("curl -fSL \""); cmd.append_raw(url.buf, url.len);
+        cmd.append("\" -o \""); cmd.append_raw(zip_p.buf, zip_p.len);
+        cmd.append("\" && tar -xf \""); cmd.append_raw(zip_p.buf, zip_p.len);
+        cmd.append("\" -C \""); cmd.append_raw(tc_dir.buf, tc_dir.len);
+        cmd.append("\" && del /Q \""); cmd.append_raw(zip_p.buf, zip_p.len); cmd.append("\"");
+    } else {
+        cmd.append("export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; ");
+        cmd.append("curl -fSL '"); cmd.append_raw(url.buf, url.len);
+        cmd.append("' | tar -xz -C '"); cmd.append_raw(tc_dir.buf, tc_dir.len); cmd.append("'");
+    }
+
+    let rc: i64 = run_shell(cmd.to_cstr());
+    if rc != 0 {
+        err.writeln("[ctmd] Error: download or extraction failed.");
+        return 1;
+    }
+
+    let werr: Error = write_default_toolchain(tag_sb.buf, tag_sb.len);
+    if werr.is_err() {
+        err.write("[ctmd] Warning: failed to update settings.json: "); err.writeln(werr.msg);
+    }
+    link_active_toolchain_bins(tag_sb.buf, tag_sb.len);
+
+    out.write("[ctmd] Installed & activated toolchain '");
+    out.write_raw(tag_sb.buf, tag_sb.len); out.writeln("'!");
+    out.write("[ctmd] Add to your PATH: ");
+    out.write_raw(h.buf, h.len); out.writeln("/bin");
+    return 0;
+}
+
+fn cmd_default(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 3 {
+        var cur: StringBuilder = read_default_toolchain();
+        defer cur.destroy();
+        if cur.len > 0 {
+            out.write("Default toolchain: "); out.write_raw(cur.buf, cur.len); out.writeln("");
+            return 0;
+        }
+        err.writeln("Usage: ctmd default <toolchain-tag>");
+        return 1;
+    }
+    let tp: i64 = args.get_cstr(2);
+    let tl: i64 = args.get_len(2);
+    var chk: StringBuilder = ctmd_home_dir();
+    defer chk.destroy();
+    chk.append("/toolchains/");
+    chk.append_raw(tp, tl);
+    if rt.is_windows() { chk.append("/mireliac.exe"); }
+    else { chk.append("/mireliac"); }
+
+    if !Fs.exists_cstr(chk.to_cstr()) {
+        err.write("[ctmd] Toolchain '"); err.write_raw(tp, tl);
+        err.writeln("' is not installed. Run `ctmd toolchain install <tag>` first.");
+        return 1;
+    }
+    let _e: Error = write_default_toolchain(tp, tl);
+    link_active_toolchain_bins(tp, tl);
+    out.write("[ctmd] Default toolchain set to '"); out.write_raw(tp, tl); out.writeln("'.");
+    return 0;
+}
+
+fn cmd_toolchain_uninstall(tp: i64, tl: i64) -> i64 {
+    let out: File = File.stdout();
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("rmdir /s /q \""); cmd.append_raw(h.buf, h.len);
+        cmd.append("\\toolchains\\"); cmd.append_raw(tp, tl); cmd.append("\"");
+    } else {
+        cmd.append("rm -rf '"); cmd.append_raw(h.buf, h.len);
+        cmd.append("/toolchains/"); cmd.append_raw(tp, tl); cmd.append("'");
+    }
+    let rc: i64 = run_shell(cmd.to_cstr());
+    if rc != 0 { return 1; }
+    out.write("[ctmd] Uninstalled toolchain '"); out.write_raw(tp, tl); out.writeln("'.");
+    return 0;
+}
+
+// =============================================================================
+// 6. Target 管理：ctmd target list / add / remove
+// =============================================================================
+
+fn cmd_target_add(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 4 {
+        err.writeln("Usage: ctmd target add <triple> [--version <tag>]");
+        return 1;
+    }
+    let tp: i64 = args.get_cstr(3);
+    let tl: i64 = args.get_len(3);
+
+    var tag_sb: StringBuilder = StringBuilder.create();
+    defer tag_sb.destroy();
+    if args.count() >= 6 && args.eq(4, "--version") {
+        tag_sb.append_raw(args.get_cstr(5), args.get_len(5));
+    } else {
+        var def_tc: StringBuilder = read_default_toolchain();
+        if def_tc.len > 0 {
+            tag_sb.append_raw(def_tc.buf, def_tc.len);
+        } else {
+            var latest: StringBuilder = fetch_latest_tag(0);
+            tag_sb.append_raw(latest.buf, latest.len);
+            latest.destroy();
+        }
+        def_tc.destroy();
+    }
+    if tag_sb.len == 0 {
+        err.writeln("[ctmd] Error: could not resolve release tag for target download.");
+        return 1;
+    }
+
+    var tdir: StringBuilder = resolve_active_targets_dir();
+    defer tdir.destroy();
+    ensure_dir(tdir.buf, tdir.len);
+
+    var url: StringBuilder = StringBuilder.create();
+    defer url.destroy();
+    url.append("https://github.com/");
+    url.append(get_repo());
+    url.append("/releases/download/");
+    url.append_raw(tag_sb.buf, tag_sb.len);
+    url.append("/target-");
+    url.append_raw(tp, tl);
+    url.append(".tar.gz");
+
+    out.write("[ctmd] Downloading target '"); out.write_raw(tp, tl);
+    out.write("' ("); out.write_raw(tag_sb.buf, tag_sb.len); out.writeln(")...");
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("curl -fSL \""); cmd.append_raw(url.buf, url.len);
+        cmd.append("\" | tar -xz -C \""); cmd.append_raw(tdir.buf, tdir.len); cmd.append("\"");
+    } else {
+        cmd.append("export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; ");
+        cmd.append("curl -fSL '"); cmd.append_raw(url.buf, url.len);
+        cmd.append("' | tar -xz -C '"); cmd.append_raw(tdir.buf, tdir.len); cmd.append("'");
+    }
+    let rc: i64 = run_shell(cmd.to_cstr());
+
+    var chk: StringBuilder = StringBuilder.create();
+    defer chk.destroy();
+    chk.append_raw(tdir.buf, tdir.len); chk.append_byte('/');
+    chk.append_raw(tp, tl); chk.append("/target.json");
+
+    if rc != 0 || !Fs.exists_cstr(chk.to_cstr()) {
+        err.write("[ctmd] Error: failed to install target '"); err.write_raw(tp, tl); err.writeln("'.");
+        return 1;
+    }
+    out.write("[ctmd] Installed target '"); out.write_raw(tp, tl);
+    out.write("' -> "); out.write_raw(tdir.buf, tdir.len); out.write("/"); out.write_raw(tp, tl); out.writeln("");
+    return 0;
+}
+
+fn cmd_target_remove(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 4 {
+        err.writeln("Usage: ctmd target remove <triple>");
+        return 1;
+    }
+    let tp: i64 = args.get_cstr(3);
+    let tl: i64 = args.get_len(3);
+    var tdir: StringBuilder = resolve_active_targets_dir();
+    defer tdir.destroy();
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("rmdir /s /q \""); cmd.append_raw(tdir.buf, tdir.len);
+        cmd.append("\\"); cmd.append_raw(tp, tl); cmd.append("\"");
+    } else {
+        cmd.append("rm -rf '"); cmd.append_raw(tdir.buf, tdir.len);
+        cmd.append("/"); cmd.append_raw(tp, tl); cmd.append("'");
+    }
+    let rc: i64 = run_shell(cmd.to_cstr());
+    if rc != 0 {
+        err.writeln("[ctmd] Failed to remove target.");
+        return 1;
+    }
+    out.write("[ctmd] Removed target '"); out.write_raw(tp, tl); out.writeln("'.");
+    return 0;
+}
+
+// =============================================================================
+// 7. 自更新：ctmd self update
+// =============================================================================
+
+fn cmd_self_update() -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    var latest: StringBuilder = fetch_latest_tag(0);
+    defer latest.destroy();
+    if latest.len == 0 {
+        err.writeln("[ctmd] Error: could not resolve latest release.");
+        return 1;
+    }
+    var h: StringBuilder = ctmd_home_dir();
+    defer h.destroy();
+    var bin_dir: StringBuilder = StringBuilder.create();
+    defer bin_dir.destroy();
+    bin_dir.append_raw(h.buf, h.len);
+    bin_dir.append("/bin");
+    ensure_dir(bin_dir.buf, bin_dir.len);
+
+    let host: []u8 = rt.host_target();
+    var url: StringBuilder = StringBuilder.create();
+    defer url.destroy();
+    url.append("https://github.com/"); url.append(get_repo());
+    url.append("/releases/download/"); url.append_raw(latest.buf, latest.len);
+    url.append("/ctmd-"); url.append(host);
+    if rt.is_windows() { url.append(".exe"); }
+
+    out.write("[ctmd] Updating ctmd to "); out.write_raw(latest.buf, latest.len); out.writeln("...");
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("curl -fSL \""); cmd.append_raw(url.buf, url.len);
+        cmd.append("\" -o \""); cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("\\ctmd.exe\"");
+    } else {
+        cmd.append("export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; ");
+        cmd.append("curl -fSL '"); cmd.append_raw(url.buf, url.len);
+        cmd.append("' -o '"); cmd.append_raw(bin_dir.buf, bin_dir.len);
+        cmd.append("/ctmd.new' && chmod +x '"); cmd.append_raw(bin_dir.buf, bin_dir.len);
+        cmd.append("/ctmd.new' && mv -f '"); cmd.append_raw(bin_dir.buf, bin_dir.len);
+        cmd.append("/ctmd.new' '"); cmd.append_raw(bin_dir.buf, bin_dir.len); cmd.append("/ctmd'");
+    }
+    let rc: i64 = run_shell(cmd.to_cstr());
+    if rc != 0 {
+        err.writeln("[ctmd] Self-update failed.");
+        return 1;
+    }
+    out.write("[ctmd] Updated -> "); out.write_raw(bin_dir.buf, bin_dir.len); out.writeln("/ctmd");
+    return 0;
+}
+
+// =============================================================================
+// 8. CLI 入口与帮助信息
+// =============================================================================
+
+fn print_help(out: File) -> void {
+    out.writeln("CTMD — Compiler & Target Manager Distribution for Mirelia v0.1.0");
+    out.writeln("The Mirelia toolchain & cross-compilation target manager (rustup-style).");
+    out.writeln("");
+    out.writeln("Usage: ctmd <command> [options]");
+    out.writeln("");
+    out.writeln("Toolchains:");
+    out.writeln("  show                                 Show active host, toolchain, and installed targets");
+    out.writeln("  install [latest|stable|<tag>]        Download and activate a Mirelia toolchain");
+    out.writeln("  update [latest|stable|<tag>]         Update to the latest Mirelia toolchain");
+    out.writeln("  default [<tag>]                      Show or switch the active default toolchain");
+    out.writeln("  toolchain list                       List installed toolchains");
+    out.writeln("  toolchain install [tag]              Install a specific toolchain");
+    out.writeln("  toolchain uninstall <tag>            Remove an installed toolchain");
+    out.writeln("  which <mireliac|ccb>                 Print path to active compiler or builder");
+    out.writeln("  check                                Check for Mirelia toolchain updates");
+    out.writeln("");
+    out.writeln("Targets:");
+    out.writeln("  target list [--installed]            List available & installed targets");
+    out.writeln("  target add <triple> [--version <t>]  Install a cross-compilation target");
+    out.writeln("  target remove <triple>               Uninstall a target");
+    out.writeln("");
+    out.writeln("Self:");
+    out.writeln("  self update                          Download and update ctmd itself");
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let args: Args = Args.load();
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    if args.count() < 2 || args.eq(1, "--help") || args.eq(1, "-h") || args.eq(1, "help") {
+        print_help(out);
+        return 0;
+    }
+    if args.eq(1, "--version") || args.eq(1, "-V") {
+        out.write("ctmd 0.1.0 (host=");
+        out.write(rt.host_target());
+        out.writeln(")");
+        return 0;
+    }
+    if args.eq(1, "show") { return cmd_show(); }
+    if args.eq(1, "check") { return cmd_check(); }
+    if args.eq(1, "which") { return cmd_which(args); }
+    if args.eq(1, "default") { return cmd_default(args); }
+    if args.eq(1, "install") || args.eq(1, "update") {
+        if args.count() >= 3 {
+            return do_install_toolchain(args.get_cstr(2), args.get_len(2));
+        }
+        return do_install_toolchain("latest".ptr as i64, 6);
+    }
+    if args.eq(1, "toolchain") {
+        if args.count() < 3 {
+            err.writeln("Usage: ctmd toolchain <list|install [tag]|uninstall <tag>>");
+            return 1;
+        }
+        if args.eq(2, "list") { return cmd_toolchain_list(); }
+        if args.eq(2, "install") {
+            if args.count() >= 4 { return do_install_toolchain(args.get_cstr(3), args.get_len(3)); }
+            return do_install_toolchain("latest".ptr as i64, 6);
+        }
+        if args.eq(2, "uninstall") && args.count() >= 4 {
+            return cmd_toolchain_uninstall(args.get_cstr(3), args.get_len(3));
+        }
+        err.writeln("Unknown toolchain subcommand. Use: list | install | uninstall");
+        return 1;
+    }
+    if args.eq(1, "target") {
+        if args.count() < 3 {
+            err.writeln("Usage: ctmd target <list [--installed]|add <triple>|remove <triple>>");
+            return 1;
+        }
+        if args.eq(2, "list") {
+            var inst_only: i64 = 0;
+            if args.count() >= 4 && args.eq(3, "--installed") { inst_only = 1; }
+            return cmd_target_list(inst_only);
+        }
+        if args.eq(2, "add") || args.eq(2, "install") { return cmd_target_add(args); }
+        if args.eq(2, "remove") || args.eq(2, "uninstall") { return cmd_target_remove(args); }
+        err.writeln("Unknown target subcommand. Use: list | add | remove");
+        return 1;
+    }
+    if args.eq(1, "self") && args.count() >= 3 && args.eq(2, "update") {
+        return cmd_self_update();
+    }
+
+    err.write("[ctmd] Unknown command: ");
+    err.write_raw(args.get_cstr(1), args.get_len(1));
+    err.writeln(". Run `ctmd --help` for usage.");
+    return 1;
+}

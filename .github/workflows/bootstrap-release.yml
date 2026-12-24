@@ -161,15 +161,19 @@ jobs:
           cp -R std "${STAGE_DIR}/std"
           cp -R "targets/${TARGET}" "${STAGE_DIR}/targets/${TARGET}"
 
-          # Build CCB (Cross-platform Code Builder) for host target
+          # Build CCB (Cross-platform Code Builder) & CTMD (Compiler & Target Manager Distribution) for host target
           if [ "${TARGET}" = "aarch64-macos" ]; then
             ./build/mireliac_stage2 ccb/ccb.mirs --target aarch64-macos -o build/ccb.o --build "dist/ccb-${TARGET}"
+            ./build/mireliac_stage2 ctmd/ctmd.mirs --target aarch64-macos -o build/ctmd.o --build "dist/ctmd-${TARGET}"
           else
             ./build/mireliac_stage2 ccb/ccb.mirs --target x86_64-linux --backend llvm -o build/ccb.ll --build "dist/ccb-${TARGET}"
+            ./build/mireliac_stage2 ctmd/ctmd.mirs --target x86_64-linux --backend llvm -o build/ctmd.ll --build "dist/ctmd-${TARGET}"
           fi
-          chmod +x "dist/ccb-${TARGET}"
+          chmod +x "dist/ccb-${TARGET}" "dist/ctmd-${TARGET}"
           cp "dist/ccb-${TARGET}" "${STAGE_DIR}/ccb"
+          cp "dist/ctmd-${TARGET}" "${STAGE_DIR}/ctmd"
           "dist/ccb-${TARGET}" --version
+          "dist/ctmd-${TARGET}" --version
 
           # Bundle relocatable LLVM toolchain (llc + lld / ld.lld / ld64.lld / lld-link / wasm-ld)
           if [ "${TARGET}" = "aarch64-macos" ]; then
@@ -245,30 +249,36 @@ jobs:
 
           tar -czf "dist/mireliac-${TARGET}.tar.gz" -C "${STAGE_DIR}" .
 
-          # Cross-compile mireliac + ccb for aarch64-linux, x86_64-windows, aarch64-windows (once, on ubuntu-latest)
+          # Cross-compile mireliac + ccb + ctmd for aarch64-linux, x86_64-windows, aarch64-windows (once, on ubuntu-latest)
           if [ "${TARGET}" = "x86_64-linux" ]; then
-            echo "=== Cross-compiling mireliac + ccb for aarch64-linux ==="
+            echo "=== Cross-compiling mireliac + ccb + ctmd for aarch64-linux ==="
             ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
               --target aarch64-linux -o build/mireliac_arm64_linux.ll --build dist/mireliac-aarch64-linux
             ./build/mireliac_stage2 ccb/ccb.mirs \
               --target aarch64-linux -o build/ccb_arm64_linux.ll --build dist/ccb-aarch64-linux
-            chmod +x dist/mireliac-aarch64-linux dist/ccb-aarch64-linux
+            ./build/mireliac_stage2 ctmd/ctmd.mirs \
+              --target aarch64-linux -o build/ctmd_arm64_linux.ll --build dist/ctmd-aarch64-linux
+            chmod +x dist/mireliac-aarch64-linux dist/ccb-aarch64-linux dist/ctmd-aarch64-linux
             mkdir -p build/pkg-aarch64-linux/targets
             cp dist/mireliac-aarch64-linux build/pkg-aarch64-linux/mireliac
             cp dist/ccb-aarch64-linux build/pkg-aarch64-linux/ccb
+            cp dist/ctmd-aarch64-linux build/pkg-aarch64-linux/ctmd
             cp -R std build/pkg-aarch64-linux/std
             cp -R targets/aarch64-linux build/pkg-aarch64-linux/targets/aarch64-linux
             tar -czf dist/mireliac-aarch64-linux.tar.gz -C build/pkg-aarch64-linux .
 
             for WTGT in x86_64-windows aarch64-windows; do
-              echo "=== Cross-compiling mireliac + ccb for ${WTGT} ==="
+              echo "=== Cross-compiling mireliac + ccb + ctmd for ${WTGT} ==="
               ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
                 --target "${WTGT}" -o "build/mireliac_${WTGT}.ll" --build "dist/mireliac-${WTGT}.exe"
               ./build/mireliac_stage2 ccb/ccb.mirs \
                 --target "${WTGT}" -o "build/ccb_${WTGT}.ll" --build "dist/ccb-${WTGT}.exe"
+              ./build/mireliac_stage2 ctmd/ctmd.mirs \
+                --target "${WTGT}" -o "build/ctmd_${WTGT}.ll" --build "dist/ctmd-${WTGT}.exe"
               mkdir -p "build/pkg-${WTGT}/targets"
               cp "dist/mireliac-${WTGT}.exe" "build/pkg-${WTGT}/mireliac.exe"
               cp "dist/ccb-${WTGT}.exe" "build/pkg-${WTGT}/ccb.exe"
+              cp "dist/ctmd-${WTGT}.exe" "build/pkg-${WTGT}/ctmd.exe"
               cp -R std "build/pkg-${WTGT}/std"
               cp -R "targets/${WTGT}" "build/pkg-${WTGT}/targets/${WTGT}"
               (cd "build/pkg-${WTGT}" && zip -qr "../../dist/mireliac-${WTGT}.zip" .)
@@ -277,7 +287,7 @@ jobs:
 
           (
             cd dist
-            FILES=$(ls mireliac-* ccb-* 2>/dev/null)
+            FILES=$(ls mireliac-* ccb-* ctmd-* 2>/dev/null)
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum ${FILES} > "SHA256SUMS-${TARGET}.txt"
             else
@@ -372,6 +382,7 @@ jobs:
           ASSETS=(
             mireliac-*
             ccb-*
+            ctmd-*
             ${TARGET_ARCHIVES}
             SHA256SUMS.txt
           )

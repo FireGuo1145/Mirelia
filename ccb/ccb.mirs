@@ -94,7 +94,18 @@ fn resolve_mireliac(exe_argv0: i64, override_cstr: i64) -> i64 {
             if p1 != 0 { return p1; }
         }
     }
-    // 2. Local ./build/mireliac or ./mireliac
+    // 2. Active ctmd toolchain (~/.mirelia/bin/mireliac or $CTMD_HOME/bin/mireliac)
+    let ctmd_h: i64 = Env.get_cstr("CTMD_HOME");
+    if ctmd_h != 0 {
+        let p_ch: i64 = try_exe_path(ctmd_h, cstr_len(ctmd_h), "/bin/", "mireliac");
+        if p_ch != 0 { return p_ch; }
+    }
+    let home_e: i64 = Env.get_cstr("HOME");
+    if home_e != 0 {
+        let p_hm: i64 = try_exe_path(home_e, cstr_len(home_e), "/.mirelia/bin/", "mireliac");
+        if p_hm != 0 { return p_hm; }
+    }
+    // 3. Local ./build/mireliac or ./mireliac
     let p2: i64 = try_exe_path("build".ptr as i64, 5, "/", "mireliac");
     if p2 != 0 { return p2; }
     let p3: i64 = try_exe_path(".".ptr as i64, 1, "/", "mireliac");
@@ -782,23 +793,51 @@ fn cmd_clean() -> i64 {
     return 0;
 }
 
+fn resolve_ctmd(exe_argv0: i64) -> i64 {
+    if exe_argv0 != 0 {
+        let el: i64 = cstr_len(exe_argv0);
+        var last_sl: i64 = -1;
+        var k: i64 = 0;
+        while k < el {
+            let c: i64 = load_u8(exe_argv0 + k);
+            if c == '/' || c == '\\' { last_sl = k; }
+            k += 1;
+        }
+        if last_sl > 0 {
+            let p1: i64 = try_exe_path(exe_argv0, last_sl, "/", "ctmd");
+            if p1 != 0 { return p1; }
+        }
+    }
+    let home_e: i64 = Env.get_cstr("HOME");
+    if home_e != 0 {
+        let p_hm: i64 = try_exe_path(home_e, cstr_len(home_e), "/.mirelia/bin/", "ctmd");
+        if p_hm != 0 { return p_hm; }
+    }
+    let p2: i64 = try_exe_path("build".ptr as i64, 5, "/", "ctmd");
+    if p2 != 0 { return p2; }
+    return 0;
+}
+
 fn cmd_target(args: Args) -> i64 {
     let err: File = File.stderr();
-    let compiler_p: i64 = resolve_mireliac(args.get_cstr(0), 0);
-    if compiler_p == 0 {
-        err.writeln("[ccb] Error: could not locate 'mireliac'.");
+    var tool_p: i64 = resolve_ctmd(args.get_cstr(0));
+    if tool_p == 0 {
+        tool_p = resolve_mireliac(args.get_cstr(0), 0);
+    }
+    if tool_p == 0 {
+        err.writeln("[ccb] Error: could not locate 'ctmd' or 'mireliac'.");
         return 1;
     }
     var argv: Vec = Vec.create(16);
     defer argv.destroy();
-    argv.push(compiler_p);
+    argv.push(tool_p);
     var i: i64 = 1;
     while i < args.count() {
         argv.push(args.get_cstr(i));
         i += 1;
     }
     argv.push(0);
-    let (rc, perr): (i64, Error) = Process.run_argv(compiler_p, argv.data);
+    let (rc, perr): (i64, Error) = Process.run_argv(tool_p, argv.data);
     if perr.is_err() { return 1; }
     return rc;
 }
