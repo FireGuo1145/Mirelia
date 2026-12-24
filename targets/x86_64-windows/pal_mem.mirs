@@ -1,0 +1,16 @@
+// targets/x86_64-windows/pal_mem.mirs
+// Windows 页内存平台原语 (VirtualAlloc / VirtualFree, 4KB 页)
+
+import { VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE } from "./sys";
+
+export const PAGE_SIZE: i64 = 4096;
+
+export fn pal_alloc_pages(size: i64) -> i64 {
+    return VirtualAlloc(0, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+export fn pal_free_pages(addr: i64, size: i64) -> i64 {
+    let ok: i64 = VirtualFree(addr, 0, MEM_RELEASE);
+    if ok != 0 { return 0; }
+    return -1;
+}

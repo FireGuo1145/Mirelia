@@ -1,0 +1,95 @@
+// targets/x86_64-windows/pal_net.mirs
+// Windows Winsock2 (ws2_32.dll) 网络套接字平台原语
+
+import {
+    WSAStartup, socket, bind, listen, accept, connect,
+    send, recv, sendto, recvfrom, setsockopt, shutdown, closesocket,
+    AF_INET, SOCK_STREAM, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR, SD_SEND
+} from "./sys";
+import { store_u8, store_u64 } from "./cpu";
+import { pal_alloc_pages, pal_free_pages, PAGE_SIZE } from "./pal_mem";
+
+var g_wsa_inited: i64 = 0;
+
+fn ensure_wsa() -> void {
+    if g_wsa_inited == 1 { return; }
+    let wsa_buf: i64 = pal_alloc_pages(PAGE_SIZE);
+    WSAStartup(0x0202, wsa_buf);
+    pal_free_pages(wsa_buf, PAGE_SIZE);
+    g_wsa_inited = 1;
+}
+
+fn fill_sockaddr_in_win(buf: i64, a: i64, b: i64, c: i64, d: i64, port: i64) -> void {
+    var i: i64 = 0;
+    while i < 16 { store_u8(buf + i, 0); i += 1; }
+    store_u8(buf + 0, AF_INET);
+    store_u8(buf + 1, 0);
+    store_u8(buf + 2, (port >> 8) & 255);
+    store_u8(buf + 3, port & 255);
+    store_u8(buf + 4, a & 255);
+    store_u8(buf + 5, b & 255);
+    store_u8(buf + 6, c & 255);
+    store_u8(buf + 7, d & 255);
+}
+
+export fn pal_tcp_bind_listen(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    ensure_wsa();
+    let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+    if fd < 0 { return -1; }
+    let buf: i64 = pal_alloc_pages(PAGE_SIZE);
+    store_u64(buf + 64, 1);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, buf + 64, 4);
+    fill_sockaddr_in_win(buf, a, b, c, d, port);
+    let brc: i64 = bind(fd, buf, 16);
+    pal_free_pages(buf, PAGE_SIZE);
+    if brc != 0 { closesocket(fd); return -1; }
+    let lrc: i64 = listen(fd, 128);
+    if lrc != 0 { closesocket(fd); return -1; }
+    return fd;
+}
+
+export fn pal_tcp_accept(ln_fd: i64) -> i64 { return accept(ln_fd, 0, 0); }
+
+export fn pal_tcp_connect(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    ensure_wsa();
+    let fd: i64 = socket(AF_INET, SOCK_STREAM, 0);
+    if fd < 0 { return -1; }
+    let buf: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in_win(buf, a, b, c, d, port);
+    let rc: i64 = connect(fd, buf, 16);
+    pal_free_pages(buf, PAGE_SIZE);
+    if rc != 0 { closesocket(fd); return -1; }
+    return fd;
+}
+
+export fn pal_udp_open() -> i64 {
+    ensure_wsa();
+    return socket(AF_INET, SOCK_DGRAM, 0);
+}
+
+export fn pal_udp_bind(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 {
+    ensure_wsa();
+    let fd: i64 = socket(AF_INET, SOCK_DGRAM, 0);
+    if fd < 0 { return -1; }
+    let buf: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in_win(buf, a, b, c, d, port);
+    let rc: i64 = bind(fd, buf, 16);
+    pal_free_pages(buf, PAGE_SIZE);
+    if rc != 0 { closesocket(fd); return -1; }
+    return fd;
+}
+
+export fn pal_sock_read(fd: i64, buf: i64, len: i64) -> i64 { return recv(fd, buf, len, 0); }
+export fn pal_sock_write(fd: i64, buf: i64, len: i64) -> i64 { return send(fd, buf, len, 0); }
+
+export fn pal_sock_sendto(fd: i64, a: i64, b: i64, c: i64, d: i64, port: i64, ptr: i64, len: i64) -> i64 {
+    let buf: i64 = pal_alloc_pages(PAGE_SIZE);
+    fill_sockaddr_in_win(buf, a, b, c, d, port);
+    let rc: i64 = sendto(fd, ptr, len, 0, buf, 16);
+    pal_free_pages(buf, PAGE_SIZE);
+    return rc;
+}
+
+export fn pal_sock_recvfrom(fd: i64, buf: i64, len: i64) -> i64 { return recvfrom(fd, buf, len, 0, 0, 0); }
+export fn pal_sock_shutdown_write(fd: i64) -> i64 { return shutdown(fd, SD_SEND); }
+export fn pal_sock_close(fd: i64) -> i64 { return closesocket(fd); }

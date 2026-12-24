@@ -1,0 +1,5 @@
+// targets/x86_64-windows/coro.mirs
+// Windows x86_64 协程上下文原语
+
+export fn coro_switch(from_ctx: i64, to_ctx: i64) -> void {}
+export fn coro_trampoline() -> void {}

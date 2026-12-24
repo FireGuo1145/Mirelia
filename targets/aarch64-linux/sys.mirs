@@ -1,0 +1,154 @@
+// targets/aarch64-linux/sys.mirs
+// Linux AArch64 原生系统调用 (asm-generic/unistd.h, svc #0, syscall 号在 x8)
+
+export const AT_FDCWD: i64 = -100;
+
+export const SYS_UNLINKAT: i64 = 35;
+export const SYS_FACCESSAT: i64 = 48;
+export const SYS_OPENAT: i64 = 56;
+export const SYS_CLOSE: i64 = 57;
+export const SYS_LSEEK: i64 = 62;
+export const SYS_READ: i64 = 63;
+export const SYS_WRITE: i64 = 64;
+export const SYS_EXIT: i64 = 93;
+export const SYS_EXIT_GROUP: i64 = 94;
+export const SYS_NANOSLEEP: i64 = 101;
+export const SYS_GETTIMEOFDAY: i64 = 169;
+export const SYS_GETPID: i64 = 172;
+export const SYS_SOCKET: i64 = 198;
+export const SYS_BIND: i64 = 200;
+export const SYS_LISTEN: i64 = 201;
+export const SYS_ACCEPT: i64 = 202;
+export const SYS_CONNECT: i64 = 203;
+export const SYS_SENDTO: i64 = 206;
+export const SYS_RECVFROM: i64 = 207;
+export const SYS_SETSOCKOPT: i64 = 208;
+export const SYS_SHUTDOWN: i64 = 210;
+export const SYS_MUNMAP: i64 = 215;
+export const SYS_CLONE: i64 = 220;
+export const SYS_EXECVE: i64 = 221;
+export const SYS_MMAP: i64 = 222;
+export const SYS_WAIT4: i64 = 260;
+
+export const O_RDONLY: i64 = 0;
+export const O_WRONLY: i64 = 1;
+export const O_RDWR: i64 = 2;
+export const O_CREAT: i64 = 64;
+export const O_TRUNC: i64 = 512;
+export const O_APPEND: i64 = 1024;
+
+export const SEEK_SET: i64 = 0;
+export const SEEK_CUR: i64 = 1;
+export const SEEK_END: i64 = 2;
+
+export const PROT_READ: i64 = 1;
+export const PROT_WRITE: i64 = 2;
+export const MAP_PRIVATE: i64 = 2;
+export const MAP_ANONYMOUS: i64 = 32;
+
+export const AF_INET: i64 = 2;
+export const SOCK_STREAM: i64 = 1;
+export const SOCK_DGRAM: i64 = 2;
+export const SOL_SOCKET: i64 = 1;
+export const SO_REUSEADDR: i64 = 2;
+export const SHUT_WR: i64 = 1;
+
+export fn syscall1(num: i64, a0: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall2(num: i64, a0: i64, a1: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0, in("x1") a1
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0, in("x1") a1, in("x2") a2
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0, in("x1") a1, in("x2") a2, in("x3") a3
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall5(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0, in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn syscall6(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "svc #0"
+        : out("x0") ret
+        : in("x8") num, in("x0") a0, in("x1") a1, in("x2") a2, in("x3") a3, in("x4") a4, in("x5") a5
+        : clobber("memory", "cc")
+    }
+    return ret;
+}
+
+export fn read(fd: i64, buf: i64, count: i64) -> i64 { return syscall3(SYS_READ, fd, buf, count); }
+export fn write(fd: i64, buf: i64, count: i64) -> i64 { return syscall3(SYS_WRITE, fd, buf, count); }
+export fn open(path: i64, flags: i64, mode: i64) -> i64 { return syscall4(SYS_OPENAT, AT_FDCWD, path, flags, mode); }
+export fn close(fd: i64) -> i64 { return syscall1(SYS_CLOSE, fd); }
+export fn lseek(fd: i64, off: i64, whence: i64) -> i64 { return syscall3(SYS_LSEEK, fd, off, whence); }
+export fn unlink(path: i64) -> i64 { return syscall3(SYS_UNLINKAT, AT_FDCWD, path, 0); }
+export fn access(path: i64, mode: i64) -> i64 { return syscall4(SYS_FACCESSAT, AT_FDCWD, path, mode, 0); }
+export fn mmap(addr: i64, len: i64, prot: i64, flags: i64, fd: i64, off: i64) -> i64 { return syscall6(SYS_MMAP, addr, len, prot, flags, fd, off); }
+export fn munmap(addr: i64, len: i64) -> i64 { return syscall2(SYS_MUNMAP, addr, len); }
+export fn gettimeofday(tv: i64, tz: i64) -> i64 { return syscall2(SYS_GETTIMEOFDAY, tv, tz); }
+export fn getpid() -> i64 { return syscall1(SYS_GETPID, 0); }
+export fn fork() -> i64 { return syscall5(SYS_CLONE, 17, 0, 0, 0, 0); }
+export fn execve(path: i64, argv: i64, envp: i64) -> i64 { return syscall3(SYS_EXECVE, path, argv, envp); }
+export fn wait4(pid: i64, st: i64, opts: i64, rusage: i64) -> i64 { return syscall4(SYS_WAIT4, pid, st, opts, rusage); }
+
+export fn socket(domain: i64, stype: i64, proto: i64) -> i64 { return syscall3(SYS_SOCKET, domain, stype, proto); }
+export fn bind(fd: i64, addr: i64, alen: i64) -> i64 { return syscall3(SYS_BIND, fd, addr, alen); }
+export fn listen(fd: i64, backlog: i64) -> i64 { return syscall2(SYS_LISTEN, fd, backlog); }
+export fn accept(fd: i64, addr: i64, alen_ptr: i64) -> i64 { return syscall3(SYS_ACCEPT, fd, addr, alen_ptr); }
+export fn connect(fd: i64, addr: i64, alen: i64) -> i64 { return syscall3(SYS_CONNECT, fd, addr, alen); }
+export fn sendto(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, alen: i64) -> i64 { return syscall6(SYS_SENDTO, fd, buf, len, flags, addr, alen); }
+export fn recvfrom(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, alen_ptr: i64) -> i64 { return syscall6(SYS_RECVFROM, fd, buf, len, flags, addr, alen_ptr); }
+export fn setsockopt(fd: i64, level: i64, optname: i64, optval: i64, optlen: i64) -> i64 { return syscall5(SYS_SETSOCKOPT, fd, level, optname, optval, optlen); }
+export fn shutdown(fd: i64, how: i64) -> i64 { return syscall2(SYS_SHUTDOWN, fd, how); }
+
+export fn exit(code: i64) -> never {
+    asm volatile {
+        "svc #0"
+        :
+        : in("x8") SYS_EXIT_GROUP, in("x0") code
+    }
+    while true {}
+}

@@ -1,0 +1,56 @@
+// targets/x86_64-windows/sys.mirs
+// Windows Win32 API 外部声明 (kernel32.dll + ws2_32.dll，零 libc)
+
+export const STD_INPUT_HANDLE: i64 = -10;
+export const STD_OUTPUT_HANDLE: i64 = -11;
+export const STD_ERROR_HANDLE: i64 = -12;
+
+export const GENERIC_READ: i64 = 0x80000000;
+export const GENERIC_WRITE: i64 = 0x40000000;
+export const FILE_SHARE_READ: i64 = 1;
+export const OPEN_EXISTING: i64 = 3;
+export const CREATE_ALWAYS: i64 = 2;
+export const FILE_ATTRIBUTE_NORMAL: i64 = 128;
+export const INVALID_HANDLE_VALUE: i64 = -1;
+export const INVALID_FILE_ATTRIBUTES: i64 = 0xFFFFFFFF;
+
+export const MEM_COMMIT: i64 = 0x1000;
+export const MEM_RESERVE: i64 = 0x2000;
+export const MEM_RELEASE: i64 = 0x8000;
+export const PAGE_READWRITE: i64 = 4;
+
+export const AF_INET: i64 = 2;
+export const SOCK_STREAM: i64 = 1;
+export const SOCK_DGRAM: i64 = 2;
+export const SOL_SOCKET: i64 = 0xFFFF;
+export const SO_REUSEADDR: i64 = 4;
+export const SD_SEND: i64 = 1;
+
+export extern "C" fn ExitProcess(code: i64) -> void;
+export extern "C" fn GetStdHandle(nStdHandle: i64) -> i64;
+export extern "C" fn ReadFile(hFile: i64, lpBuffer: i64, nBytes: i64, lpRead: i64, lpOverlapped: i64) -> i64;
+export extern "C" fn WriteFile(hFile: i64, lpBuffer: i64, nBytes: i64, lpWritten: i64, lpOverlapped: i64) -> i64;
+export extern "C" fn CreateFileA(lpName: i64, dwAccess: i64, dwShare: i64, lpSec: i64, dwDisp: i64, dwFlags: i64, hTmpl: i64) -> i64;
+export extern "C" fn CloseHandle(hObject: i64) -> i64;
+export extern "C" fn GetFileSizeEx(hFile: i64, lpFileSize: i64) -> i64;
+export extern "C" fn GetFileAttributesA(lpName: i64) -> i64;
+export extern "C" fn DeleteFileA(lpName: i64) -> i64;
+export extern "C" fn VirtualAlloc(lpAddr: i64, dwSize: i64, flType: i64, flProtect: i64) -> i64;
+export extern "C" fn VirtualFree(lpAddr: i64, dwSize: i64, dwFreeType: i64) -> i64;
+export extern "C" fn GetSystemTimeAsFileTime(lpFileTime: i64) -> void;
+export extern "C" fn WaitForSingleObject(hHandle: i64, dwMilliseconds: i64) -> i64;
+export extern "C" fn GetExitCodeProcess(hProcess: i64, lpExitCode: i64) -> i64;
+
+export extern "C" fn WSAStartup(wVersion: i64, lpWSAData: i64) -> i64;
+export extern "C" fn socket(af: i64, stype: i64, proto: i64) -> i64;
+export extern "C" fn bind(s: i64, addr: i64, namelen: i64) -> i64;
+export extern "C" fn listen(s: i64, backlog: i64) -> i64;
+export extern "C" fn accept(s: i64, addr: i64, addrlen: i64) -> i64;
+export extern "C" fn connect(s: i64, addr: i64, namelen: i64) -> i64;
+export extern "C" fn send(s: i64, buf: i64, len: i64, flags: i64) -> i64;
+export extern "C" fn recv(s: i64, buf: i64, len: i64, flags: i64) -> i64;
+export extern "C" fn sendto(s: i64, buf: i64, len: i64, flags: i64, to: i64, tolen: i64) -> i64;
+export extern "C" fn recvfrom(s: i64, buf: i64, len: i64, flags: i64, src_addr: i64, fromlen: i64) -> i64;
+export extern "C" fn setsockopt(s: i64, level: i64, optname: i64, optval: i64, optlen: i64) -> i64;
+export extern "C" fn shutdown(s: i64, how: i64) -> i64;
+export extern "C" fn closesocket(s: i64) -> i64;

@@ -1,0 +1,109 @@
+// targets/x86_64-windows/cpu.mirs
+// Windows x86_64 CPU 底层硬件原语 (Win64 ABI: rcx, rdx, r8, r9)
+
+export fn nop() -> void {
+    asm volatile { "nop" }
+}
+
+export fn memory_barrier() -> void {
+    asm volatile { "mfence" : : : clobber("memory") }
+}
+
+export fn load_u8(addr: i64) -> i64 {
+    var val: i64 = 0;
+    asm volatile {
+        "movzx rax, byte ptr [rcx]"
+        : out("rax") val
+        : in("rcx") addr
+        : clobber("memory")
+    }
+    return val;
+}
+
+export fn store_u8(addr: i64, byte_val: i64) -> void {
+    asm volatile {
+        "mov byte ptr [rcx], dl"
+        :
+        : in("rcx") addr, in("rdx") byte_val
+        : clobber("memory")
+    }
+}
+
+export fn load_u64(addr: i64) -> i64 {
+    var val: i64 = 0;
+    asm volatile {
+        "mov rax, [rcx]"
+        : out("rax") val
+        : in("rcx") addr
+        : clobber("memory")
+    }
+    return val;
+}
+
+export fn store_u64(addr: i64, val: i64) -> void {
+    asm volatile {
+        "mov [rcx], rdx"
+        :
+        : in("rcx") addr, in("rdx") val
+        : clobber("memory")
+    }
+}
+
+export fn clz64(x: i64) -> i64 {
+    if x == 0 { return 64; }
+    var n: i64 = 0;
+    var v: i64 = x;
+    while v >= 0 { n = n + 1; v = v << 1; }
+    return n;
+}
+
+export fn bitrev64(x: i64) -> i64 {
+    var v: i64 = x;
+    var r: i64 = 0;
+    var i: i64 = 0;
+    while i < 64 {
+        r = (r << 1) | (v & 1);
+        v = v >> 1;
+        i = i + 1;
+    }
+    return r;
+}
+
+export fn call_i64_1(fn_addr: i64, a0: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "sub rsp, 32"
+        "call rax"
+        "add rsp, 32"
+        : out("rax") ret
+        : in("rax") fn_addr, in("rcx") a0
+        : clobber("rdx", "r8", "r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_2(fn_addr: i64, a0: i64, a1: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "sub rsp, 32"
+        "call rax"
+        "add rsp, 32"
+        : out("rax") ret
+        : in("rax") fn_addr, in("rcx") a0, in("rdx") a1
+        : clobber("r8", "r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_3(fn_addr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "sub rsp, 32"
+        "call rax"
+        "add rsp, 32"
+        : out("rax") ret
+        : in("rax") fn_addr, in("rcx") a0, in("rdx") a1, in("r8") a2
+        : clobber("r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}

@@ -1,0 +1,178 @@
+// targets/aarch64-macos/fpu.mirs
+// IEEE-754 双精度浮点 (f64) 硬件 FPU 内联汇编原语 (AArch64)
+
+export fn f64_from_i64(x: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "scvtf d0, x1"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") x
+        : clobber("d0")
+    }
+    return ret;
+}
+
+export fn f64_to_i64(bits: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fcvtzs x0, d0"
+        : out("x0") ret
+        : in("x1") bits
+        : clobber("d0")
+    }
+    return ret;
+}
+
+export fn f64_add(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fadd d0, d0, d1"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1")
+    }
+    return ret;
+}
+
+export fn f64_sub(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fsub d0, d0, d1"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1")
+    }
+    return ret;
+}
+
+export fn f64_mul(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fmul d0, d0, d1"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1")
+    }
+    return ret;
+}
+
+export fn f64_div(a: i64, b: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fdiv d0, d0, d1"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1")
+    }
+    return ret;
+}
+
+export fn f64_sqrt(a: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fsqrt d0, d0"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a
+        : clobber("d0")
+    }
+    return ret;
+}
+
+export fn f64_neg(a: i64) -> i64 {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fneg d0, d0"
+        "fmov x0, d0"
+        : out("x0") ret
+        : in("x1") a
+        : clobber("d0")
+    }
+    return ret;
+}
+
+export fn f64_lt(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fcmp d0, d1"
+        "cset x0, lt"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_le(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fcmp d0, d1"
+        "cset x0, le"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_gt(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fcmp d0, d1"
+        "cset x0, gt"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_ge(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fcmp d0, d1"
+        "cset x0, ge"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1", "cc")
+    }
+    return ret != 0;
+}
+
+export fn f64_eq(a: i64, b: i64) -> bool {
+    var ret: i64 = 0;
+    asm {
+        "fmov d0, x1"
+        "fmov d1, x2"
+        "fcmp d0, d1"
+        "cset x0, eq"
+        : out("x0") ret
+        : in("x1") a, in("x2") b
+        : clobber("d0", "d1", "cc")
+    }
+    return ret != 0;
+}

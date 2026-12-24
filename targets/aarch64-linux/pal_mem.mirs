@@ -1,0 +1,14 @@
+// targets/x86_64-linux/pal_mem.mirs
+// Linux x86_64 页内存平台原语 (mmap / munmap, 4KB 页)
+
+import { mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS } from "./sys";
+
+export const PAGE_SIZE: i64 = 4096;
+
+export fn pal_alloc_pages(size: i64) -> i64 {
+    return mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+}
+
+export fn pal_free_pages(addr: i64, size: i64) -> i64 {
+    return munmap(addr, size);
+}

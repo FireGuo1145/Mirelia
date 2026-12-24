@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+  ExitProcess
+  GetStdHandle
+  ReadFile
+  WriteFile
+  CreateFileA
+  CloseHandle
+  GetFileSizeEx
+  GetFileAttributesA
+  DeleteFileA
+  VirtualAlloc
+  VirtualFree
+  GetSystemTimeAsFileTime
+  CreateProcessA
+  WaitForSingleObject
+  GetExitCodeProcess
+  GetCommandLineA
+  GetEnvironmentVariableA

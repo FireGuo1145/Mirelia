@@ -1,0 +1,6 @@
+// targets/x86_64-windows/pal_proc.mirs
+// Windows 子进程平台原语
+
+export fn pal_spawn_wait(path_cstr: i64, argv_ptr: i64) -> i64 {
+    return -1;
+}

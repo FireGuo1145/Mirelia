@@ -1,0 +1,10 @@
+{
+  "name": "x86_64-windows",
+  "arch": "x86_64",
+  "os": "windows",
+  "abi": "win64",
+  "llvm_triple": "x86_64-pc-windows-msvc",
+  "obj_format": "coff",
+  "page_size": 4096,
+  "syscall_mechanism": "win32_api"
+}

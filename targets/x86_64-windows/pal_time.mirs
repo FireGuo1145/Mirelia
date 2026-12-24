@@ -1,0 +1,15 @@
+// targets/x86_64-windows/pal_time.mirs
+// Windows 时间平台原语 (GetSystemTimeAsFileTime -> Unix epoch 微秒)
+
+import { GetSystemTimeAsFileTime } from "./sys";
+
+export fn pal_now_us() -> i64 {
+    var ft: i64 = 0;
+    GetSystemTimeAsFileTime(&ft as i64);
+    // FILETIME 为自 1601-01-01 起的 100ns 计数；减去 1601->1970 差值后除以 10 得微秒
+    return (ft - 116444736000000000) / 10;
+}
+
+export fn pal_now_ms() -> i64 {
+    return pal_now_us() / 1000;
+}

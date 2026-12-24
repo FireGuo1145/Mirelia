@@ -3,6 +3,9 @@ build/
 *.s
 *.ll
 *.o
+*.obj
+*.lib
+*.exe
 
 # Python cache
 __pycache__/

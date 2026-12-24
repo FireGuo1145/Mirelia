@@ -1,0 +1,64 @@
+// targets/x86_64-windows/pal_fs.mirs
+// Windows 文件与标准流平台原语 (kernel32.dll HANDLE)
+
+import {
+    GetStdHandle, ReadFile, WriteFile, CreateFileA, CloseHandle,
+    GetFileSizeEx, GetFileAttributesA, DeleteFileA,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE,
+    GENERIC_READ, GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, CREATE_ALWAYS,
+    FILE_ATTRIBUTE_NORMAL, INVALID_HANDLE_VALUE, INVALID_FILE_ATTRIBUTES
+} from "./sys";
+
+export fn pal_stdin() -> i64 { return GetStdHandle(STD_INPUT_HANDLE); }
+export fn pal_stdout() -> i64 { return GetStdHandle(STD_OUTPUT_HANDLE); }
+export fn pal_stderr() -> i64 { return GetStdHandle(STD_ERROR_HANDLE); }
+
+export fn pal_open_read(path_cstr: i64) -> i64 {
+    let h: i64 = CreateFileA(path_cstr, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    if h == INVALID_HANDLE_VALUE { return -1; }
+    return h;
+}
+
+export fn pal_open_write(path_cstr: i64) -> i64 {
+    let h: i64 = CreateFileA(path_cstr, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if h == INVALID_HANDLE_VALUE { return -1; }
+    return h;
+}
+
+export fn pal_file_size(handle: i64) -> i64 {
+    var sz: i64 = 0;
+    let ok: i64 = GetFileSizeEx(handle, &sz as i64);
+    if ok == 0 { return -1; }
+    return sz;
+}
+
+export fn pal_read(handle: i64, buf: i64, len: i64) -> i64 {
+    var nread: i64 = 0;
+    let ok: i64 = ReadFile(handle, buf, len, &nread as i64, 0);
+    if ok == 0 { return -1; }
+    return nread & 0xFFFFFFFF;
+}
+
+export fn pal_write(handle: i64, buf: i64, len: i64) -> i64 {
+    var nwritten: i64 = 0;
+    let ok: i64 = WriteFile(handle, buf, len, &nwritten as i64, 0);
+    if ok == 0 { return -1; }
+    return nwritten & 0xFFFFFFFF;
+}
+
+export fn pal_close(handle: i64) -> i64 {
+    let ok: i64 = CloseHandle(handle);
+    if ok != 0 { return 0; }
+    return -1;
+}
+
+export fn pal_exists(path_cstr: i64) -> bool {
+    let attrs: i64 = GetFileAttributesA(path_cstr) & 0xFFFFFFFF;
+    return attrs != INVALID_FILE_ATTRIBUTES;
+}
+
+export fn pal_remove(path_cstr: i64) -> i64 {
+    let ok: i64 = DeleteFileA(path_cstr);
+    if ok != 0 { return 0; }
+    return -1;
+}

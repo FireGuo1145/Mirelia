@@ -59,12 +59,13 @@ jobs:
           if [ "${{ github.ref_type }}" = "tag" ]; then
             CURRENT_TAG="${{ github.ref_name }}"
           else
-            CURRENT_TAG="${GITHUB_SHA::7}"
+            COMMIT_TS=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d-%H%M%S "${GITHUB_SHA}")
+            CURRENT_TAG="dev-${COMMIT_TS}-${GITHUB_SHA::7}"
           fi
           ASSET_NAME="mireliac-${{ matrix.target }}"
 
           PREV_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=30" \
-            --jq "[.[] | select(.tag_name != \"${CURRENT_TAG}\" and any(.assets[]; .name == \"${ASSET_NAME}\"))] | .[0].tag_name // empty")
+            --jq "[.[] | select(.tag_name != \"${CURRENT_TAG}\" and any(.assets[]; .name == \"${ASSET_NAME}\"))] | sort_by(.created_at) | reverse | .[0].tag_name // empty")
 
           if [ -z "${PREV_TAG}" ]; then
             echo "::error::No previous release found containing '${ASSET_NAME}'. Publish an initial seed release first."
@@ -299,8 +300,9 @@ jobs:
             PRERELEASE_FLAG=""
             KIND="Release"
           else
-            RELEASE_TAG="${SHORT_SHA}"
-            RELEASE_TITLE="Mirelia ${SHORT_SHA}"
+            COMMIT_TS=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d-%H%M%S "${GITHUB_SHA}")
+            RELEASE_TAG="dev-${COMMIT_TS}-${SHORT_SHA}"
+            RELEASE_TITLE="Mirelia ${RELEASE_TAG}"
             PRERELEASE_FLAG="--prerelease"
             KIND="Pre-release"
           fi

@@ -1,0 +1,43 @@
+// targets/aarch64-linux/rt.mirs
+// Linux AArch64 运行时入口点与进程控制 (Target PAL)
+
+import { exit as sys_exit, write } from "./sys";
+
+var g_argc: i64 = 0;
+var g_argv: i64 = 0;
+var g_rt_magic: i64 = 1;
+
+export(link_name = "mirelia_rt_init")
+fn rt_init(argc_val: i64, argv_val: i64) -> void {
+    g_argc = argc_val;
+    g_argv = argv_val;
+    g_rt_magic = g_rt_magic + 1;
+}
+
+export fn argc() -> i64 { return g_argc; }
+export fn argv() -> i64 { return g_argv; }
+export fn rt_abi_version() -> i64 { return g_rt_magic; }
+
+export(link_name = "_start")
+naked fn _start() -> never {
+    asm volatile {
+        "ldr x0, [sp]"
+        "add x1, sp, #8"
+        "bl mirelia_rt_init"
+        "bl mirelia_main"
+        "mov x8, #94"
+        "svc #0"
+    }
+}
+
+export fn exit(code: i64) -> never {
+    sys_exit(code);
+}
+
+export fn panic(msg: []u8) -> never {
+    let hdr: []u8 = "[Mirelia PANIC] ";
+    write(2, hdr.ptr as i64, hdr.len as i64);
+    write(2, msg.ptr as i64, msg.len as i64);
+    write(2, "\n".ptr as i64, 1);
+    sys_exit(101);
+}

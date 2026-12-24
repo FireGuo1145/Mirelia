@@ -1,0 +1,10 @@
+{
+  "name": "aarch64-windows",
+  "arch": "aarch64",
+  "os": "windows",
+  "abi": "aapcs64-win",
+  "llvm_triple": "aarch64-pc-windows-msvc",
+  "obj_format": "coff",
+  "page_size": 4096,
+  "syscall_mechanism": "win32_api"
+}
