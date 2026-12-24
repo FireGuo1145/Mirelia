@@ -1,0 +1,146 @@
+// std/binary.mirs
+// 对标 Go encoding/binary：大端/小端字节序读写、LEB128 Uvarint 与 ZigZag 编解码（零 libc）
+
+import { load_u8, store_u8 } from "std/cpu";
+
+export class LittleEndian {
+    static fn u16(ptr: i64) -> i64 {
+        return load_u8(ptr) | (load_u8(ptr + 1) << 8);
+    }
+
+    static fn u32(ptr: i64) -> i64 {
+        return load_u8(ptr)
+            | (load_u8(ptr + 1) << 8)
+            | (load_u8(ptr + 2) << 16)
+            | (load_u8(ptr + 3) << 24);
+    }
+
+    static fn u64(ptr: i64) -> i64 {
+        return load_u8(ptr)
+            | (load_u8(ptr + 1) << 8)
+            | (load_u8(ptr + 2) << 16)
+            | (load_u8(ptr + 3) << 24)
+            | (load_u8(ptr + 4) << 32)
+            | (load_u8(ptr + 5) << 40)
+            | (load_u8(ptr + 6) << 48)
+            | (load_u8(ptr + 7) << 56);
+    }
+
+    static fn put_u16(ptr: i64, v: i64) -> void {
+        store_u8(ptr, v & 255);
+        store_u8(ptr + 1, (v >> 8) & 255);
+    }
+
+    static fn put_u32(ptr: i64, v: i64) -> void {
+        store_u8(ptr, v & 255);
+        store_u8(ptr + 1, (v >> 8) & 255);
+        store_u8(ptr + 2, (v >> 16) & 255);
+        store_u8(ptr + 3, (v >> 24) & 255);
+    }
+
+    static fn put_u64(ptr: i64, v: i64) -> void {
+        store_u8(ptr, v & 255);
+        store_u8(ptr + 1, (v >> 8) & 255);
+        store_u8(ptr + 2, (v >> 16) & 255);
+        store_u8(ptr + 3, (v >> 24) & 255);
+        store_u8(ptr + 4, (v >> 32) & 255);
+        store_u8(ptr + 5, (v >> 40) & 255);
+        store_u8(ptr + 6, (v >> 48) & 255);
+        store_u8(ptr + 7, (v >> 56) & 255);
+    }
+}
+
+export class BigEndian {
+    static fn u16(ptr: i64) -> i64 {
+        return (load_u8(ptr) << 8) | load_u8(ptr + 1);
+    }
+
+    static fn u32(ptr: i64) -> i64 {
+        return (load_u8(ptr) << 24)
+            | (load_u8(ptr + 1) << 16)
+            | (load_u8(ptr + 2) << 8)
+            | load_u8(ptr + 3);
+    }
+
+    static fn u64(ptr: i64) -> i64 {
+        return (load_u8(ptr) << 56)
+            | (load_u8(ptr + 1) << 48)
+            | (load_u8(ptr + 2) << 40)
+            | (load_u8(ptr + 3) << 32)
+            | (load_u8(ptr + 4) << 24)
+            | (load_u8(ptr + 5) << 16)
+            | (load_u8(ptr + 6) << 8)
+            | load_u8(ptr + 7);
+    }
+
+    static fn put_u16(ptr: i64, v: i64) -> void {
+        store_u8(ptr, (v >> 8) & 255);
+        store_u8(ptr + 1, v & 255);
+    }
+
+    static fn put_u32(ptr: i64, v: i64) -> void {
+        store_u8(ptr, (v >> 24) & 255);
+        store_u8(ptr + 1, (v >> 16) & 255);
+        store_u8(ptr + 2, (v >> 8) & 255);
+        store_u8(ptr + 3, v & 255);
+    }
+
+    static fn put_u64(ptr: i64, v: i64) -> void {
+        store_u8(ptr, (v >> 56) & 255);
+        store_u8(ptr + 1, (v >> 48) & 255);
+        store_u8(ptr + 2, (v >> 40) & 255);
+        store_u8(ptr + 3, (v >> 32) & 255);
+        store_u8(ptr + 4, (v >> 24) & 255);
+        store_u8(ptr + 5, (v >> 16) & 255);
+        store_u8(ptr + 6, (v >> 8) & 255);
+        store_u8(ptr + 7, v & 255);
+    }
+}
+
+export class Varint {
+    // 将非负整数编码为 LEB128 Uvarint，写入 ptr，返回写入字节数
+    static fn put_uvarint(ptr: i64, val: i64) -> i64 {
+        var v: i64 = val;
+        var i: i64 = 0;
+        while v >= 0x80 {
+            store_u8(ptr + i, (v & 0x7F) | 0x80);
+            v = (v >> 7) & 0x01FFFFFFFFFFFFFF;
+            i += 1;
+        }
+        store_u8(ptr + i, v & 0x7F);
+        return i + 1;
+    }
+
+    // 解码 LEB128 Uvarint，返回 (value, bytes_read)；截断返回 (0, 0)，溢出返回 (0, -1)
+    static fn uvarint(ptr: i64, max_len: i64) -> (i64, i64) {
+        var x: i64 = 0;
+        var shift: i64 = 0;
+        var i: i64 = 0;
+        while i < max_len {
+            let b: i64 = load_u8(ptr + i);
+            if b < 0x80 {
+                if i > 9 || (i == 9 && b > 1) {
+                    return (0, -1);
+                }
+                return (x | (b << shift), i + 1);
+            }
+            x = x | ((b & 0x7F) << shift);
+            shift += 7;
+            i += 1;
+        }
+        return (0, 0);
+    }
+
+    // ZigZag 编码：将有符号整数映射为紧凑非负整数 (0->0, -1->1, 1->2, -2->3, ...)
+    static fn zigzag_encode(v: i64) -> i64 {
+        if v >= 0 { return v << 1; }
+        return ((0 - v) << 1) - 1;
+    }
+
+    // ZigZag 解码
+    static fn zigzag_decode(u: i64) -> i64 {
+        let half: i64 = (u >> 1) & 0x7FFFFFFFFFFFFFFF;
+        if (u & 1) == 0 { return half; }
+        return 0 - (half + 1);
+    }
+}

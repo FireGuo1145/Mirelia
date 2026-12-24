@@ -1,0 +1,128 @@
+// std/utf8.mirs
+// 对标 Go unicode/utf8：UTF-8 合法性校验、Rune 计数、解码与编码（零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder } from "std/str";
+
+export const RUNE_ERROR: i64 = 0xFFFD;
+export const MAX_RUNE: i64 = 0x10FFFF;
+
+export class Utf8 {
+    // 解码偏移 offset 处的单个 UTF-8 Rune，返回 (codepoint, byte_width)
+    // 非法序列返回 (RUNE_ERROR, 1)，到达末尾返回 (0, 0)
+    static fn decode_rune(s: []u8, offset: i64) -> (i64, i64) {
+        let sl: i64 = s.len as i64;
+        if offset < 0 || offset >= sl {
+            return (0, 0);
+        }
+        let sp: i64 = s.ptr as i64;
+        let b0: i64 = load_u8(sp + offset);
+
+        // 1-byte ASCII (0x00..0x7F)
+        if b0 < 0x80 {
+            return (b0, 1);
+        }
+
+        // 2-byte (0xC2..0xDF) — 0xC0/0xC1 are overlong
+        if b0 >= 0xC2 && b0 <= 0xDF {
+            if offset + 1 >= sl { return (RUNE_ERROR, 1); }
+            let b1: i64 = load_u8(sp + offset + 1);
+            if (b1 & 0xC0) != 0x80 { return (RUNE_ERROR, 1); }
+            let cp: i64 = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+            return (cp, 2);
+        }
+
+        // 3-byte (0xE0..0xEF)
+        if b0 >= 0xE0 && b0 <= 0xEF {
+            if offset + 2 >= sl { return (RUNE_ERROR, 1); }
+            let b1: i64 = load_u8(sp + offset + 1);
+            let b2: i64 = load_u8(sp + offset + 2);
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return (RUNE_ERROR, 1); }
+            let cp: i64 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+            // 拒绝过长编码 (< 0x800) 和 UTF-16 代理项 (0xD800..0xDFFF)
+            if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
+                return (RUNE_ERROR, 1);
+            }
+            return (cp, 3);
+        }
+
+        // 4-byte (0xF0..0xF4)
+        if b0 >= 0xF0 && b0 <= 0xF4 {
+            if offset + 3 >= sl { return (RUNE_ERROR, 1); }
+            let b1: i64 = load_u8(sp + offset + 1);
+            let b2: i64 = load_u8(sp + offset + 2);
+            let b3: i64 = load_u8(sp + offset + 3);
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                return (RUNE_ERROR, 1);
+            }
+            let cp: i64 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+            if cp < 0x10000 || cp > MAX_RUNE {
+                return (RUNE_ERROR, 1);
+            }
+            return (cp, 4);
+        }
+
+        return (RUNE_ERROR, 1);
+    }
+
+    // 校验字节切片是否为完全合法的 UTF-8
+    static fn valid(s: []u8) -> bool {
+        let sl: i64 = s.len as i64;
+        var i: i64 = 0;
+        while i < sl {
+            let (cp, w): (i64, i64) = Utf8.decode_rune(s, i);
+            if w <= 0 { return false; }
+            if cp == RUNE_ERROR && w == 1 { return false; }
+            i += w;
+        }
+        return true;
+    }
+
+    // 统计 UTF-8 字符串中的 Unicode 字符数（Rune 数）
+    static fn rune_count(s: []u8) -> i64 {
+        let sl: i64 = s.len as i64;
+        var i: i64 = 0;
+        var cnt: i64 = 0;
+        while i < sl {
+            let (_, w): (i64, i64) = Utf8.decode_rune(s, i);
+            if w <= 0 { break; }
+            cnt += 1;
+            i += w;
+        }
+        return cnt;
+    }
+
+    // 返回编码单个 Rune 所需的 UTF-8 字节数（非法则返回 -1）
+    static fn rune_len(r: i64) -> i64 {
+        if r < 0 || r > MAX_RUNE || (r >= 0xD800 && r <= 0xDFFF) { return -1; }
+        if r <= 0x7F { return 1; }
+        if r <= 0x7FF { return 2; }
+        if r <= 0xFFFF { return 3; }
+        return 4;
+    }
+
+    // 将 Unicode 码点编码为 UTF-8 字节序列（非法码点编码为 U+FFFD）
+    static fn encode_rune(r_in: i64) -> StringBuilder {
+        var r: i64 = r_in;
+        if r < 0 || r > MAX_RUNE || (r >= 0xD800 && r <= 0xDFFF) {
+            r = RUNE_ERROR;
+        }
+        var sb: StringBuilder = StringBuilder.create_with_cap(8);
+        if r <= 0x7F {
+            sb.append_byte(r);
+        } else if r <= 0x7FF {
+            sb.append_byte(0xC0 | ((r >> 6) & 0x1F));
+            sb.append_byte(0x80 | (r & 0x3F));
+        } else if r <= 0xFFFF {
+            sb.append_byte(0xE0 | ((r >> 12) & 0x0F));
+            sb.append_byte(0x80 | ((r >> 6) & 0x3F));
+            sb.append_byte(0x80 | (r & 0x3F));
+        } else {
+            sb.append_byte(0xF0 | ((r >> 18) & 0x07));
+            sb.append_byte(0x80 | ((r >> 12) & 0x3F));
+            sb.append_byte(0x80 | ((r >> 6) & 0x3F));
+            sb.append_byte(0x80 | (r & 0x3F));
+        }
+        return sb;
+    }
+}

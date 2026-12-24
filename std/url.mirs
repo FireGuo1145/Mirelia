@@ -1,0 +1,198 @@
+// std/url.mirs
+// 对标 Go net/url：零拷贝 URL 解析、Query 参数查询与编码构建器（零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder, Str, make_slice } from "std/str";
+import { Url } from "std/encoding";
+
+export struct ParsedUrl {
+    scheme: []u8,
+    host: []u8,
+    port: []u8,
+    path: []u8,
+    query: []u8,
+    fragment: []u8
+}
+
+export class UrlParser {
+    // 解析 URL: [scheme://][host[:port]][/path][?query][#fragment]
+    static fn parse(raw: []u8) -> ParsedUrl {
+        let p: i64 = raw.ptr as i64;
+        var end: i64 = raw.len as i64;
+        var pos: i64 = 0;
+
+        var scheme: []u8 = "";
+        var host: []u8 = "";
+        var port: []u8 = "";
+        var path: []u8 = "";
+        var query: []u8 = "";
+        var fragment: []u8 = "";
+
+        // 1. 提取 #fragment
+        var i: i64 = 0;
+        while i < end {
+            if load_u8(p + i) == '#' {
+                fragment = make_slice(p + i + 1, end - (i + 1));
+                end = i;
+                break;
+            }
+            i += 1;
+        }
+
+        // 2. 提取 ?query
+        i = 0;
+        while i < end {
+            if load_u8(p + i) == '?' {
+                query = make_slice(p + i + 1, end - (i + 1));
+                end = i;
+                break;
+            }
+            i += 1;
+        }
+
+        // 3. 提取 scheme://
+        let rest_slice: []u8 = make_slice(p, end);
+        let sep: i64 = Str.find(rest_slice, "://");
+        if sep >= 0 {
+            scheme = make_slice(p, sep);
+            pos = sep + 3;
+
+            // 提取 authority (host[:port])，直到 '/' 或 end
+            var auth_end: i64 = pos;
+            while auth_end < end && load_u8(p + auth_end) != '/' {
+                auth_end += 1;
+            }
+
+            // 支持 IPv6 字面量 [::1]:8080
+            if pos < auth_end && load_u8(p + pos) == '[' {
+                var close_b: i64 = pos + 1;
+                while close_b < auth_end && load_u8(p + close_b) != ']' {
+                    close_b += 1;
+                }
+                if close_b < auth_end {
+                    host = make_slice(p + pos + 1, close_b - (pos + 1));
+                    if close_b + 1 < auth_end && load_u8(p + close_b + 1) == ':' {
+                        port = make_slice(p + close_b + 2, auth_end - (close_b + 2));
+                    }
+                } else {
+                    host = make_slice(p + pos, auth_end - pos);
+                }
+            } else {
+                var colon: i64 = -1;
+                var k: i64 = pos;
+                while k < auth_end {
+                    if load_u8(p + k) == ':' { colon = k; }
+                    k += 1;
+                }
+                if colon >= 0 {
+                    host = make_slice(p + pos, colon - pos);
+                    port = make_slice(p + colon + 1, auth_end - (colon + 1));
+                } else {
+                    host = make_slice(p + pos, auth_end - pos);
+                }
+            }
+            pos = auth_end;
+        }
+
+        // 4. 剩余部分为 path
+        if pos < end {
+            path = make_slice(p + pos, end - pos);
+        }
+
+        return ParsedUrl {
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            query: query,
+            fragment: fragment
+        };
+    }
+
+    // 从 query 字符串 (如 "a=1&name=hello%20world") 中查找指定 key 并做 URL 解码
+    static fn query_get(query: []u8, key: []u8) -> (StringBuilder, bool) {
+        let qp: i64 = query.ptr as i64;
+        let ql: i64 = query.len as i64;
+        var start: i64 = 0;
+        var i: i64 = 0;
+        while i <= ql {
+            if i == ql || load_u8(qp + i) == '&' {
+                let seg_len: i64 = i - start;
+                if seg_len > 0 {
+                    var eq_pos: i64 = -1;
+                    var j: i64 = start;
+                    while j < i {
+                        if load_u8(qp + j) == '=' {
+                            eq_pos = j;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    var raw_k: []u8 = "";
+                    var raw_v: []u8 = "";
+                    if eq_pos >= 0 {
+                        raw_k = make_slice(qp + start, eq_pos - start);
+                        raw_v = make_slice(qp + eq_pos + 1, i - (eq_pos + 1));
+                    } else {
+                        raw_k = make_slice(qp + start, seg_len);
+                    }
+                    var dec_k: StringBuilder = Url.decode(raw_k);
+                    let matched: bool = Str.eq(dec_k.as_slice(), key);
+                    dec_k.destroy();
+                    if matched {
+                        let dec_v: StringBuilder = Url.decode(raw_v);
+                        return (dec_v, true);
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        return (StringBuilder.create_with_cap(1), false);
+    }
+
+    static fn query_has(query: []u8, key: []u8) -> bool {
+        let (sb, ok): (StringBuilder, bool) = UrlParser.query_get(query, key);
+        sb.destroy();
+        return ok;
+    }
+}
+
+// 对标 Go url.Values：链式构建 URL Query 字符串
+export class QueryBuilder {
+    buf: i64,
+    len: i64,
+    cap: i64,
+
+    static fn create() -> QueryBuilder {
+        let sb: StringBuilder = StringBuilder.create_with_cap(64);
+        return QueryBuilder { buf: sb.buf, len: sb.len, cap: sb.cap };
+    }
+
+    fn add(self, key: []u8, val: []u8) -> void {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        if sb.len > 0 { sb.append_byte('&'); }
+        var ek: StringBuilder = Url.encode(key);
+        var ev: StringBuilder = Url.encode(val);
+        sb.append(ek.as_slice());
+        sb.append_byte('=');
+        sb.append(ev.as_slice());
+        ek.destroy();
+        ev.destroy();
+        self.buf = sb.buf;
+        self.len = sb.len;
+        self.cap = sb.cap;
+    }
+
+    fn as_slice(self) -> []u8 {
+        return make_slice(self.buf, self.len);
+    }
+
+    fn destroy(self) -> void {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        sb.destroy();
+        self.buf = 0;
+        self.len = 0;
+        self.cap = 0;
+    }
+}

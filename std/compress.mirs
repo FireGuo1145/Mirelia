@@ -1,0 +1,286 @@
+// std/compress.mirs
+// 对标 Go compress/gzip + 轻量级 LZ77 压缩：RFC 1952 Gzip 与 MLZ1 压缩/解压（纯 Mirelia，零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder } from "std/str";
+import { crc32 } from "std/hash";
+import { Error, ERR_INVALID } from "std/err";
+
+fn append_u16_le(mut sb: StringBuilder, v: i64) -> void {
+    sb.append_byte(v & 255);
+    sb.append_byte((v >> 8) & 255);
+}
+
+fn append_u32_le(mut sb: StringBuilder, v: i64) -> void {
+    sb.append_byte(v & 255);
+    sb.append_byte((v >> 8) & 255);
+    sb.append_byte((v >> 16) & 255);
+    sb.append_byte((v >> 24) & 255);
+}
+
+fn read_u16_le(p: i64) -> i64 {
+    return load_u8(p) | (load_u8(p + 1) << 8);
+}
+
+fn read_u32_le(p: i64) -> i64 {
+    return load_u8(p)
+        | (load_u8(p + 1) << 8)
+        | (load_u8(p + 2) << 16)
+        | (load_u8(p + 3) << 24);
+}
+
+export class Gzip {
+    // 生成标准 RFC 1952 Gzip 归档（Deflate Stored Blocks + IEEE CRC32 + ISIZE）
+    // 兼容系统 gunzip / Go compress/gzip / Python gzip
+    static fn compress(data: []u8) -> StringBuilder {
+        let dp: i64 = data.ptr as i64;
+        let dl: i64 = data.len as i64;
+        var sb: StringBuilder = StringBuilder.create_with_cap(dl + 64);
+
+        // 10-byte Gzip Header: ID1=0x1F, ID2=0x8B, CM=8(deflate), FLG=0, MTIME=0, XFL=0, OS=255
+        sb.append_byte(0x1F);
+        sb.append_byte(0x8B);
+        sb.append_byte(0x08);
+        sb.append_byte(0x00);
+        append_u32_le(sb, 0);
+        sb.append_byte(0x00);
+        sb.append_byte(0xFF);
+
+        // Deflate stored blocks (max 65535 bytes each)
+        if dl == 0 {
+            sb.append_byte(0x01); // BFINAL=1, BTYPE=00
+            append_u16_le(sb, 0);
+            append_u16_le(sb, 0xFFFF);
+        } else {
+            var off: i64 = 0;
+            while off < dl {
+                var chunk: i64 = dl - off;
+                if chunk > 65535 { chunk = 65535; }
+                var bfinal: i64 = 0;
+                if off + chunk >= dl { bfinal = 1; }
+                sb.append_byte(bfinal);
+                append_u16_le(sb, chunk);
+                append_u16_le(sb, (chunk ^ 0xFFFF) & 0xFFFF);
+                sb.append_raw(dp + off, chunk);
+                off += chunk;
+            }
+        }
+
+        // 8-byte Gzip Trailer: CRC32 + ISIZE
+        let c: i64 = crc32(data);
+        append_u32_le(sb, c);
+        append_u32_le(sb, dl & 0xFFFFFFFF);
+        return sb;
+    }
+
+    // 解压 RFC 1952 Gzip（支持 Stored Deflate 块，并严格校验 CRC32 与 ISIZE）
+    static fn decompress(gz: []u8) -> (StringBuilder, Error) {
+        let gp: i64 = gz.ptr as i64;
+        let gl: i64 = gz.len as i64;
+        var out: StringBuilder = StringBuilder.create_with_cap(gl);
+
+        if gl < 18 {
+            return (out, Error.new(ERR_INVALID, "gzip: input too short"));
+        }
+        if load_u8(gp) != 0x1F || load_u8(gp + 1) != 0x8B {
+            return (out, Error.new(ERR_INVALID, "gzip: invalid magic"));
+        }
+        if load_u8(gp + 2) != 0x08 {
+            return (out, Error.new(ERR_INVALID, "gzip: unsupported compression method"));
+        }
+
+        let flg: i64 = load_u8(gp + 3);
+        var pos: i64 = 10;
+
+        // FEXTRA
+        if (flg & 4) != 0 {
+            if pos + 2 > gl - 8 { return (out, Error.new(ERR_INVALID, "gzip: truncated FEXTRA")); }
+            let xlen: i64 = read_u16_le(gp + pos);
+            pos += 2 + xlen;
+        }
+        // FNAME
+        if (flg & 8) != 0 {
+            while pos < gl - 8 && load_u8(gp + pos) != 0 { pos += 1; }
+            pos += 1;
+        }
+        // FCOMMENT
+        if (flg & 16) != 0 {
+            while pos < gl - 8 && load_u8(gp + pos) != 0 { pos += 1; }
+            pos += 1;
+        }
+        // FHCRC
+        if (flg & 2) != 0 {
+            pos += 2;
+        }
+        if pos > gl - 8 {
+            return (out, Error.new(ERR_INVALID, "gzip: truncated header"));
+        }
+
+        // Deflate blocks
+        var done: bool = false;
+        while !done {
+            if pos >= gl - 8 {
+                return (out, Error.new(ERR_INVALID, "gzip: unexpected EOF in deflate stream"));
+            }
+            let hdr: i64 = load_u8(gp + pos);
+            pos += 1;
+            let bfinal: i64 = hdr & 1;
+            let btype: i64 = (hdr >> 1) & 3;
+            if btype != 0 {
+                return (out, Error.new(ERR_INVALID, "gzip: only stored deflate blocks supported"));
+            }
+            if pos + 4 > gl - 8 {
+                return (out, Error.new(ERR_INVALID, "gzip: truncated block length"));
+            }
+            let blen: i64 = read_u16_le(gp + pos);
+            let nlen: i64 = read_u16_le(gp + pos + 2);
+            pos += 4;
+            if ((blen ^ 0xFFFF) & 0xFFFF) != nlen {
+                return (out, Error.new(ERR_INVALID, "gzip: block length checksum mismatch"));
+            }
+            if pos + blen > gl - 8 {
+                return (out, Error.new(ERR_INVALID, "gzip: truncated block payload"));
+            }
+            out.append_raw(gp + pos, blen);
+            pos += blen;
+            if bfinal != 0 { done = true; }
+        }
+
+        let expected_crc: i64 = read_u32_le(gp + gl - 8);
+        let expected_size: i64 = read_u32_le(gp + gl - 4);
+        let actual_crc: i64 = crc32(out.as_slice());
+        let actual_size: i64 = out.len & 0xFFFFFFFF;
+        if actual_crc != expected_crc {
+            return (out, Error.new(ERR_INVALID, "gzip: CRC32 mismatch"));
+        }
+        if actual_size != expected_size {
+            return (out, Error.new(ERR_INVALID, "gzip: ISIZE mismatch"));
+        }
+        return (out, Error.ok());
+    }
+}
+
+// 轻量级高速字节流 LZ77 编解码器（MLZ1 格式）：对重复文本/JSON/日志有高压缩率
+export class Lz {
+    static fn compress(data: []u8) -> StringBuilder {
+        let dp: i64 = data.ptr as i64;
+        let dl: i64 = data.len as i64;
+        var out: StringBuilder = StringBuilder.create_with_cap(dl + 32);
+
+        // 4-byte magic "MLZ1" + 4-byte LE uncompressed length
+        out.append("MLZ1");
+        append_u32_le(out, dl & 0xFFFFFFFF);
+
+        var i: i64 = 0;
+        var lit_start: i64 = 0;
+        var lit_len: i64 = 0;
+
+        while i < dl {
+            // 在最多 4096 字节滑动窗口内寻找最长匹配（至少 4 字节，最多 130 字节）
+            var best_len: i64 = 0;
+            var best_dist: i64 = 0;
+            if i + 4 <= dl {
+                var win_start: i64 = i - 4096;
+                if win_start < 0 { win_start = 0; }
+                let b0: i64 = load_u8(dp + i);
+                let b1: i64 = load_u8(dp + i + 1);
+                var j: i64 = i - 1;
+                while j >= win_start {
+                    if load_u8(dp + j) == b0 && load_u8(dp + j + 1) == b1 {
+                        var mlen: i64 = 2;
+                        var max_m: i64 = dl - i;
+                        if max_m > 130 { max_m = 130; }
+                        while mlen < max_m && load_u8(dp + j + mlen) == load_u8(dp + i + mlen) {
+                            mlen += 1;
+                        }
+                        if mlen > best_len {
+                            best_len = mlen;
+                            best_dist = i - j;
+                            if best_len == 130 { break; }
+                        }
+                    }
+                    j -= 1;
+                }
+            }
+
+            if best_len >= 4 {
+                // Flush pending literals
+                if lit_len > 0 {
+                    out.append_byte(lit_len - 1);
+                    out.append_raw(dp + lit_start, lit_len);
+                    lit_len = 0;
+                }
+                // Emit match token: 0x80 | (len - 3), followed by 2-byte LE dist
+                out.append_byte(0x80 | (best_len - 3));
+                append_u16_le(out, best_dist);
+                i += best_len;
+                lit_start = i;
+            } else {
+                if lit_len == 0 { lit_start = i; }
+                lit_len += 1;
+                i += 1;
+                if lit_len == 128 {
+                    out.append_byte(127);
+                    out.append_raw(dp + lit_start, 128);
+                    lit_len = 0;
+                    lit_start = i;
+                }
+            }
+        }
+
+        if lit_len > 0 {
+            out.append_byte(lit_len - 1);
+            out.append_raw(dp + lit_start, lit_len);
+        }
+        return out;
+    }
+
+    static fn decompress(src: []u8) -> (StringBuilder, Error) {
+        let sp: i64 = src.ptr as i64;
+        let sl: i64 = src.len as i64;
+        var out: StringBuilder = StringBuilder.create_with_cap(sl * 2 + 16);
+
+        if sl < 8 {
+            return (out, Error.new(ERR_INVALID, "lz: input too short"));
+        }
+        if load_u8(sp) != 'M' || load_u8(sp + 1) != 'L' || load_u8(sp + 2) != 'Z' || load_u8(sp + 3) != '1' {
+            return (out, Error.new(ERR_INVALID, "lz: invalid magic"));
+        }
+        let expected_len: i64 = read_u32_le(sp + 4);
+        var pos: i64 = 8;
+
+        while pos < sl {
+            let tok: i64 = load_u8(sp + pos);
+            pos += 1;
+            if (tok & 0x80) == 0 {
+                let lit_n: i64 = (tok & 0x7F) + 1;
+                if pos + lit_n > sl {
+                    return (out, Error.new(ERR_INVALID, "lz: truncated literal"));
+                }
+                out.append_raw(sp + pos, lit_n);
+                pos += lit_n;
+            } else {
+                let mlen: i64 = (tok & 0x7F) + 3;
+                if pos + 2 > sl {
+                    return (out, Error.new(ERR_INVALID, "lz: truncated match"));
+                }
+                let dist: i64 = read_u16_le(sp + pos);
+                pos += 2;
+                if dist <= 0 || dist > out.len {
+                    return (out, Error.new(ERR_INVALID, "lz: invalid match distance"));
+                }
+                var k: i64 = 0;
+                while k < mlen {
+                    let b: i64 = load_u8(out.buf + out.len - dist);
+                    out.append_byte(b);
+                    k += 1;
+                }
+            }
+        }
+
+        if (out.len & 0xFFFFFFFF) != expected_len {
+            return (out, Error.new(ERR_INVALID, "lz: output length mismatch"));
+        }
+        return (out, Error.ok());
+    }
+}

@@ -354,4 +354,80 @@ export class Str {
         }
         return "";
     }
+
+    static fn last_index(s: []u8, sub: []u8) -> i64 {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        let subp: i64 = sub.ptr as i64;
+        let subl: i64 = sub.len as i64;
+        if subl == 0 { return sl; }
+        if subl > sl { return -1; }
+        var i: i64 = sl - subl;
+        while i >= 0 {
+            if raw_eq(sp + i, subl, subp, subl) { return i; }
+            i -= 1;
+        }
+        return -1;
+    }
+
+    static fn count(s: []u8, sub: []u8) -> i64 {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        let subp: i64 = sub.ptr as i64;
+        let subl: i64 = sub.len as i64;
+        if subl == 0 { return sl + 1; }
+        var cnt: i64 = 0;
+        var i: i64 = 0;
+        while i + subl <= sl {
+            if raw_eq(sp + i, subl, subp, subl) {
+                cnt += 1;
+                i += subl;
+            } else {
+                i += 1;
+            }
+        }
+        return cnt;
+    }
+
+    static fn equal_fold(a: []u8, b: []u8) -> bool {
+        let al: i64 = a.len as i64;
+        let bl: i64 = b.len as i64;
+        if al != bl { return false; }
+        let ap: i64 = a.ptr as i64;
+        let bp: i64 = b.ptr as i64;
+        var i: i64 = 0;
+        while i < al {
+            var ca: i64 = load_u8(ap + i);
+            var cb: i64 = load_u8(bp + i);
+            if ca >= 'A' && ca <= 'Z' { ca += 32; }
+            if cb >= 'A' && cb <= 'Z' { cb += 32; }
+            if ca != cb { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    static fn trim_prefix(s: []u8, prefix: []u8) -> []u8 {
+        if !Str.starts_with(s, prefix) { return s; }
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        let pl: i64 = prefix.len as i64;
+        return make_slice(sp + pl, sl - pl);
+    }
+
+    static fn trim_suffix(s: []u8, suffix: []u8) -> []u8 {
+        if !Str.ends_with(s, suffix) { return s; }
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        let sufl: i64 = suffix.len as i64;
+        return make_slice(sp, sl - sufl);
+    }
+
+    static fn has_prefix(s: []u8, prefix: []u8) -> bool {
+        return Str.starts_with(s, prefix);
+    }
+
+    static fn has_suffix(s: []u8, suffix: []u8) -> bool {
+        return Str.ends_with(s, suffix);
+    }
 }

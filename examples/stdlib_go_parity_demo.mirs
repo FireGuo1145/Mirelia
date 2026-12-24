@@ -1,0 +1,140 @@
+// examples/stdlib_go_parity_demo.mirs
+// 端到端验证对标 Go 标准库的 6 大能力：
+// std/str (strings), std/strconv, std/utf8, std/binary, std/url, std/compress (Gzip + Lz)
+
+import { exit } from "std/rt";
+import { print, println, print_i64 } from "std/io";
+import { Str, StringBuilder } from "std/str";
+import { Strconv } from "std/strconv";
+import { Utf8, RUNE_ERROR } from "std/utf8";
+import { LittleEndian, BigEndian, Varint } from "std/binary";
+import { ParsedUrl, UrlParser, QueryBuilder } from "std/url";
+import { Gzip, Lz } from "std/compress";
+import { Error } from "std/err";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. std/str (Go strings parity)
+    if Str.last_index("ab_cd_ab_ef", "ab") != 6 { return fail("Str.last_index"); }
+    if Str.count("banana", "an") != 2 { return fail("Str.count"); }
+    if !Str.equal_fold("MiReLiA", "mirelia") { return fail("Str.equal_fold"); }
+    if !Str.eq(Str.trim_prefix("https://example.com", "https://"), "example.com") { return fail("Str.trim_prefix"); }
+    if !Str.eq(Str.trim_suffix("report.tar.gz", ".gz"), "report.tar") { return fail("Str.trim_suffix"); }
+    println("[1/6] std/str (strings) OK");
+
+    // 2. std/strconv (Go strconv parity)
+    let (n16, e16): (i64, Error) = Strconv.parse_int("0xFF", 0);
+    if e16.is_err() || n16 != 255 { return fail("Strconv.parse_int 0xFF"); }
+    let (n2, e2): (i64, Error) = Strconv.parse_int("-0b1010_0101", 0);
+    if e2.is_err() || n2 != -165 { return fail("Strconv.parse_int -0b1010_0101"); }
+    let (n36, e36): (i64, Error) = Strconv.parse_int("z", 36);
+    if e36.is_err() || n36 != 35 { return fail("Strconv.parse_int base36"); }
+
+    var fmt16: StringBuilder = Strconv.format_int(-48879, 16);
+    if !Str.eq(fmt16.as_slice(), "-beef") { return fail("Strconv.format_int hex"); }
+    fmt16.destroy();
+
+    let (b1, eb1): (bool, Error) = Strconv.parse_bool("TRUE");
+    if eb1.is_err() || !b1 { return fail("Strconv.parse_bool TRUE"); }
+    let (b2, eb2): (bool, Error) = Strconv.parse_bool("0");
+    if eb2.is_err() || b2 { return fail("Strconv.parse_bool 0"); }
+    if !Str.eq(Strconv.format_bool(true), "true") { return fail("Strconv.format_bool"); }
+
+    var q: StringBuilder = Strconv.quote("hi\n\"go\"");
+    if !Str.eq(q.as_slice(), "\"hi\\n\\\"go\\\"\"") { return fail("Strconv.quote"); }
+    q.destroy();
+    println("[2/6] std/strconv OK");
+
+    // 3. std/utf8 (Go unicode/utf8 parity)
+    let utf_s: []u8 = "Hi世界🚀";
+    if !Utf8.valid(utf_s) { return fail("Utf8.valid true"); }
+    if Utf8.rune_count(utf_s) != 5 { return fail("Utf8.rune_count"); }
+    let (cp0, w0): (i64, i64) = Utf8.decode_rune(utf_s, 2); // '世' = U+4E16
+    if cp0 != 0x4E16 || w0 != 3 { return fail("Utf8.decode_rune CJK"); }
+    let (cp1, w1): (i64, i64) = Utf8.decode_rune(utf_s, 8); // '🚀' = U+1F680
+    if cp1 != 0x1F680 || w1 != 4 { return fail("Utf8.decode_rune emoji"); }
+
+    var enc_r: StringBuilder = Utf8.encode_rune(0x1F680);
+    if enc_r.len != 4 { return fail("Utf8.encode_rune len"); }
+    let (cp2, w2): (i64, i64) = Utf8.decode_rune(enc_r.as_slice(), 0);
+    if cp2 != 0x1F680 || w2 != 4 { return fail("Utf8.encode_rune roundtrip"); }
+    enc_r.destroy();
+
+    // Invalid UTF-8 check (0xFF)
+    var bad: StringBuilder = StringBuilder.create_with_cap(4);
+    bad.append_byte(0xFF);
+    if Utf8.valid(bad.as_slice()) { return fail("Utf8.valid invalid"); }
+    let (bad_cp, _): (i64, i64) = Utf8.decode_rune(bad.as_slice(), 0);
+    if bad_cp != RUNE_ERROR { return fail("Utf8.decode_rune RUNE_ERROR"); }
+    bad.destroy();
+    println("[3/6] std/utf8 OK");
+
+    // 4. std/binary (Go encoding/binary parity)
+    let buf: i64 = alloc_pages(1);
+    LittleEndian.put_u32(buf, 0x12345678);
+    if LittleEndian.u32(buf) != 0x12345678 { return fail("LittleEndian.u32"); }
+    if BigEndian.u32(buf) != 0x78563412 { return fail("BigEndian.u32"); }
+    BigEndian.put_u64(buf + 8, 0x0102030405060708);
+    if BigEndian.u64(buf + 8) != 0x0102030405060708 { return fail("BigEndian.u64"); }
+
+    let wn: i64 = Varint.put_uvarint(buf + 16, 300000);
+    let (uv, rn): (i64, i64) = Varint.uvarint(buf + 16, 16);
+    if wn != 3 || rn != 3 || uv != 300000 { return fail("Varint uvarint"); }
+    let zz: i64 = Varint.zigzag_encode(-12345);
+    if Varint.zigzag_decode(zz) != -12345 { return fail("Varint zigzag"); }
+    free_pages(buf, 1);
+    println("[4/6] std/binary OK");
+
+    // 5. std/url (Go net/url parity)
+    let u: ParsedUrl = UrlParser.parse("https://api.mirelia.dev:8443/v1/search?q=hello+world&lang=mirs#top");
+    if !Str.eq(u.scheme, "https") { return fail("Url.scheme"); }
+    if !Str.eq(u.host, "api.mirelia.dev") { return fail("Url.host"); }
+    if !Str.eq(u.port, "8443") { return fail("Url.port"); }
+    if !Str.eq(u.path, "/v1/search") { return fail("Url.path"); }
+    if !Str.eq(u.fragment, "top") { return fail("Url.fragment"); }
+    let (qv, qok): (StringBuilder, bool) = UrlParser.query_get(u.query, "q");
+    if !qok || !Str.eq(qv.as_slice(), "hello world") { return fail("Url.query_get"); }
+    qv.destroy();
+
+    var qb: QueryBuilder = QueryBuilder.create();
+    qb.add("user", "a b");
+    qb.add("page", "2");
+    if !Str.eq(qb.as_slice(), "user=a%20b&page=2") { return fail("QueryBuilder"); }
+    qb.destroy();
+    println("[5/6] std/url OK");
+
+    // 6. std/compress (Go compress/gzip + Lz parity)
+    var payload: StringBuilder = Str.repeat("Mirelia-Go-Stdlib-Parity-2026! ", 20);
+    var gz: StringBuilder = Gzip.compress(payload.as_slice());
+    let (gz_out, gz_err): (StringBuilder, Error) = Gzip.decompress(gz.as_slice());
+    if gz_err.is_err() || !Str.eq(gz_out.as_slice(), payload.as_slice()) {
+        return fail("Gzip roundtrip");
+    }
+    gz.destroy();
+    gz_out.destroy();
+
+    var lz: StringBuilder = Lz.compress(payload.as_slice());
+    if lz.len >= payload.len / 4 { return fail("Lz compression ratio"); }
+    let (lz_out, lz_err): (StringBuilder, Error) = Lz.decompress(lz.as_slice());
+    if lz_err.is_err() || !Str.eq(lz_out.as_slice(), payload.as_slice()) {
+        return fail("Lz roundtrip");
+    }
+    print("[6/6] std/compress OK (Gzip + Lz ");
+    print_i64(payload.len);
+    print("B -> ");
+    print_i64(lz.len);
+    println("B)");
+    lz.destroy();
+    lz_out.destroy();
+    payload.destroy();
+
+    println("=== All 6 Go-parity stdlib modules PASSED! ===");
+    return 0;
+}
