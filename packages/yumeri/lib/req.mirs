@@ -1,0 +1,345 @@
+// packages/yumeri/lib/req.mirs
+// Yumeri Framework - HTTP Request 封装 (Express req 风格)
+// 支持：method / path / query / params (:id) / headers (大小写不敏感) / cookies / JSON body
+
+import { load_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, Str, raw_eq } from "std/str";
+import { JsonParser } from "std/json";
+import { Error, ERR_INVALID } from "std/err";
+
+fn to_lower(c: i64) -> i64 {
+    if c >= 'A' && c <= 'Z' { return c + 32; }
+    return c;
+}
+
+fn eq_ci(p1: i64, l1: i64, p2: i64, l2: i64) -> bool {
+    if l1 != l2 { return false; }
+    var i: i64 = 0;
+    while i < l1 {
+        if to_lower(load_u8(p1 + i)) != to_lower(load_u8(p2 + i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn hex_val_u8(c: i64) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a'); }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A'); }
+    return -1;
+}
+
+// URL 百分号解码 (+ -> space, %XX -> byte)
+fn append_url_decoded(mut sb: StringBuilder, ptr: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(ptr + i);
+        if c == '+' {
+            sb.append_byte(32);
+            i += 1;
+            continue;
+        }
+        if c == '%' && i + 2 < len {
+            let h1: i64 = hex_val_u8(load_u8(ptr + i + 1));
+            let h2: i64 = hex_val_u8(load_u8(ptr + i + 2));
+            if h1 >= 0 && h2 >= 0 {
+                sb.append_byte((h1 << 4) | h2);
+                i += 3;
+                continue;
+            }
+        }
+        sb.append_byte(c);
+        i += 1;
+    }
+}
+
+/**
+ * Yumeri HTTP 请求对象 (对应 Express req)。
+ */
+export class Req {
+    raw_buf: i64,
+    raw_len: i64,
+    method_ptr: i64,
+    method_len: i64,
+    url_ptr: i64,
+    url_len: i64,
+    path_ptr: i64,
+    path_len: i64,
+    query_ptr: i64,
+    query_len: i64,
+    headers_ptr: i64,
+    headers_len: i64,
+    body_ptr: i64,
+    body_len: i64,
+    // 路由动态参数表 (最多 16 个 :param，每条 4 * 8 = 32B: kp, kl, vp, vl)
+    params_buf: i64,
+    params_count: i64,
+    // 通配符捕获 (* 匹配到的剩余路径)
+    wild_ptr: i64,
+    wild_len: i64,
+
+    static fn parse(raw_buf: i64, raw_len: i64) -> Req {
+        let pbuf: i64 = alloc_pages(PAGE_SIZE);
+        memset(pbuf, 0, 512);
+
+        // 1. Parse request line: METHOD SP REQUEST-TARGET SP HTTP/1.1\r\n
+        var i: i64 = 0;
+        let m_start: i64 = 0;
+        while i < raw_len && load_u8(raw_buf + i) != 32 && load_u8(raw_buf + i) != 13 { i += 1; }
+        let m_len: i64 = i - m_start;
+        if i < raw_len && load_u8(raw_buf + i) == 32 { i += 1; }
+
+        let u_start: i64 = i;
+        while i < raw_len && load_u8(raw_buf + i) != 32 && load_u8(raw_buf + i) != 13 { i += 1; }
+        let u_len: i64 = i - u_start;
+
+        // Split URL into path and query at '?'
+        var qpos: i64 = -1;
+        var qi: i64 = 0;
+        while qi < u_len {
+            if load_u8(raw_buf + u_start + qi) == '?' { qpos = qi; break; }
+            qi += 1;
+        }
+        var p_len: i64 = u_len;
+        var q_ptr: i64 = 0;
+        var q_len: i64 = 0;
+        if qpos >= 0 {
+            p_len = qpos;
+            q_ptr = raw_buf + u_start + qpos + 1;
+            q_len = u_len - qpos - 1;
+        }
+
+        // Advance past first \r\n to start of headers
+        while i < raw_len && load_u8(raw_buf + i) != 10 { i += 1; }
+        if i < raw_len { i += 1; }
+        let h_start: i64 = i;
+
+        // Find \r\n\r\n separating headers from body
+        var h_end: i64 = raw_len;
+        var b_start: i64 = raw_len;
+        var j: i64 = h_start;
+        while j + 3 < raw_len {
+            if load_u8(raw_buf + j) == 13 && load_u8(raw_buf + j + 1) == 10 &&
+               load_u8(raw_buf + j + 2) == 13 && load_u8(raw_buf + j + 3) == 10 {
+                h_end = j + 2;
+                b_start = j + 4;
+                break;
+            }
+            j += 1;
+        }
+
+        return Req {
+            raw_buf: raw_buf,
+            raw_len: raw_len,
+            method_ptr: raw_buf + m_start,
+            method_len: m_len,
+            url_ptr: raw_buf + u_start,
+            url_len: u_len,
+            path_ptr: raw_buf + u_start,
+            path_len: p_len,
+            query_ptr: q_ptr,
+            query_len: q_len,
+            headers_ptr: raw_buf + h_start,
+            headers_len: h_end - h_start,
+            body_ptr: raw_buf + b_start,
+            body_len: raw_len - b_start,
+            params_buf: pbuf,
+            params_count: 0,
+            wild_ptr: 0,
+            wild_len: 0,
+        };
+    }
+
+    fn destroy(self) -> void {
+        if self.params_buf != 0 {
+            free_pages(self.params_buf, PAGE_SIZE);
+            self.params_buf = 0;
+        }
+    }
+
+    fn clear_params(self) -> void {
+        self.params_count = 0;
+        self.wild_ptr = 0;
+        self.wild_len = 0;
+    }
+
+    fn set_param(self, kp: i64, kl: i64, vp: i64, vl: i64) -> void {
+        if self.params_count >= 16 { return; }
+        let base: i64 = self.params_buf + self.params_count * 32;
+        store_u64(base + 0, kp);
+        store_u64(base + 8, kl);
+        store_u64(base + 16, vp);
+        store_u64(base + 24, vl);
+        self.params_count += 1;
+    }
+
+    /**
+     * 判断请求方法是否匹配（如 req.method_is("GET")）。
+     */
+    fn method_is(self, m: []u8) -> bool {
+        return raw_eq(self.method_ptr, self.method_len, m.ptr as i64, m.len as i64);
+    }
+
+    /**
+     * 判断请求路径是否精确匹配。
+     */
+    fn path_is(self, p: []u8) -> bool {
+        return raw_eq(self.path_ptr, self.path_len, p.ptr as i64, p.len as i64);
+    }
+
+    /**
+     * 获取动态路由参数值（如路由 `/users/:id` 中 `req.param("id")`）。
+     */
+    fn param(self, name: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        var i: i64 = 0;
+        while i < self.params_count {
+            let base: i64 = self.params_buf + i * 32;
+            let kp: i64 = load_u64(base + 0);
+            let kl: i64 = load_u64(base + 8);
+            if raw_eq(kp, kl, name.ptr as i64, name.len as i64) {
+                append_url_decoded(sb, load_u64(base + 16), load_u64(base + 24));
+                return sb;
+            }
+            i += 1;
+        }
+        return sb;
+    }
+
+    /**
+     * 获取动态路由参数并解析为 i64。
+     */
+    fn param_i64(self, name: []u8) -> (i64, Error) {
+        var sb: StringBuilder = self.param(name);
+        defer sb.destroy();
+        if sb.len == 0 {
+            return (0, Error.new(ERR_INVALID, "missing route param"));
+        }
+        var val: i64 = 0;
+        var neg: bool = false;
+        var i: i64 = 0;
+        if load_u8(sb.buf) == '-' { neg = true; i += 1; }
+        while i < sb.len {
+            let c: i64 = load_u8(sb.buf + i);
+            if c < '0' || c > '9' {
+                return (0, Error.new(ERR_INVALID, "non-integer route param"));
+            }
+            val = val * 10 + (c - '0');
+            i += 1;
+        }
+        if neg { return (-val, Error.ok()); }
+        return (val, Error.ok());
+    }
+
+    /**
+     * 获取 URL 查询参数（如 `?page=2&q=hello` 中 `req.query("q")`），自动 URL 解码。
+     */
+    fn query(self, key: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        if self.query_ptr == 0 || self.query_len <= 0 { return sb; }
+        var i: i64 = 0;
+        while i < self.query_len {
+            let seg_s: i64 = i;
+            while i < self.query_len && load_u8(self.query_ptr + i) != '&' { i += 1; }
+            let seg_e: i64 = i;
+            if i < self.query_len && load_u8(self.query_ptr + i) == '&' { i += 1; }
+
+            var eq_p: i64 = -1;
+            var j: i64 = seg_s;
+            while j < seg_e {
+                if load_u8(self.query_ptr + j) == '=' { eq_p = j; break; }
+                j += 1;
+            }
+            if eq_p >= 0 {
+                if raw_eq(self.query_ptr + seg_s, eq_p - seg_s, key.ptr as i64, key.len as i64) {
+                    append_url_decoded(sb, self.query_ptr + eq_p + 1, seg_e - eq_p - 1);
+                    return sb;
+                }
+            }
+        }
+        return sb;
+    }
+
+    /**
+     * 按名称获取 HTTP 请求头（大小写不敏感，如 `req.header("Authorization")`）。
+     */
+    fn header(self, name: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        if self.headers_ptr == 0 || self.headers_len <= 0 { return sb; }
+        var i: i64 = 0;
+        while i < self.headers_len {
+            let ls: i64 = i;
+            while i < self.headers_len && load_u8(self.headers_ptr + i) != 10 { i += 1; }
+            var le: i64 = i;
+            if i < self.headers_len { i += 1; }
+            if le > ls && load_u8(self.headers_ptr + le - 1) == 13 { le -= 1; }
+            if le <= ls { continue; }
+
+            var col: i64 = -1;
+            var j: i64 = ls;
+            while j < le {
+                if load_u8(self.headers_ptr + j) == ':' { col = j; break; }
+                j += 1;
+            }
+            if col > ls {
+                if eq_ci(self.headers_ptr + ls, col - ls, name.ptr as i64, name.len as i64) {
+                    var vs: i64 = col + 1;
+                    while vs < le && (load_u8(self.headers_ptr + vs) == 32 || load_u8(self.headers_ptr + vs) == 9) {
+                        vs += 1;
+                    }
+                    sb.append_raw(self.headers_ptr + vs, le - vs);
+                    return sb;
+                }
+            }
+        }
+        return sb;
+    }
+
+    /**
+     * 从 Cookie 请求头中解析指定键的值（如 `Cookie: sid=abc; theme=dark`）。
+     */
+    fn cookie(self, name: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        var raw_c: StringBuilder = self.header("Cookie");
+        defer raw_c.destroy();
+        if raw_c.len == 0 { return sb; }
+        var i: i64 = 0;
+        while i < raw_c.len {
+            while i < raw_c.len && (load_u8(raw_c.buf + i) == 32 || load_u8(raw_c.buf + i) == ';') { i += 1; }
+            let ks: i64 = i;
+            while i < raw_c.len && load_u8(raw_c.buf + i) != '=' && load_u8(raw_c.buf + i) != ';' { i += 1; }
+            let ke: i64 = i;
+            if i < raw_c.len && load_u8(raw_c.buf + i) == '=' {
+                i += 1;
+                let vs: i64 = i;
+                while i < raw_c.len && load_u8(raw_c.buf + i) != ';' { i += 1; }
+                if raw_eq(raw_c.buf + ks, ke - ks, name.ptr as i64, name.len as i64) {
+                    sb.append_raw(raw_c.buf + vs, i - vs);
+                    return sb;
+                }
+            }
+        }
+        return sb;
+    }
+
+    /**
+     * 解析 JSON 请求体中的整数字段。
+     */
+    fn json_i64(self, key: []u8) -> (i64, Error) {
+        return JsonParser.get_i64(self.body_ptr, self.body_len, key);
+    }
+
+    /**
+     * 判断 JSON 请求体中的字符串字段是否等于期望值。
+     */
+    fn json_str_eq(self, key: []u8, expected: []u8) -> bool {
+        return JsonParser.get_str_eq(self.body_ptr, self.body_len, key, expected);
+    }
+
+    fn body_eq(self, expected: []u8) -> bool {
+        return raw_eq(self.body_ptr, self.body_len, expected.ptr as i64, expected.len as i64);
+    }
+}

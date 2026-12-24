@@ -1,0 +1,201 @@
+// packages/yumeri/lib/res.mirs
+// Yumeri Framework - HTTP Response 封装 (Express res 风格)
+// 支持：status / set_header / cookie / send / html / json / json_sb / redirect / send_file
+
+import { TcpStream } from "std/net";
+import { Fs, ReadResult } from "std/fs";
+import { StringBuilder, Str } from "std/str";
+import { Error } from "std/err";
+
+fn status_reason(code: i64) -> []u8 {
+    if code == 200 { return "OK"; }
+    if code == 201 { return "Created"; }
+    if code == 204 { return "No Content"; }
+    if code == 301 { return "Moved Permanently"; }
+    if code == 302 { return "Found"; }
+    if code == 304 { return "Not Modified"; }
+    if code == 400 { return "Bad Request"; }
+    if code == 401 { return "Unauthorized"; }
+    if code == 403 { return "Forbidden"; }
+    if code == 404 { return "Not Found"; }
+    if code == 405 { return "Method Not Allowed"; }
+    if code == 500 { return "Internal Server Error"; }
+    return "OK";
+}
+
+fn mime_for_path(path: []u8) -> []u8 {
+    if Str.ends_with(path, ".html") || Str.ends_with(path, ".htm") { return "text/html; charset=utf-8"; }
+    if Str.ends_with(path, ".css") { return "text/css; charset=utf-8"; }
+    if Str.ends_with(path, ".js") { return "application/javascript; charset=utf-8"; }
+    if Str.ends_with(path, ".json") { return "application/json; charset=utf-8"; }
+    if Str.ends_with(path, ".svg") { return "image/svg+xml"; }
+    if Str.ends_with(path, ".png") { return "image/png"; }
+    if Str.ends_with(path, ".jpg") || Str.ends_with(path, ".jpeg") { return "image/jpeg"; }
+    if Str.ends_with(path, ".mirs") || Str.ends_with(path, ".txt") { return "text/plain; charset=utf-8"; }
+    return "application/octet-stream";
+}
+
+/**
+ * Yumeri HTTP 响应对象 (对应 Express res)。
+ */
+export class Res {
+    fd: i64,
+    code: i64,
+    sent: i64,
+    hdr_buf: i64,
+    hdr_len: i64,
+    hdr_cap: i64,
+
+    static fn create(fd: i64) -> Res {
+        var h: StringBuilder = StringBuilder.create();
+        return Res {
+            fd: fd,
+            code: 200,
+            sent: 0,
+            hdr_buf: h.buf,
+            hdr_len: h.len,
+            hdr_cap: h.cap,
+        };
+    }
+
+    fn _hdr_sb(self) -> StringBuilder {
+        return StringBuilder { buf: self.hdr_buf, len: self.hdr_len, cap: self.hdr_cap };
+    }
+
+    fn _sync_hdr(self, sb: StringBuilder) -> void {
+        self.hdr_buf = sb.buf;
+        self.hdr_len = sb.len;
+        self.hdr_cap = sb.cap;
+    }
+
+    fn destroy(self) -> void {
+        var h: StringBuilder = self._hdr_sb();
+        h.destroy();
+        self._sync_hdr(h);
+    }
+
+    fn is_sent(self) -> bool {
+        return self.sent != 0;
+    }
+
+    /**
+     * 设置 HTTP 状态码（默认 200）。
+     */
+    fn status(self, code: i64) -> void {
+        self.code = code;
+    }
+
+    /**
+     * 添加自定义响应头（如 `res.set_header("X-Powered-By", "Yumeri")`）。
+     */
+    fn set_header(self, key: []u8, val: []u8) -> void {
+        var h: StringBuilder = self._hdr_sb();
+        h.append(key);
+        h.append(": ");
+        h.append(val);
+        h.append("\r\n");
+        self._sync_hdr(h);
+    }
+
+    /**
+     * 设置响应 Cookie（生成 `Set-Cookie: name=val; Path=/`）。
+     */
+    fn cookie(self, name: []u8, val: []u8) -> void {
+        var h: StringBuilder = self._hdr_sb();
+        h.append("Set-Cookie: ");
+        h.append(name);
+        h.append("=");
+        h.append(val);
+        h.append("; Path=/\r\n");
+        self._sync_hdr(h);
+    }
+
+    /**
+     * 底层发送任意字节体与指定 Content-Type。
+     */
+    fn send_raw(self, content_type: []u8, body_ptr: i64, body_len: i64) -> void {
+        if self.sent != 0 { return; }
+        self.sent = 1;
+
+        var wire: StringBuilder = StringBuilder.create();
+        defer wire.destroy();
+        wire.append("HTTP/1.1 ");
+        wire.append_i64(self.code);
+        wire.append(" ");
+        wire.append(status_reason(self.code));
+        wire.append("\r\nServer: Yumeri/0.1\r\nContent-Type: ");
+        wire.append(content_type);
+        wire.append("\r\nContent-Length: ");
+        wire.append_i64(body_len);
+        wire.append("\r\nConnection: close\r\n");
+        if self.hdr_len > 0 {
+            wire.append_raw(self.hdr_buf, self.hdr_len);
+        }
+        wire.append("\r\n");
+        if body_len > 0 && body_ptr != 0 {
+            wire.append_raw(body_ptr, body_len);
+        }
+
+        let stream: TcpStream = TcpStream.from_fd(self.fd);
+        let (_, _err): (i64, Error) = stream.write_raw(wire.buf, wire.len);
+    }
+
+    /**
+     * 发送纯文本响应 (text/plain)。
+     */
+    fn send(self, text: []u8) -> void {
+        self.send_raw("text/plain; charset=utf-8", text.ptr as i64, text.len as i64);
+    }
+
+    /**
+     * 发送 HTML 响应 (text/html)。
+     */
+    fn html(self, markup: []u8) -> void {
+        self.send_raw("text/html; charset=utf-8", markup.ptr as i64, markup.len as i64);
+    }
+
+    /**
+     * 发送 JSON 字符串响应 (application/json)。
+     */
+    fn json(self, raw_json: []u8) -> void {
+        self.send_raw("application/json; charset=utf-8", raw_json.ptr as i64, raw_json.len as i64);
+    }
+
+    /**
+     * 发送由 JsonWriter / StringBuilder 构建的 JSON 响应。
+     */
+    fn json_sb(self, sb: StringBuilder) -> void {
+        self.send_raw("application/json; charset=utf-8", sb.buf, sb.len);
+    }
+
+    /**
+     * 发送无内容状态响应（如 204 No Content）。
+     */
+    fn end(self) -> void {
+        self.send_raw("text/plain; charset=utf-8", 0, 0);
+    }
+
+    /**
+     * 发送 302 重定向响应。
+     */
+    fn redirect(self, url: []u8) -> void {
+        if self.code == 200 { self.code = 302; }
+        self.set_header("Location", url);
+        self.send("Found");
+    }
+
+    /**
+     * 从磁盘读取文件并自动识别 MIME 类型发送；文件不存在时返回 404。
+     */
+    fn send_file(self, fs_path: []u8) -> void {
+        let (rd, rerr): (ReadResult, Error) = Fs.read_file(fs_path);
+        if rerr.is_err() || rd.buf == 0 {
+            self.status(404);
+            self.json("{\"error\":\"file not found\"}");
+            return;
+        }
+        defer Fs.free_read_result(rd);
+        let mime: []u8 = mime_for_path(fs_path);
+        self.send_raw(mime, rd.buf, rd.len);
+    }
+}

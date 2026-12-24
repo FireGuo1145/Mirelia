@@ -1,0 +1,151 @@
+// examples/yumeri_demo/server.mirs
+// Yumeri Framework 全功能示例（Express.js 风格 Web 应用）
+
+import * as rt from "std/rt";
+import { StringBuilder } from "std/str";
+import { JsonWriter } from "std/json";
+import { Cli } from "std/cli";
+import { Error } from "std/err";
+import { Yumeri, Router, logger_mw, cors_mw } from "github.com/FireGuo1145/yumeri";
+import { Req } from "github.com/FireGuo1145/yumeri/req";
+import { Res } from "github.com/FireGuo1145/yumeri/res";
+
+// 路由作用域认证中间件：拦截 /admin/* 未带正确 Authorization 头的请求
+fn admin_auth_mw(mut req: Req, mut res: Res) -> void {
+    var auth: StringBuilder = req.header("Authorization");
+    defer auth.destroy();
+    if !auth.eq("Bearer yumeri-secret") {
+        res.status(401);
+        res.json("{\"error\":\"Unauthorized\"}");
+    }
+}
+
+fn handle_home(mut req: Req, mut res: Res) -> void {
+    res.set_header("X-Powered-By", "Yumeri/Mirelia");
+    res.cookie("yumeri_sid", "ok123");
+    res.html("<h1>Welcome to Yumeri Framework!</h1>");
+}
+
+fn handle_redirect(mut req: Req, mut res: Res) -> void {
+    res.redirect("/static/hello.html");
+}
+
+fn handle_get_user(mut req: Req, mut res: Res) -> void {
+    let (uid, uerr): (i64, Error) = req.param_i64("id");
+    if uerr.is_err() {
+        res.status(400);
+        res.json("{\"error\":\"invalid user id\"}");
+        return;
+    }
+    var role: StringBuilder = req.query("role");
+    defer role.destroy();
+
+    var jw: JsonWriter = JsonWriter.create();
+    defer jw.destroy();
+    jw.begin_obj();
+    jw.field_str("framework", "Yumeri");
+    jw.field_i64("user_id", uid);
+    if role.len > 0 {
+        jw.field_str("role_present", "yes");
+    } else {
+        jw.field_str("role_present", "no");
+    }
+    jw.end_obj();
+    res.status(200);
+    res.send_raw("application/json; charset=utf-8", jw.buf, jw.len);
+}
+
+fn handle_post_echo(mut req: Req, mut res: Res) -> void {
+    let (val, err): (i64, Error) = req.json_i64("value");
+    if err.is_err() {
+        res.status(400);
+        res.json("{\"error\":\"missing value\"}");
+        return;
+    }
+    var jw: JsonWriter = JsonWriter.create();
+    defer jw.destroy();
+    jw.begin_obj();
+    jw.field_i64("doubled", val * 2);
+    jw.end_obj();
+    res.status(201);
+    res.send_raw("application/json; charset=utf-8", jw.buf, jw.len);
+}
+
+fn handle_delete_item(mut req: Req, mut res: Res) -> void {
+    let (iid, _e): (i64, Error) = req.param_i64("id");
+    var jw: JsonWriter = JsonWriter.create();
+    defer jw.destroy();
+    jw.begin_obj();
+    jw.field_i64("deleted", iid);
+    jw.end_obj();
+    res.send_raw("application/json; charset=utf-8", jw.buf, jw.len);
+}
+
+fn handle_cookie_me(mut req: Req, mut res: Res) -> void {
+    var sid: StringBuilder = req.cookie("sid");
+    defer sid.destroy();
+    if sid.eq("alice-42") {
+        res.json("{\"user\":\"alice\"}");
+    } else {
+        res.status(401);
+        res.json("{\"user\":\"guest\"}");
+    }
+}
+
+fn handle_wildcard(mut req: Req, mut res: Res) -> void {
+    res.send_raw("text/plain; charset=utf-8", req.wild_ptr, req.wild_len);
+}
+
+fn handle_admin_dash(mut req: Req, mut res: Res) -> void {
+    res.json("{\"admin\":\"granted\"}");
+}
+
+fn handle_custom_404(mut req: Req, mut res: Res) -> void {
+    res.status(404);
+    res.json("{\"error\":\"custom 404 from Yumeri\"}");
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    var app: Yumeri = Yumeri.create();
+    defer app.destroy();
+
+    // 全局中间件
+    app.use(logger_mw as i64);
+    app.use(cors_mw as i64);
+
+    // 路径前缀作用域中间件
+    app.use_prefix("/admin", admin_auth_mw as i64);
+
+    // 基础路由与通配符路由
+    app.get("/", handle_home as i64);
+    app.get("/redirect", handle_redirect as i64);
+    app.get("/files/*", handle_wildcard as i64);
+    app.get("/admin/dashboard", handle_admin_dash as i64);
+
+    // 模块化子路由 (Router + app.mount)
+    var api: Router = Router.create();
+    defer api.destroy();
+    api.get("/users/:id", handle_get_user as i64);
+    api.post("/echo", handle_post_echo as i64);
+    api.delete("/items/:id", handle_delete_item as i64);
+    api.get("/me", handle_cookie_me as i64);
+    app.mount("/api", api);
+
+    // 静态文件目录托管
+    app.serve_static("/static", "./public");
+
+    // 自定义 404
+    app.not_found(handle_custom_404 as i64);
+
+    // 支持 --once N 参数方便自动化测试；默认永久监听 18080
+    var max_reqs: i64 = 0;
+    if Cli.has("--test-11") {
+        max_reqs = 11;
+    }
+    let lerr: Error = app.listen_n(18080, max_reqs);
+    if lerr.is_err() {
+        return 1;
+    }
+    return 0;
+}

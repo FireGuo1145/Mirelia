@@ -25,6 +25,7 @@
   - `compiler_mirs/lsp.mirs`：内置语言服务器（JSON-RPC 2.0 over stdio，支持 JSDoc、跨文件定义跳转/悬停、签名提示、查找引用、重命名，通过 `mireliac lsp` 启动）
   - `compiler_mirs/pkg.mirs`：内置去中心化包管理器（JSON 清单 `mirelia.json` + `mirelia.lock`、Go 风格全局共享缓存 `~/.mirelia/pkg/mod/`、自定义包入口 `entry`/`root`，支持 `init`/`add`/`remove`/`install`/`list`）
   - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / x86_64 / LLVM IR 后端、`pkg` / `lsp` / `target` 子命令及 `--build` 驱动
+- `packages/yumeri/`：**Yumeri Framework**（类 Express.js 的系统级 Web 框架包：支持 `get/post/put/delete/patch/all`、动态参数 `:id`、通配符 `*`、子路由 `Router` + `mount`、全局与前缀中间件管道、内置 `logger_mw`/`cors_mw`、静态文件托管、Cookie/Query/Header/JSON 与自定义 404）
 - `vscode-mirelia/`：VS Code 扩展插件（`.mirs` TextMate 语法高亮 + 自动启动内置 `mireliac lsp` 提供实时诊断、悬停文档、跳转定义、文档大纲与代码补全）
 - `targets/`（可插拔目标平台文件夹，每个目标自包含 PAL 实现与 `target.json`）：
   - `targets/aarch64-macos/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`

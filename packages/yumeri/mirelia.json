@@ -1,0 +1,7 @@
+{
+  "name": "github.com/FireGuo1145/yumeri",
+  "version": "0.1.0",
+  "entry": "lib/yumeri.mirs",
+  "root": "lib",
+  "dependencies": {}
+}
