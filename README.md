@@ -1,6 +1,57 @@
 # Mirelia
 
-**Mirelia**（源文件后缀 `.mirs`）是一门**零内置函数、以代码级内联汇编为根基、已实现完全自举（Self-Hosting）**的系统级编程语言。
+**Mirelia**（源文件后缀 `.mirs`）是一门**零内置函数、以代码级内联汇编为根基、已实现完全自举（Self-Hosting）**的系统级编程语言，配套完整工具链三件套：
+- **`mireliac`**：自举编译器 + 内置 ARM64 汇编器 + LLVM IR 后端 + 内置 LSP 语言服务器
+- **`ccb`**：Cross-platform Code Builder（Cargo 风格包管理、多平台组装构建与彩色进度条 CLI）
+- **`ctmd`**：Compiler & Target Manager Distribution（`rustup` 风格编译器与交叉编译 Target 管理器）
+
+## 快速安装（通过 CTMD）
+
+### macOS（Apple Silicon） / Linux（x86_64 & ARM64）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FireGuo1145/Mirelia/main/scripts/install-ctmd.sh | sh
+```
+
+安装完成后按提示将 `~/.mirelia/bin` 加入 `PATH`：
+
+```bash
+export PATH="$HOME/.mirelia/bin:$PATH"
+```
+
+### Windows（PowerShell，自动识别 x86_64 / ARM64）
+
+```powershell
+irm https://raw.githubusercontent.com/FireGuo1145/Mirelia/main/scripts/install-ctmd.ps1 | iex
+```
+
+### Windows（CMD）
+
+```cmd
+powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/FireGuo1145/Mirelia/main/scripts/install-ctmd.ps1 | iex"
+```
+
+> 可选环境变量：`CTMD_VERSION=<tag>` 指定安装版本、`CTMD_HOME=<dir>` 自定义安装目录、`CTMD_NO_TOOLCHAIN=1` 仅安装 `ctmd` 本体。
+
+### 安装后快速上手
+
+```bash
+# 查看当前工具链与全部可用 Target（5 个 OS 目标 + 4 个裸机/WASM 目标）
+ctmd show
+ctmd target list
+
+# 按需安装交叉编译 Target（例如 Linux / Windows / RISC-V / WebAssembly）
+ctmd target add x86_64-linux
+ctmd target add x86_64-windows
+ctmd target add wasm32-unknown-unknown
+
+# 使用 CCB 创建、运行与跨平台构建项目
+ccb new hello_app
+cd hello_app
+ccb run
+ccb build --release --target x86_64-linux
+ccb build --release --target x86_64-windows
+```
 
 ## 核心特点
 
@@ -22,14 +73,14 @@
 - `compiler_mirs/`：Mirelia 自举编译器（纯 `.mirs` 实现，零 libc 调用）
   - `compiler_mirs/token.mirs`：词法分析器（带行号跟踪）
   - `compiler_mirs/asm_arm64.mirs`：内置 ARM64 汇编器 + Apple Mach-O 64-bit `.o` 目标文件生成器
-  - `compiler_mirs/lsp.mirs`：内置语言服务器（JSON-RPC 2.0 over stdio，支持 JSDoc、跨文件定义跳转/悬停、签名提示、查找引用、重命名，通过 `mireliac lsp` 启动）
-  - `compiler_mirs/pkg.mirs`：内置去中心化包管理器（JSON 清单 `mirelia.json` + `mirelia.lock`、Go 风格全局共享缓存 `~/.mirelia/pkg/mod/`、自定义包入口 `entry`/`root`，支持 `init`/`add`/`remove`/`install`/`list`）
-  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / x86_64 / LLVM IR 后端、`pkg` / `lsp` / `target` 子命令及 `--build` 驱动
-- `packages/yumeri/`：**Yumeri Framework**（类 Express.js 的系统级 Web 框架包：支持 `get/post/put/delete/patch/all`、动态参数 `:id`、通配符 `*`、子路由 `Router` + `mount`、全局与前缀中间件管道、内置 `logger_mw`/`cors_mw`、静态文件托管、Cookie/Query/Header/JSON 与自定义 404）
-- `vscode-mirelia/`：VS Code 扩展插件（`.mirs` TextMate 语法高亮 + 自动启动内置 `mireliac lsp` 提供实时诊断、悬停文档、跳转定义、文档大纲与代码补全）
-- `targets/`（可插拔目标平台文件夹，每个目标自包含 PAL 实现与 `target.json`）：
-  - `targets/aarch64-macos/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`
-  - `targets/x86_64-linux/`：`target.json`、`sys.mirs`、`cpu.mirs`、`rt.mirs`、`coro.mirs`、`pal_mem.mirs`、`pal_fs.mirs`、`pal_net.mirs`、`pal_time.mirs`、`pal_proc.mirs`
+  - `compiler_mirs/lsp.mirs`：内置语言服务器（JSON-RPC 2.0 over stdio，通过 `mireliac lsp` 启动）
+  - `compiler_mirs/mireliac.mirs`：模块加载器、类型/符号表、ARM64 / x86_64 / LLVM IR 后端、数据驱动 `target.json` 交叉编译驱动
+- `ccb/`：**CCB (Cross-platform Code Builder)** — 独立 Cargo 风格包管理与组装构建工具（`ccb new/init/add/remove/install/list/build/run/test/clean`，带彩色输出与进度条，自身由 `ccb/mirelia.json` 组织构建）
+- `ctmd/`：**CTMD (Compiler & Target Manager Distribution)** — 独立 `rustup` 风格工具链与 Target 管理器（`ctmd show/install/update/default/toolchain/target/which/check/self update`，自身由 `ctmd/mirelia.json` 组织构建）
+- `scripts/`：跨平台一键安装脚本（`install-ctmd.sh` for macOS/Linux、`install-ctmd.ps1` for Windows PowerShell）
+- `targets/`（9 个可插拔目标平台目录，每个目录自包含 `target.json` 与 PAL 实现）：
+  - 宿主 OS 目标：`aarch64-macos`、`x86_64-linux`、`aarch64-linux`、`x86_64-windows`、`aarch64-windows`
+  - Freestanding / Unknown 目标：`x86_64-unknown-none`、`aarch64-unknown-none`、`riscv64-unknown-none`、`wasm32-unknown-unknown`
 - `std/`（跨平台、零内置函数标准库，底层统一委托给 `"target/..."` PAL）：
   - `std/sys/darwin_arm64.mirs` & `std/sys/linux_x86_64.mirs`：完整系统调用族（文件/目录/进程/内存/时间/套接字/kqueue/epoll）
   - `std/cpu.mirs` & `std/cpu_x86_64.mirs`：AArch64 与 x86_64 CPU 硬件原语

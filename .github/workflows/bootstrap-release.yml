@@ -366,15 +366,23 @@ jobs:
             - \`aarch64-macos\`: \`${PREV_MACOS}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
             - \`x86_64-linux\`: \`${PREV_LINUX}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
 
-          ### Compiler Bundles (5 Platforms)
-          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\` + bundled LLVM \`toolchain/\`)
-          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\` + bundled LLVM \`toolchain/\`)
-          - \`mireliac-aarch64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-linux/\`)
-          - \`mireliac-x86_64-windows.zip\` (\`mireliac.exe\` + \`std/\` + \`targets/x86_64-windows/\`)
-          - \`mireliac-aarch64-windows.zip\` (\`mireliac.exe\` + \`std/\` + \`targets/aarch64-windows/\`)
-          - Standalone binaries: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`, \`mireliac-aarch64-linux\`, \`mireliac-x86_64-windows.exe\`, \`mireliac-aarch64-windows.exe\`
+          ### Quick Install (\`ctmd\`)
+          - **macOS / Linux**: \`curl -fsSL https://raw.githubusercontent.com/FireGuo1145/Mirelia/main/scripts/install-ctmd.sh | sh\`
+          - **Windows (PowerShell)**: \`irm https://raw.githubusercontent.com/FireGuo1145/Mirelia/main/scripts/install-ctmd.ps1 | iex\`
 
-          ### Standalone Target Packages (\`mireliac target install <triple>\`)
+          ### Toolchain Bundles (5 Platforms — \`mireliac\` + \`ccb\` + \`ctmd\` + \`std/\` + \`targets/\`)
+          - \`mireliac-aarch64-macos.tar.gz\` (+ bundled LLVM \`toolchain/\`)
+          - \`mireliac-x86_64-linux.tar.gz\` (+ bundled LLVM \`toolchain/\`)
+          - \`mireliac-aarch64-linux.tar.gz\`
+          - \`mireliac-x86_64-windows.zip\`
+          - \`mireliac-aarch64-windows.zip\`
+
+          ### Standalone Binaries (5 Platforms)
+          - **Compiler (\`mireliac\`)**: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`, \`mireliac-aarch64-linux\`, \`mireliac-x86_64-windows.exe\`, \`mireliac-aarch64-windows.exe\`
+          - **Builder (\`ccb\`)**: \`ccb-aarch64-macos\`, \`ccb-x86_64-linux\`, \`ccb-aarch64-linux\`, \`ccb-x86_64-windows.exe\`, \`ccb-aarch64-windows.exe\`
+          - **Manager (\`ctmd\`)**: \`ctmd-aarch64-macos\`, \`ctmd-x86_64-linux\`, \`ctmd-aarch64-linux\`, \`ctmd-x86_64-windows.exe\`, \`ctmd-aarch64-windows.exe\`
+
+          ### Standalone Target Packages (\`ctmd target add <triple>\`)
           ${TARGET_LIST}
           - \`SHA256SUMS.txt\`
           EOF
