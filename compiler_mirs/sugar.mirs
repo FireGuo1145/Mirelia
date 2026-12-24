@@ -46,6 +46,37 @@ var g_sv_n: i64 = 0;
 var g_lam_seq: i64 = 0;
 var g_tpl_seq: i64 = 0;
 var g_try_seq: i64 = 0;
+var g_mat_seq: i64 = 0;
+
+// Type alias table
+var g_ta_np: i64 = 0;
+var g_ta_nl: i64 = 0;
+var g_ta_tp: i64 = 0;
+var g_ta_tl: i64 = 0;
+var g_ta_n: i64 = 0;
+
+// Tagged union variant table: (enum_name, variant_name, tag_id, pcount, is_slice)
+var g_tu_ep: i64 = 0;
+var g_tu_el: i64 = 0;
+var g_tu_vp: i64 = 0;
+var g_tu_vl: i64 = 0;
+var g_tu_tag: i64 = 0;
+var g_tu_pc: i64 = 0;
+var g_tu_sl: i64 = 0;
+var g_tu_n: i64 = 0;
+
+// Interface method table: (iface_name, method_name, params_raw, ret_raw, argc, is_void)
+var g_if_ip: i64 = 0;
+var g_if_il: i64 = 0;
+var g_if_mp: i64 = 0;
+var g_if_ml: i64 = 0;
+var g_if_pp: i64 = 0;
+var g_if_pl: i64 = 0;
+var g_if_rp: i64 = 0;
+var g_if_rl: i64 = 0;
+var g_if_ac: i64 = 0;
+var g_if_vd: i64 = 0;
+var g_if_n: i64 = 0;
 
 fn s_get(b: i64, i: i64) -> i64 { return load_u64(b + i * 8); }
 fn s_set(b: i64, i: i64, v: i64) -> void { store_u64(b + i * 8, v); }
@@ -78,6 +109,30 @@ fn s_init() -> void {
     g_ol_l = s_alloc(128);
     g_sv_p = s_alloc(128);
     g_sv_l = s_alloc(128);
+
+    g_ta_np = s_alloc(64);
+    g_ta_nl = s_alloc(64);
+    g_ta_tp = s_alloc(64);
+    g_ta_tl = s_alloc(64);
+
+    g_tu_ep = s_alloc(256);
+    g_tu_el = s_alloc(256);
+    g_tu_vp = s_alloc(256);
+    g_tu_vl = s_alloc(256);
+    g_tu_tag = s_alloc(256);
+    g_tu_pc = s_alloc(256);
+    g_tu_sl = s_alloc(256);
+
+    g_if_ip = s_alloc(128);
+    g_if_il = s_alloc(128);
+    g_if_mp = s_alloc(128);
+    g_if_ml = s_alloc(128);
+    g_if_pp = s_alloc(128);
+    g_if_pl = s_alloc(128);
+    g_if_rp = s_alloc(128);
+    g_if_rl = s_alloc(128);
+    g_if_ac = s_alloc(128);
+    g_if_vd = s_alloc(128);
 }
 
 fn is_ws(c: i64) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
@@ -246,6 +301,7 @@ fn instantiate_generic(gi: i64, args_p: i64, args_l: i64, mut mono_out: StringBu
     let kind: i64 = s_get(g_gt_kind, gi);
     if kind == 1 { mono_out.append("fn "); }
     else if kind == 2 { mono_out.append("struct "); }
+    else if kind == 4 { mono_out.append("enum "); }
     else { mono_out.append("class "); }
     mono_out.append_raw(mangled.buf, mangled.len);
     mono_out.append(" ");
@@ -381,6 +437,7 @@ fn lower_generics(src: i64, len: i64) -> StringBuilder {
             if raw_eq(src + cur, w_end - cur, "fn".ptr as i64, 2) { gkind = 1; }
             else if raw_eq(src + cur, w_end - cur, "struct".ptr as i64, 6) { gkind = 2; }
             else if raw_eq(src + cur, w_end - cur, "class".ptr as i64, 5) { gkind = 3; }
+            else if raw_eq(src + cur, w_end - cur, "enum".ptr as i64, 4) { gkind = 4; }
 
             if gkind > 0 {
                 let name_s: i64 = skip_ws_cmt(src, len, w_end);
@@ -1520,14 +1577,702 @@ fn lower_try_op(src: i64, len: i64) -> StringBuilder {
     return out_sb;
 }
 
+fn find_type_alias(p: i64, l: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_ta_n {
+        if raw_eq(s_get(g_ta_np, i), s_get(g_ta_nl, i), p, l) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn lower_type_aliases(src: i64, len: i64) -> StringBuilder {
+    g_ta_n = 0;
+    var body_sb: StringBuilder = StringBuilder.create();
+    var i: i64 = 0;
+    var brace_depth: i64 = 0;
+
+    // Pass 1: collect `[export] type Name = Target;` and strip them
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i; while i < len && load_u8(src + i) != 10 { i += 1; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i; i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '"' || c == 39 {
+            let q: i64 = c; let qs: i64 = i; i += 1;
+            while i < len {
+                if load_u8(src + i) == '\\' { i += 2; continue; }
+                if load_u8(src + i) == q { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + qs, i - qs); continue;
+        }
+        if c == '{' { brace_depth += 1; body_sb.append_byte(c); i += 1; continue; }
+        if c == '}' { if brace_depth > 0 { brace_depth -= 1; } body_sb.append_byte(c); i += 1; continue; }
+
+        if brace_depth == 0 && is_id_start(c) {
+            let ds: i64 = i;
+            var cur: i64 = i;
+            var we: i64 = cur;
+            while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            if raw_eq(src + cur, we - cur, "export".ptr as i64, 6) {
+                cur = skip_ws_cmt(src, len, we);
+                we = cur;
+                while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            }
+            if raw_eq(src + cur, we - cur, "type".ptr as i64, 4) {
+                let ns: i64 = skip_ws_cmt(src, len, we);
+                var ne: i64 = ns;
+                while ne < len && is_id_char(load_u8(src + ne)) { ne += 1; }
+                let eqp: i64 = skip_ws_cmt(src, len, ne);
+                if ne > ns && eqp < len && load_u8(src + eqp) == '=' {
+                    let ts: i64 = skip_ws_cmt(src, len, eqp + 1);
+                    var te: i64 = ts;
+                    while te < len && load_u8(src + te) != ';' { te += 1; }
+                    var te_trim: i64 = te;
+                    while te_trim > ts && is_ws(load_u8(src + te_trim - 1)) { te_trim -= 1; }
+                    if g_ta_n < 64 && te_trim > ts {
+                        s_set(g_ta_np, g_ta_n, src + ns);
+                        s_set(g_ta_nl, g_ta_n, ne - ns);
+                        s_set(g_ta_tp, g_ta_n, src + ts);
+                        s_set(g_ta_tl, g_ta_n, te_trim - ts);
+                        g_ta_n += 1;
+                    }
+                    if te < len { i = te + 1; } else { i = te; }
+                    continue;
+                }
+            }
+            var w2: i64 = ds;
+            while w2 < len && is_id_char(load_u8(src + w2)) { w2 += 1; }
+            body_sb.append_raw(src + ds, w2 - ds);
+            i = w2;
+            continue;
+        }
+        body_sb.append_byte(c);
+        i += 1;
+    }
+
+    if g_ta_n == 0 { return body_sb; }
+
+    // Pass 2: replace standalone identifier occurrences of aliases with their target type
+    var out_sb: StringBuilder = StringBuilder.create();
+    let bp: i64 = body_sb.buf;
+    let bl: i64 = body_sb.len;
+    i = 0;
+    while i < bl {
+        let c: i64 = load_u8(bp + i);
+        if c == '/' && i + 1 < bl && load_u8(bp + i + 1) == '/' {
+            let cs: i64 = i; while i < bl && load_u8(bp + i) != 10 { i += 1; }
+            out_sb.append_raw(bp + cs, i - cs); continue;
+        }
+        if c == '/' && i + 1 < bl && load_u8(bp + i + 1) == '*' {
+            let cs: i64 = i; i += 2;
+            while i + 1 < bl && !(load_u8(bp + i) == '*' && load_u8(bp + i + 1) == '/') { i += 1; }
+            if i + 1 < bl { i += 2; }
+            out_sb.append_raw(bp + cs, i - cs); continue;
+        }
+        if c == '"' || c == 39 {
+            let q: i64 = c; let qs: i64 = i; i += 1;
+            while i < bl {
+                if load_u8(bp + i) == '\\' { i += 2; continue; }
+                if load_u8(bp + i) == q { i += 1; break; }
+                i += 1;
+            }
+            out_sb.append_raw(bp + qs, i - qs); continue;
+        }
+        if is_id_start(c) {
+            let ws: i64 = i;
+            while i < bl && is_id_char(load_u8(bp + i)) { i += 1; }
+            let wl: i64 = i - ws;
+            let ai: i64 = find_type_alias(bp + ws, wl);
+            if ai >= 0 {
+                out_sb.append_raw(s_get(g_ta_tp, ai), s_get(g_ta_tl, ai));
+            } else {
+                out_sb.append_raw(bp + ws, wl);
+            }
+            continue;
+        }
+        out_sb.append_byte(c);
+        i += 1;
+    }
+    body_sb.destroy();
+    return out_sb;
+}
+
+fn find_tu_variant(ep: i64, el: i64, vp: i64, vl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_tu_n {
+        if raw_eq(s_get(g_tu_ep, i), s_get(g_tu_el, i), ep, el) &&
+           raw_eq(s_get(g_tu_vp, i), s_get(g_tu_vl, i), vp, vl) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn lower_tagged_enums_and_match(src: i64, len: i64) -> StringBuilder {
+    g_tu_n = 0;
+    var body_sb: StringBuilder = StringBuilder.create();
+    var used_ms: i64 = 0;
+    var brace_depth: i64 = 0;
+    var i: i64 = 0;
+
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i; while i < len && load_u8(src + i) != 10 { i += 1; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i; i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '"' || c == 39 {
+            let q: i64 = c; let qs: i64 = i; i += 1;
+            while i < len {
+                if load_u8(src + i) == '\\' { i += 2; continue; }
+                if load_u8(src + i) == q { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + qs, i - qs); continue;
+        }
+        if c == '{' { brace_depth += 1; body_sb.append_byte(c); i += 1; continue; }
+        if c == '}' { if brace_depth > 0 { brace_depth -= 1; } body_sb.append_byte(c); i += 1; continue; }
+
+        // Top-level `[export] enum Name { Variant(T), ... }`
+        if brace_depth == 0 && is_id_start(c) {
+            let ds: i64 = i;
+            var cur: i64 = i;
+            var is_exp: i64 = 0;
+            var we: i64 = cur;
+            while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            if raw_eq(src + cur, we - cur, "export".ptr as i64, 6) {
+                is_exp = 1;
+                cur = skip_ws_cmt(src, len, we);
+                we = cur;
+                while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            }
+            if raw_eq(src + cur, we - cur, "enum".ptr as i64, 4) {
+                let ns: i64 = skip_ws_cmt(src, len, we);
+                var ne: i64 = ns;
+                while ne < len && is_id_char(load_u8(src + ne)) { ne += 1; }
+                let lb: i64 = skip_ws_cmt(src, len, ne);
+                if ne > ns && lb < len && load_u8(src + lb) == '{' {
+                    let rb: i64 = skip_balanced(src, len, lb, '{', '}');
+                    // Check if body contains '(' (tagged union vs plain int enum)
+                    var has_payload: i64 = 0;
+                    var sc: i64 = lb + 1;
+                    while sc < rb - 1 {
+                        if load_u8(src + sc) == '(' { has_payload = 1; break; }
+                        sc += 1;
+                    }
+                    if has_payload == 1 {
+                        let ep: i64 = src + ns;
+                        let el: i64 = ne - ns;
+                        if is_exp == 1 { body_sb.append("export "); }
+                        body_sb.append("class "); body_sb.append_raw(ep, el);
+                        body_sb.append(" {\n    tag: i64,\n    p0: i64,\n    p1: i64,\n");
+
+                        var k: i64 = lb + 1;
+                        var tag_id: i64 = 0;
+                        while k < rb - 1 {
+                            k = skip_ws_cmt(src, rb - 1, k);
+                            if k >= rb - 1 { break; }
+                            if !is_id_start(load_u8(src + k)) { k += 1; continue; }
+                            let vs: i64 = k;
+                            while k < rb - 1 && is_id_char(load_u8(src + k)) { k += 1; }
+                            let vl: i64 = k - vs;
+                            k = skip_ws_cmt(src, rb - 1, k);
+                            var pc: i64 = 0;
+                            var is_sl: i64 = 0;
+                            var t0p: i64 = 0; var t0l: i64 = 0;
+                            var t1p: i64 = 0; var t1l: i64 = 0;
+                            if k < rb - 1 && load_u8(src + k) == '(' {
+                                let pe: i64 = skip_balanced(src, rb - 1, k, '(', ')');
+                                let tl: TypeList = split_type_list(src + k + 1, pe - k - 2);
+                                pc = tl.count;
+                                t0p = tl.p0; t0l = tl.l0;
+                                t1p = tl.p1; t1l = tl.l1;
+                                if pc == 1 && raw_eq(t0p, t0l, "[]u8".ptr as i64, 4) { is_sl = 1; }
+                                k = pe;
+                            }
+                            if g_tu_n < 256 {
+                                s_set(g_tu_ep, g_tu_n, ep); s_set(g_tu_el, g_tu_n, el);
+                                s_set(g_tu_vp, g_tu_n, src + vs); s_set(g_tu_vl, g_tu_n, vl);
+                                s_set(g_tu_tag, g_tu_n, tag_id);
+                                s_set(g_tu_pc, g_tu_n, pc);
+                                s_set(g_tu_sl, g_tu_n, is_sl);
+                                g_tu_n += 1;
+                            }
+                            body_sb.append("    static fn "); body_sb.append_raw(src + vs, vl);
+                            if pc == 0 {
+                                body_sb.append("() -> "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { return "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { tag: "); body_sb.append_i64(tag_id);
+                                body_sb.append(", p0: 0, p1: 0 }; }\n");
+                            } else if is_sl == 1 {
+                                body_sb.append("(v0: []u8) -> "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { return "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { tag: "); body_sb.append_i64(tag_id);
+                                body_sb.append(", p0: v0.ptr as i64, p1: v0.len as i64 }; }\n");
+                            } else if pc == 1 {
+                                body_sb.append("(v0: "); body_sb.append_raw(t0p, t0l);
+                                body_sb.append(") -> "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { return "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { tag: "); body_sb.append_i64(tag_id);
+                                body_sb.append(", p0: v0, p1: 0 }; }\n");
+                            } else {
+                                body_sb.append("(v0: "); body_sb.append_raw(t0p, t0l);
+                                body_sb.append(", v1: "); body_sb.append_raw(t1p, t1l);
+                                body_sb.append(") -> "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { return "); body_sb.append_raw(ep, el);
+                                body_sb.append(" { tag: "); body_sb.append_i64(tag_id);
+                                body_sb.append(", p0: v0, p1: v1 }; }\n");
+                            }
+                            tag_id += 1;
+                            k = skip_ws_cmt(src, rb - 1, k);
+                            if k < rb - 1 && load_u8(src + k) == ',' { k += 1; }
+                        }
+                        body_sb.append("}\n");
+                        i = rb;
+                        continue;
+                    }
+                }
+            }
+            var w2: i64 = ds;
+            while w2 < len && is_id_char(load_u8(src + w2)) { w2 += 1; }
+            body_sb.append_raw(src + ds, w2 - ds);
+            i = w2;
+            continue;
+        }
+
+        // Inside function body: `match <expr> { Enum.Var(a, b) => { ... }, _ => { ... } }`
+        if brace_depth > 0 && is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+            if raw_eq(src + ws, wl, "match".ptr as i64, 5) && g_tu_n > 0 {
+                let expr_s: i64 = skip_ws_cmt(src, len, i);
+                var expr_e: i64 = expr_s;
+                while expr_e < len && load_u8(src + expr_e) != '{' { expr_e += 1; }
+                let mb_end: i64 = skip_balanced(src, len, expr_e, '{', '}');
+                let mid: i64 = g_mat_seq;
+                g_mat_seq += 1;
+
+                body_sb.append("let __m_"); body_sb.append_i64(mid); body_sb.append(" = ");
+                body_sb.append_raw(src + expr_s, expr_e - expr_s); body_sb.append(";\n");
+
+                var k: i64 = expr_e + 1;
+                var first_arm: i64 = 1;
+                while k < mb_end - 1 {
+                    k = skip_ws_cmt(src, mb_end - 1, k);
+                    if k >= mb_end - 1 { break; }
+
+                    // Parse pattern: `_` or `EnumName.Variant` or `EnumName.Variant(b0, b1)`
+                    let ps: i64 = k;
+                    while k < mb_end - 1 && is_id_char(load_u8(src + k)) { k += 1; }
+                    let pl: i64 = k - ps;
+                    if raw_eq(src + ps, pl, "_".ptr as i64, 1) {
+                        if first_arm == 0 { body_sb.append(" else "); }
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        if k + 1 < mb_end - 1 && load_u8(src + k) == '=' && load_u8(src + k + 1) == '>' { k += 2; }
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        if k < mb_end - 1 && load_u8(src + k) == '{' {
+                            let ae: i64 = skip_balanced(src, mb_end - 1, k, '{', '}');
+                            body_sb.append_raw(src + k, ae - k);
+                            k = ae;
+                        } else {
+                            let as_s: i64 = k;
+                            while k < mb_end - 1 && load_u8(src + k) != ',' && load_u8(src + k) != '}' { k += 1; }
+                            body_sb.append("{ "); body_sb.append_raw(src + as_s, k - as_s); body_sb.append("; }");
+                        }
+                        first_arm = 0;
+                    } else {
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        if k < mb_end - 1 && load_u8(src + k) == '.' { k += 1; }
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        let vs: i64 = k;
+                        while k < mb_end - 1 && is_id_char(load_u8(src + k)) { k += 1; }
+                        let vl: i64 = k - vs;
+                        let tui: i64 = find_tu_variant(src + ps, pl, src + vs, vl);
+                        var b0p: i64 = 0; var b0l: i64 = 0;
+                        var b1p: i64 = 0; var b1l: i64 = 0;
+                        var bc: i64 = 0;
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        if k < mb_end - 1 && load_u8(src + k) == '(' {
+                            let pe: i64 = skip_balanced(src, mb_end - 1, k, '(', ')');
+                            let bl2: TypeList = split_type_list(src + k + 1, pe - k - 2);
+                            bc = bl2.count;
+                            b0p = bl2.p0; b0l = bl2.l0;
+                            b1p = bl2.p1; b1l = bl2.l1;
+                            k = pe;
+                        }
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+                        if k + 1 < mb_end - 1 && load_u8(src + k) == '=' && load_u8(src + k + 1) == '>' { k += 2; }
+                        k = skip_ws_cmt(src, mb_end - 1, k);
+
+                        if first_arm == 0 { body_sb.append(" else "); }
+                        body_sb.append("if __m_"); body_sb.append_i64(mid); body_sb.append(".tag == ");
+                        if tui >= 0 { body_sb.append_i64(s_get(g_tu_tag, tui)); } else { body_sb.append("0"); }
+                        body_sb.append(" {\n");
+                        if tui >= 0 && bc >= 1 {
+                            if s_get(g_tu_sl, tui) == 1 {
+                                used_ms = 1;
+                                body_sb.append("    let "); body_sb.append_raw(b0p, b0l);
+                                body_sb.append(": []u8 = __mir_ms(__m_"); body_sb.append_i64(mid);
+                                body_sb.append(".p0, __m_"); body_sb.append_i64(mid); body_sb.append(".p1);\n");
+                            } else {
+                                body_sb.append("    let "); body_sb.append_raw(b0p, b0l);
+                                body_sb.append(": i64 = __m_"); body_sb.append_i64(mid); body_sb.append(".p0;\n");
+                                if bc >= 2 {
+                                    body_sb.append("    let "); body_sb.append_raw(b1p, b1l);
+                                    body_sb.append(": i64 = __m_"); body_sb.append_i64(mid); body_sb.append(".p1;\n");
+                                }
+                            }
+                        }
+                        if k < mb_end - 1 && load_u8(src + k) == '{' {
+                            let ae: i64 = skip_balanced(src, mb_end - 1, k, '{', '}');
+                            body_sb.append_raw(src + k + 1, ae - k - 2);
+                            k = ae;
+                        } else {
+                            let as_s: i64 = k;
+                            while k < mb_end - 1 && load_u8(src + k) != ',' && load_u8(src + k) != '}' { k += 1; }
+                            body_sb.append_raw(src + as_s, k - as_s); body_sb.append(";");
+                        }
+                        body_sb.append("\n}");
+                        first_arm = 0;
+                    }
+                    k = skip_ws_cmt(src, mb_end - 1, k);
+                    if k < mb_end - 1 && load_u8(src + k) == ',' { k += 1; }
+                }
+                i = mb_end;
+                continue;
+            }
+            body_sb.append_raw(src + ws, wl);
+            continue;
+        }
+
+        body_sb.append_byte(c);
+        i += 1;
+    }
+
+    if used_ms == 0 { return body_sb; }
+    var out_sb: StringBuilder = StringBuilder.create();
+    let bp: i64 = body_sb.buf;
+    let bl: i64 = body_sb.len;
+    var imp_end: i64 = 0;
+    var k: i64 = 0;
+    while k < bl {
+        k = skip_ws_cmt(bp, bl, k);
+        if k + 6 < bl && raw_eq(bp + k, 6, "import".ptr as i64, 6) && !is_id_char(load_u8(bp + k + 6)) {
+            while k < bl && load_u8(bp + k) != ';' { k += 1; }
+            if k < bl { k += 1; }
+            imp_end = k;
+        } else { break; }
+    }
+    out_sb.append_raw(bp, imp_end);
+    out_sb.append("\nimport { make_slice as __mir_ms } from \"std/str\";\n");
+    out_sb.append_raw(bp + imp_end, bl - imp_end);
+    body_sb.destroy();
+    return out_sb;
+}
+
+fn lower_interfaces(src: i64, len: i64) -> StringBuilder {
+    g_if_n = 0;
+    var body_sb: StringBuilder = StringBuilder.create();
+    var tramp_sb: StringBuilder = StringBuilder.create();
+    var used_if: i64 = 0;
+    var brace_depth: i64 = 0;
+    var i: i64 = 0;
+
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i; while i < len && load_u8(src + i) != 10 { i += 1; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i; i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body_sb.append_raw(src + cs, i - cs); continue;
+        }
+        if c == '"' || c == 39 {
+            let q: i64 = c; let qs: i64 = i; i += 1;
+            while i < len {
+                if load_u8(src + i) == '\\' { i += 2; continue; }
+                if load_u8(src + i) == q { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + qs, i - qs); continue;
+        }
+        if c == '{' { brace_depth += 1; body_sb.append_byte(c); i += 1; continue; }
+        if c == '}' { if brace_depth > 0 { brace_depth -= 1; } body_sb.append_byte(c); i += 1; continue; }
+
+        if brace_depth == 0 && is_id_start(c) {
+            let ds: i64 = i;
+            var cur: i64 = i;
+            var is_exp: i64 = 0;
+            var we: i64 = cur;
+            while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            if raw_eq(src + cur, we - cur, "export".ptr as i64, 6) {
+                is_exp = 1;
+                cur = skip_ws_cmt(src, len, we);
+                we = cur;
+                while we < len && is_id_char(load_u8(src + we)) { we += 1; }
+            }
+
+            // 1. `[export] interface Name { fn m(self, x: i64) -> i64; ... }`
+            if raw_eq(src + cur, we - cur, "interface".ptr as i64, 9) {
+                let ns: i64 = skip_ws_cmt(src, len, we);
+                var ne: i64 = ns;
+                while ne < len && is_id_char(load_u8(src + ne)) { ne += 1; }
+                let lb: i64 = skip_ws_cmt(src, len, ne);
+                if ne > ns && lb < len && load_u8(src + lb) == '{' {
+                    used_if = 1;
+                    let rb: i64 = skip_balanced(src, len, lb, '{', '}');
+                    let ip: i64 = src + ns;
+                    let il: i64 = ne - ns;
+                    let start_m: i64 = g_if_n;
+
+                    // Parse method signatures
+                    var k: i64 = lb + 1;
+                    while k < rb - 1 {
+                        k = skip_ws_cmt(src, rb - 1, k);
+                        if k >= rb - 1 { break; }
+                        if k + 2 < rb - 1 && raw_eq(src + k, 2, "fn".ptr as i64, 2) && !is_id_char(load_u8(src + k + 2)) {
+                            k = skip_ws_cmt(src, rb - 1, k + 2);
+                            let ms: i64 = k;
+                            while k < rb - 1 && is_id_char(load_u8(src + k)) { k += 1; }
+                            let ml: i64 = k - ms;
+                            k = skip_ws_cmt(src, rb - 1, k);
+                            let pe: i64 = skip_balanced(src, rb - 1, k, '(', ')');
+                            // Strip leading `self` / `self,` from params
+                            var ps2: i64 = skip_ws_cmt(src, pe - 1, k + 1);
+                            if ps2 + 4 <= pe - 1 && raw_eq(src + ps2, 4, "self".ptr as i64, 4) && (ps2 + 4 == pe - 1 || !is_id_char(load_u8(src + ps2 + 4))) {
+                                ps2 = skip_ws_cmt(src, pe - 1, ps2 + 4);
+                                if ps2 < pe - 1 && load_u8(src + ps2) == ',' { ps2 = skip_ws_cmt(src, pe - 1, ps2 + 1); }
+                            }
+                            let pl2: i64 = (pe - 1) - ps2;
+                            var argc: i64 = 0;
+                            if pl2 > 0 {
+                                argc = 1;
+                                var pk: i64 = ps2;
+                                while pk < pe - 1 {
+                                    if load_u8(src + pk) == ',' { argc += 1; }
+                                    pk += 1;
+                                }
+                            }
+                            k = skip_ws_cmt(src, rb - 1, pe);
+                            var rs: i64 = 0; var rl: i64 = 0; var is_vd: i64 = 1;
+                            if k + 1 < rb - 1 && load_u8(src + k) == '-' && load_u8(src + k + 1) == '>' {
+                                rs = skip_ws_cmt(src, rb - 1, k + 2);
+                                var re: i64 = rs;
+                                while re < rb - 1 && load_u8(src + re) != ';' { re += 1; }
+                                while re > rs && is_ws(load_u8(src + re - 1)) { re -= 1; }
+                                rl = re - rs;
+                                if rl > 0 && !raw_eq(src + rs, rl, "void".ptr as i64, 4) { is_vd = 0; }
+                                k = re;
+                            }
+                            while k < rb - 1 && load_u8(src + k) != ';' { k += 1; }
+                            if k < rb - 1 { k += 1; }
+                            if g_if_n < 128 {
+                                s_set(g_if_ip, g_if_n, ip); s_set(g_if_il, g_if_n, il);
+                                s_set(g_if_mp, g_if_n, src + ms); s_set(g_if_ml, g_if_n, ml);
+                                s_set(g_if_pp, g_if_n, src + ps2); s_set(g_if_pl, g_if_n, pl2);
+                                s_set(g_if_rp, g_if_n, src + rs); s_set(g_if_rl, g_if_n, rl);
+                                s_set(g_if_ac, g_if_n, argc); s_set(g_if_vd, g_if_n, is_vd);
+                                g_if_n += 1;
+                            }
+                        } else { k += 1; }
+                    }
+
+                    // Emit fat-pointer class for the interface
+                    if is_exp == 1 { body_sb.append("export "); }
+                    body_sb.append("class "); body_sb.append_raw(ip, il);
+                    body_sb.append(" {\n    data: i64,\n");
+                    var mi: i64 = start_m;
+                    while mi < g_if_n {
+                        body_sb.append("    fn_"); body_sb.append_raw(s_get(g_if_mp, mi), s_get(g_if_ml, mi));
+                        body_sb.append(": i64,\n");
+                        mi += 1;
+                    }
+                    mi = start_m;
+                    while mi < g_if_n {
+                        let mp: i64 = s_get(g_if_mp, mi); let ml: i64 = s_get(g_if_ml, mi);
+                        let pp: i64 = s_get(g_if_pp, mi); let pl: i64 = s_get(g_if_pl, mi);
+                        let rp: i64 = s_get(g_if_rp, mi); let rl: i64 = s_get(g_if_rl, mi);
+                        let ac: i64 = s_get(g_if_ac, mi); let vd: i64 = s_get(g_if_vd, mi);
+                        body_sb.append("    fn "); body_sb.append_raw(mp, ml); body_sb.append("(self");
+                        if pl > 0 { body_sb.append(", "); body_sb.append_raw(pp, pl); }
+                        body_sb.append(") -> ");
+                        if rl > 0 { body_sb.append_raw(rp, rl); } else { body_sb.append("void"); }
+                        body_sb.append(" {\n        ");
+                        if vd == 0 { body_sb.append("return "); }
+                        if ac == 0 { body_sb.append("__mir_ifc1(self.fn_"); }
+                        else if ac == 1 { body_sb.append("__mir_ifc2(self.fn_"); }
+                        else { body_sb.append("__mir_ifc3(self.fn_"); }
+                        body_sb.append_raw(mp, ml); body_sb.append(", self.data");
+                        if pl > 0 {
+                            let plist: TypeList = split_type_list(pp, pl);
+                            var pi: i64 = 0;
+                            while pi < plist.count {
+                                var psp: i64 = plist.p0; var psl: i64 = plist.l0;
+                                if pi == 1 { psp = plist.p1; psl = plist.l1; }
+                                var cn: i64 = 0;
+                                while cn < psl && load_u8(psp + cn) != ':' { cn += 1; }
+                                while cn > 0 && is_ws(load_u8(psp + cn - 1)) { cn -= 1; }
+                                body_sb.append(", "); body_sb.append_raw(psp, cn);
+                                pi += 1;
+                            }
+                        }
+                        body_sb.append(");\n    }\n");
+                        mi += 1;
+                    }
+                    body_sb.append("}\n");
+                    i = rb;
+                    continue;
+                }
+            }
+
+            // 2. `[export] class Foo implements Iface { ... }`
+            if raw_eq(src + cur, we - cur, "class".ptr as i64, 5) && g_if_n > 0 {
+                let ns: i64 = skip_ws_cmt(src, len, we);
+                var ne: i64 = ns;
+                while ne < len && is_id_char(load_u8(src + ne)) { ne += 1; }
+                let after_n: i64 = skip_ws_cmt(src, len, ne);
+                if after_n + 10 < len && raw_eq(src + after_n, 10, "implements".ptr as i64, 10) && !is_id_char(load_u8(src + after_n + 10)) {
+                    let ifs: i64 = skip_ws_cmt(src, len, after_n + 10);
+                    var ife: i64 = ifs;
+                    while ife < len && is_id_char(load_u8(src + ife)) { ife += 1; }
+                    let lb: i64 = skip_ws_cmt(src, len, ife);
+                    if lb < len && load_u8(src + lb) == '{' {
+                        let rb: i64 = skip_balanced(src, len, lb, '{', '}');
+                        let cp: i64 = src + ns; let cl: i64 = ne - ns;
+                        let ip: i64 = src + ifs; let il: i64 = ife - ifs;
+
+                        // Emit trampolines for each method of `Iface`
+                        var mi: i64 = 0;
+                        while mi < g_if_n {
+                            if raw_eq(s_get(g_if_ip, mi), s_get(g_if_il, mi), ip, il) {
+                                let mp: i64 = s_get(g_if_mp, mi); let ml: i64 = s_get(g_if_ml, mi);
+                                let pp: i64 = s_get(g_if_pp, mi); let pl: i64 = s_get(g_if_pl, mi);
+                                let rp: i64 = s_get(g_if_rp, mi); let rl: i64 = s_get(g_if_rl, mi);
+                                let vd: i64 = s_get(g_if_vd, mi);
+                                tramp_sb.append("fn __mir_if_"); tramp_sb.append_raw(cp, cl);
+                                tramp_sb.append("_"); tramp_sb.append_raw(mp, ml);
+                                tramp_sb.append("(mut __obj: "); tramp_sb.append_raw(cp, cl);
+                                if pl > 0 { tramp_sb.append(", "); tramp_sb.append_raw(pp, pl); }
+                                tramp_sb.append(") -> ");
+                                if rl > 0 { tramp_sb.append_raw(rp, rl); } else { tramp_sb.append("void"); }
+                                tramp_sb.append(" { ");
+                                if vd == 0 { tramp_sb.append("return "); }
+                                tramp_sb.append("__obj."); tramp_sb.append_raw(mp, ml); tramp_sb.append("(");
+                                if pl > 0 {
+                                    let plist: TypeList = split_type_list(pp, pl);
+                                    var pi: i64 = 0;
+                                    while pi < plist.count {
+                                        if pi > 0 { tramp_sb.append(", "); }
+                                        var psp: i64 = plist.p0; var psl: i64 = plist.l0;
+                                        if pi == 1 { psp = plist.p1; psl = plist.l1; }
+                                        var cn: i64 = 0;
+                                        while cn < psl && load_u8(psp + cn) != ':' { cn += 1; }
+                                        while cn > 0 && is_ws(load_u8(psp + cn - 1)) { cn -= 1; }
+                                        tramp_sb.append_raw(psp, cn);
+                                        pi += 1;
+                                    }
+                                }
+                                tramp_sb.append("); }\n");
+                            }
+                            mi += 1;
+                        }
+
+                        // Emit class without `implements Iface`, plus injected `as_<Iface>(self)` method
+                        if is_exp == 1 { body_sb.append("export "); }
+                        body_sb.append("class "); body_sb.append_raw(cp, cl);
+                        body_sb.append_raw(src + lb, rb - lb - 1);
+                        body_sb.append("\n    fn as_"); body_sb.append_raw(ip, il);
+                        body_sb.append("(self) -> "); body_sb.append_raw(ip, il);
+                        body_sb.append(" { return "); body_sb.append_raw(ip, il);
+                        body_sb.append(" { data: self as i64");
+                        mi = 0;
+                        while mi < g_if_n {
+                            if raw_eq(s_get(g_if_ip, mi), s_get(g_if_il, mi), ip, il) {
+                                body_sb.append(", fn_"); body_sb.append_raw(s_get(g_if_mp, mi), s_get(g_if_ml, mi));
+                                body_sb.append(": __mir_if_"); body_sb.append_raw(cp, cl);
+                                body_sb.append("_"); body_sb.append_raw(s_get(g_if_mp, mi), s_get(g_if_ml, mi));
+                            }
+                            mi += 1;
+                        }
+                        body_sb.append(" }; }\n}\n");
+                        i = rb;
+                        continue;
+                    }
+                }
+            }
+
+            var w2: i64 = ds;
+            while w2 < len && is_id_char(load_u8(src + w2)) { w2 += 1; }
+            body_sb.append_raw(src + ds, w2 - ds);
+            i = w2;
+            continue;
+        }
+        body_sb.append_byte(c);
+        i += 1;
+    }
+
+    if used_if == 0 {
+        tramp_sb.destroy();
+        return body_sb;
+    }
+
+    var out_sb: StringBuilder = StringBuilder.create();
+    let bp: i64 = body_sb.buf;
+    let bl: i64 = body_sb.len;
+    var imp_end: i64 = 0;
+    var k: i64 = 0;
+    while k < bl {
+        k = skip_ws_cmt(bp, bl, k);
+        if k + 6 < bl && raw_eq(bp + k, 6, "import".ptr as i64, 6) && !is_id_char(load_u8(bp + k + 6)) {
+            while k < bl && load_u8(bp + k) != ';' { k += 1; }
+            if k < bl { k += 1; }
+            imp_end = k;
+        } else { break; }
+    }
+    out_sb.append_raw(bp, imp_end);
+    out_sb.append("\nimport { call_i64_1 as __mir_ifc1, call_i64_2 as __mir_ifc2, call_i64_3 as __mir_ifc3 } from \"std/cpu\";\n");
+    out_sb.append_raw(bp + imp_end, bl - imp_end);
+    out_sb.append("\n");
+    out_sb.append_raw(tramp_sb.buf, tramp_sb.len);
+    body_sb.destroy();
+    tramp_sb.destroy();
+    return out_sb;
+}
+
 export fn lower_source(src: i64, len: i64) -> StringBuilder {
     s_init();
-    var step1: StringBuilder = lower_generics(src, len);
-    var step2: StringBuilder = lower_closures(step1.buf, step1.len);
-    step1.destroy();
-    var step3: StringBuilder = lower_templates(step2.buf, step2.len);
-    step2.destroy();
-    var step4: StringBuilder = lower_try_op(step3.buf, step3.len);
-    step3.destroy();
-    return step4;
+    var s0: StringBuilder = lower_type_aliases(src, len);
+    var s1: StringBuilder = lower_generics(s0.buf, s0.len);
+    s0.destroy();
+    var s2: StringBuilder = lower_tagged_enums_and_match(s1.buf, s1.len);
+    s1.destroy();
+    var s3: StringBuilder = lower_interfaces(s2.buf, s2.len);
+    s2.destroy();
+    var s4: StringBuilder = lower_closures(s3.buf, s3.len);
+    s3.destroy();
+    var s5: StringBuilder = lower_templates(s4.buf, s4.len);
+    s4.destroy();
+    var s6: StringBuilder = lower_try_op(s5.buf, s5.len);
+    s5.destroy();
+    return s6;
 }

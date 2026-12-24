@@ -92,6 +92,10 @@ export const TK_AMPEQ: i64 = 87;
 export const TK_PIPEEQ: i64 = 88;
 export const TK_CARETEQ: i64 = 89;
 export const TK_FATARROW: i64 = 90;
+export const TK_QUESTION: i64 = 91;
+export const TK_TILDE: i64 = 92;
+export const TK_SHLEQ: i64 = 93;
+export const TK_SHREQ: i64 = 94;
 
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -381,6 +385,12 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         if c == '|' && next_c == '=' {
             toks.push(TK_PIPEEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
+        if c == '<' && next_c == '<' && i + 2 < slen && load_u8(src + i + 2) == '=' {
+            toks.push(TK_SHLEQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
+        }
+        if c == '>' && next_c == '>' && i + 2 < slen && load_u8(src + i + 2) == '=' {
+            toks.push(TK_SHREQ); toks.push(src + i); toks.push(3); toks.push(0); toks.push(line); i = i + 3; continue;
+        }
         if c == '^' && next_c == '=' {
             toks.push(TK_CARETEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
@@ -409,6 +419,8 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         else if c == '=' { sk = TK_EQ; }
         else if c == '<' { sk = TK_LT; }
         else if c == '>' { sk = TK_GT; }
+        else if c == '?' { sk = TK_QUESTION; }
+        else if c == '~' { sk = TK_TILDE; }
 
         if sk < 0 {
             rt.panic("Lexer: unexpected character");

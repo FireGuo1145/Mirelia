@@ -1,0 +1,164 @@
+// examples/tier2_syntax_demo.mirs
+// 第二梯队语法验证：
+//   5. 类型别名（type UserId = i64; type UnaryOp = fn(i64) -> i64;）
+//   6. 三元表达式（cond ? a : b，含整数/嵌套/字符串切片 + 按位取反 ~）
+//   7. 接口与动态分发（interface + class ... implements ...）
+//   8. 带负载枚举（Tagged Union + 泛型 enum Option<T>）与 match 模式匹配
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Str } from "std/str";
+
+type UserId = i64;
+type StrSlice = []u8;
+type UnaryOp = fn(i64) -> i64;
+
+interface Transformer {
+    fn apply(self, x: i64) -> i64;
+}
+
+class Adder implements Transformer {
+    delta: i64,
+    fn apply(self, x: i64) -> i64 {
+        return x + self.delta;
+    }
+}
+
+class Multiplier implements Transformer {
+    factor: i64,
+    fn apply(self, x: i64) -> i64 {
+        return x * self.factor;
+    }
+}
+
+enum Shape {
+    Circle(i64),
+    Rect(i64, i64),
+    Empty
+}
+
+enum Option<T> {
+    Some(T),
+    None
+}
+
+fn run_op(f: UnaryOp, v: UserId) -> UserId {
+    return f(v);
+}
+
+fn run_transformer(t: Transformer, v: i64) -> i64 {
+    return t.apply(v);
+}
+
+fn shape_area(s: Shape) -> i64 {
+    var area = 0;
+    match s {
+        Shape.Circle(r) => {
+            area = 3 * r * r;
+        },
+        Shape.Rect(w, h) => {
+            area = w * h;
+        },
+        Shape.Empty => {
+            area = 0;
+        }
+    }
+    return area;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed = 0;
+
+    // 1. Type aliases (scalar, slice, closure fn type)
+    let uid: UserId = 20;
+    let label: StrSlice = "Mirelia";
+    let res_op = run_op((n: i64) => n * 2 + 2, uid);
+    if res_op == 42 && Str.eq(label, "Mirelia") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] type aliases");
+        return 1;
+    }
+
+    // 2. Ternary expressions (nested i64 + []u8 slice + bitwise ~)
+    let v1 = 15;
+    let tier = v1 > 20 ? 3 : v1 > 10 ? 2 : 1;
+    let tag = tier == 2 ? "mid" : "other";
+    let inv = ~0;
+    if tier == 2 && Str.eq(tag, "mid") && inv == -1 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] ternary & bitwise ~");
+        return 1;
+    }
+
+    // 3. Interface dynamic dispatch
+    let add10 = Adder { delta: 10 };
+    let mul3 = Multiplier { factor: 3 };
+    let t_add = add10.as_Transformer();
+    let t_mul = mul3.as_Transformer();
+    let r_add = run_transformer(t_add, 7);
+    let r_mul = run_transformer(t_mul, 7);
+    if r_add == 17 && r_mul == 21 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] interface dynamic dispatch");
+        return 1;
+    }
+
+    // 4. Tagged Union enum Shape + match destructuring
+    let sh1 = Shape.Circle(4);
+    let sh2 = Shape.Rect(6, 7);
+    let sh3 = Shape.Empty();
+    let a1 = shape_area(sh1);
+    let a2 = shape_area(sh2);
+    let a3 = shape_area(sh3);
+    if a1 == 48 && a2 == 42 && a3 == 0 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] tagged union Shape");
+        return 1;
+    }
+
+    // 5. Generic tagged union Option<i64> + match
+    let opt1 = Option<i64>.Some(99);
+    let opt2 = Option<i64>.None();
+    var got1 = 0;
+    var got2 = -1;
+    match opt1 {
+        Option<i64>.Some(val) => { got1 = val; },
+        _ => { got1 = -1; }
+    }
+    match opt2 {
+        Option<i64>.Some(val) => { got2 = val; },
+        Option<i64>.None => { got2 = 0; }
+    }
+    if got1 == 99 && got2 == 0 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] generic Option<i64>");
+        return 1;
+    }
+
+    // 6. Generic tagged union Option<[]u8> + match slice payload
+    let opt_s = Option<[]u8>.Some("hello-enum");
+    var matched_str = 0;
+    match opt_s {
+        Option<[]u8>.Some(txt) => {
+            if Str.eq(txt, "hello-enum") { matched_str = 1; }
+        },
+        _ => { matched_str = 0; }
+    }
+    if matched_str == 1 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] generic Option<[]u8>");
+        return 1;
+    }
+
+    out.writeln(`=== Tier 2 Syntax Demo: ${passed}/6 PASSED ===`);
+    if passed == 6 { return 0; }
+    return 1;
+}

@@ -1448,6 +1448,25 @@ fn infer_skip_parens() -> void {
 
 fn infer_expr_tid(mod_id: i64) -> i64 {
     let saved_pos: i64 = g_pos;
+    // Check if this is a ternary expression `cond ? then_expr : else_expr`
+    var scan: i64 = g_pos;
+    var pd: i64 = 0;
+    while scan < g_tok_count {
+        let sk: i64 = arr_get(g_tok_data, scan * 5);
+        if sk == tk.TK_SEMI || sk == tk.TK_RBRACE || sk == tk.TK_EOF { break; }
+        if sk == tk.TK_LPAREN || sk == tk.TK_LBRACKET { pd = pd + 1; }
+        else if sk == tk.TK_RPAREN || sk == tk.TK_RBRACKET {
+            if pd == 0 { break; }
+            pd = pd - 1;
+        } else if sk == tk.TK_COMMA && pd == 0 { break; }
+        else if sk == tk.TK_QUESTION && pd == 0 {
+            g_pos = scan + 1;
+            let t_res: i64 = infer_expr_tid(mod_id);
+            g_pos = saved_pos;
+            return t_res;
+        }
+        scan = scan + 1;
+    }
     var res: i64 = 0;
 
     if cur_k() == tk.TK_STRING {
@@ -1965,7 +1984,22 @@ fn gen_struct_init_body_x8(tid: i64) -> void {
 }
 
 // Expression precedence hierarchy
-fn gen_expr() -> void { gen_or(); }
+fn gen_expr() -> void { gen_ternary(); }
+
+fn gen_ternary() -> void {
+    gen_or();
+    if accept(tk.TK_QUESTION) {
+        let else_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        emit_s("    cbz x0, "); emit_lbl(else_l); emit_nl();
+        gen_ternary();
+        emit_s("    b "); emit_lbl(end_l); emit_nl();
+        emit_lbl(else_l); emit_line(":");
+        expect(tk.TK_COLON);
+        gen_ternary();
+        emit_lbl(end_l); emit_line(":");
+    }
+}
 
 fn gen_or() -> void {
     gen_and();
@@ -2090,6 +2124,12 @@ fn gen_unary() -> void {
     if accept(tk.TK_MINUS) {
         gen_unary();
         emit_line("    neg x0, x0");
+        return;
+    }
+    if accept(tk.TK_TILDE) {
+        gen_unary();
+        emit_line("    neg x0, x0");
+        emit_line("    sub x0, x0, #1");
         return;
     }
     if accept(tk.TK_BANG) {
@@ -3600,7 +3640,54 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
     ll_emit_copy_bytes(dst_kind, dst_id, 0, sp, sz);
 }
 
-fn ll_gen_expr() -> i64 { return ll_gen_or(); }
+fn ll_gen_expr() -> i64 { return ll_gen_ternary(); }
+
+fn ll_gen_ternary() -> i64 {
+    let cond: i64 = ll_gen_or();
+    if accept(tk.TK_QUESTION) {
+        let is_sl: bool = infer_expr_tid(g_cur_mod) == 1;
+        let slot: i64 = ll_new_tmp();
+        let c1: i64 = ll_new_tmp();
+        let then_l: i64 = new_lbl();
+        let else_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        if is_sl {
+            emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca { i64, i64 }, align 8");
+        } else {
+            emit_s("  "); ll_emit_tmp(slot); emit_line(" = alloca i64, align 8");
+        }
+        emit_s("  "); ll_emit_tmp(c1); emit_s(" = icmp ne i64 "); ll_emit_tmp(cond); emit_line(", 0");
+        emit_s("  br i1 "); ll_emit_tmp(c1); emit_s(", label %"); emit_lbl(then_l); emit_s(", label %"); emit_lbl(else_l); emit_nl();
+        emit_lbl(then_l); emit_line(":");
+        let tv: i64 = ll_gen_ternary();
+        if is_sl {
+            emit_s("  store { i64, i64 } "); ll_emit_tmp(tv); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+        } else {
+            emit_s("  store i64 "); ll_emit_tmp(tv); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+        }
+        emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+        emit_lbl(else_l); emit_line(":");
+        expect(tk.TK_COLON);
+        let ev: i64 = ll_gen_ternary();
+        if is_sl {
+            emit_s("  store { i64, i64 } "); ll_emit_tmp(ev); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+        } else {
+            emit_s("  store i64 "); ll_emit_tmp(ev); emit_s(", ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+        }
+        emit_s("  br label %"); emit_lbl(end_l); emit_nl();
+        emit_lbl(end_l); emit_line(":");
+        let r: i64 = ll_new_tmp();
+        if is_sl {
+            emit_s("  "); ll_emit_tmp(r); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+            g_ll_last_slice = 1;
+        } else {
+            emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(slot); emit_line(", align 8");
+            g_ll_last_slice = 0;
+        }
+        return r;
+    }
+    return cond;
+}
 
 fn ll_gen_or() -> i64 {
     var lhs: i64 = ll_gen_and();
@@ -3764,6 +3851,13 @@ fn ll_gen_unary() -> i64 {
         let v: i64 = ll_gen_unary();
         let r: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(r); emit_s(" = sub i64 0, "); ll_emit_tmp(v); emit_nl();
+        g_ll_last_slice = 0;
+        return r;
+    }
+    if accept(tk.TK_TILDE) {
+        let v: i64 = ll_gen_unary();
+        let r: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(r); emit_s(" = xor i64 "); ll_emit_tmp(v); emit_line(", -1");
         g_ll_last_slice = 0;
         return r;
     }
@@ -5059,7 +5153,23 @@ fn x64_gen_agg_into_r10(expected_tid: i64) -> void {
     x64_copy_mem("r10", "rcx", lsz);
 }
 
-fn x64_gen_expr() -> void { x64_gen_or(); }
+fn x64_gen_expr() -> void { x64_gen_ternary(); }
+
+fn x64_gen_ternary() -> void {
+    x64_gen_or();
+    if accept(tk.TK_QUESTION) {
+        let else_l: i64 = new_lbl();
+        let end_l: i64 = new_lbl();
+        emit_line("    test rax, rax");
+        emit_s("    je "); emit_lbl(else_l); emit_nl();
+        x64_gen_ternary();
+        emit_s("    jmp "); emit_lbl(end_l); emit_nl();
+        emit_lbl(else_l); emit_line(":");
+        expect(tk.TK_COLON);
+        x64_gen_ternary();
+        emit_lbl(end_l); emit_line(":");
+    }
+}
 
 fn x64_gen_or() -> void {
     x64_gen_and();
@@ -5182,6 +5292,7 @@ fn x64_gen_cast() -> void {
 
 fn x64_gen_unary() -> void {
     if accept(tk.TK_MINUS) { x64_gen_unary(); emit_line("    neg rax"); return; }
+    if accept(tk.TK_TILDE) { x64_gen_unary(); emit_line("    not rax"); return; }
     if accept(tk.TK_BANG) { x64_gen_unary(); emit_line("    test rax, rax"); emit_line("    sete al"); emit_line("    movzx rax, al"); return; }
     if accept(tk.TK_AMP) {
         let p: i64 = cur_ptr();
