@@ -18,3 +18,8 @@ EXPORTS
   GetCommandLineA
   GetEnvironmentVariableA
   Sleep
+  CreateDirectoryA
+  RemoveDirectoryA
+  MoveFileA
+  SetCurrentDirectoryA
+  GetCurrentDirectoryA

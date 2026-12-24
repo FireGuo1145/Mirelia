@@ -4,6 +4,7 @@
 import {
     GetStdHandle, ReadFile, WriteFile, CreateFileA, CloseHandle,
     GetFileSizeEx, GetFileAttributesA, DeleteFileA,
+    CreateDirectoryA, RemoveDirectoryA, MoveFileA, SetCurrentDirectoryA, GetCurrentDirectoryA,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE,
     GENERIC_READ, GENERIC_WRITE, FILE_SHARE_READ, OPEN_EXISTING, CREATE_ALWAYS,
     FILE_ATTRIBUTE_NORMAL, INVALID_HANDLE_VALUE, INVALID_FILE_ATTRIBUTES
@@ -61,4 +62,35 @@ export fn pal_remove(path_cstr: i64) -> i64 {
     let ok: i64 = DeleteFileA(path_cstr);
     if ok != 0 { return 0; }
     return -1;
+}
+
+export fn pal_mkdir(path_cstr: i64) -> i64 {
+    if CreateDirectoryA(path_cstr, 0) != 0 { return 0; }
+    return -1;
+}
+
+export fn pal_rmdir(path_cstr: i64) -> i64 {
+    if RemoveDirectoryA(path_cstr) != 0 { return 0; }
+    return -1;
+}
+
+export fn pal_rename(old_cstr: i64, new_cstr: i64) -> i64 {
+    if MoveFileA(old_cstr, new_cstr) != 0 { return 0; }
+    return -1;
+}
+
+export fn pal_chdir(path_cstr: i64) -> i64 {
+    if SetCurrentDirectoryA(path_cstr) != 0 { return 0; }
+    return -1;
+}
+
+export fn pal_getcwd(buf: i64, cap: i64) -> i64 {
+    let n: i64 = GetCurrentDirectoryA(cap, buf) & 0xFFFFFFFF;
+    if n > 0 && n < cap { return 0; }
+    return -1;
+}
+
+export fn pal_is_dir(path_cstr: i64) -> bool {
+    let attrs: i64 = GetFileAttributesA(path_cstr) & 0xFFFFFFFF;
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & 16) != 0;
 }

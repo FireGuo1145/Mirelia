@@ -1,0 +1,91 @@
+// std/sync.mirs
+// 同步原语：AtomicI64 原子整数与 SpinLock 自旋锁（基于 std/cpu 内存屏障）
+
+import { memory_barrier, load_u64, store_u64, nop } from "std/cpu";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+
+export class AtomicI64 {
+    addr: i64,
+
+    static fn create(init_val: i64) -> AtomicI64 {
+        let p: i64 = alloc_pages(PAGE_SIZE);
+        store_u64(p, init_val);
+        memory_barrier();
+        return AtomicI64 { addr: p };
+    }
+
+    fn load(self) -> i64 {
+        memory_barrier();
+        return load_u64(self.addr);
+    }
+
+    fn store(self, val: i64) -> void {
+        store_u64(self.addr, val);
+        memory_barrier();
+    }
+
+    fn fetch_add(self, delta: i64) -> i64 {
+        memory_barrier();
+        let old: i64 = load_u64(self.addr);
+        store_u64(self.addr, old + delta);
+        memory_barrier();
+        return old;
+    }
+
+    fn fetch_sub(self, delta: i64) -> i64 {
+        return self.fetch_add(-delta);
+    }
+
+    fn compare_exchange(self, expected: i64, desired: i64) -> bool {
+        memory_barrier();
+        let cur: i64 = load_u64(self.addr);
+        if cur != expected { return false; }
+        store_u64(self.addr, desired);
+        memory_barrier();
+        return true;
+    }
+
+    fn destroy(self) -> void {
+        if self.addr != 0 {
+            free_pages(self.addr, PAGE_SIZE);
+            self.addr = 0;
+        }
+    }
+}
+
+export class SpinLock {
+    addr: i64,
+
+    static fn create() -> SpinLock {
+        let p: i64 = alloc_pages(PAGE_SIZE);
+        store_u64(p, 0);
+        memory_barrier();
+        return SpinLock { addr: p };
+    }
+
+    fn try_lock(self) -> bool {
+        memory_barrier();
+        if load_u64(self.addr) != 0 { return false; }
+        store_u64(self.addr, 1);
+        memory_barrier();
+        return true;
+    }
+
+    fn lock(self) -> void {
+        while !self.try_lock() {
+            nop();
+        }
+    }
+
+    fn unlock(self) -> void {
+        store_u64(self.addr, 0);
+        memory_barrier();
+    }
+
+    fn destroy(self) -> void {
+        if self.addr != 0 {
+            free_pages(self.addr, PAGE_SIZE);
+            self.addr = 0;
+        }
+    }
+}

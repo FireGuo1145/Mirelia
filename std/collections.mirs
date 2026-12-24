@@ -229,3 +229,293 @@ export class IntSet {
         }
     }
 }
+
+// =============================================================================
+// IntMap: i64 -> i64 开放寻址哈希表 (自动扩容 rehash + remove)
+// =============================================================================
+
+export class IntMap {
+    slots: i64, // 每槽 24 字节: state (0=空,1=占,2=墓碑), key, val
+    cap: i64,
+    count: i64,
+
+    static fn create(init_cap: i64) -> IntMap {
+        var c: i64 = 16;
+        while c < init_cap { c = c * 2; }
+        let mem: i64 = alloc_pages(c * 24);
+        memset(mem, 0, c * 24);
+        return IntMap { slots: mem, cap: c, count: 0 };
+    }
+
+    fn hash_idx(self, key: i64) -> i64 {
+        var h: i64 = key * 11400714819323198485;
+        h = h ^ (h >> 32);
+        if h < 0 { h = -h; }
+        return h % self.cap;
+    }
+
+    fn rehash(self) -> void {
+        let old_slots: i64 = self.slots;
+        let old_cap: i64 = self.cap;
+        let new_cap: i64 = old_cap * 2;
+        let new_slots: i64 = alloc_pages(new_cap * 24);
+        memset(new_slots, 0, new_cap * 24);
+        self.slots = new_slots;
+        self.cap = new_cap;
+        self.count = 0;
+        var i: i64 = 0;
+        while i < old_cap {
+            if load_u64(old_slots + i * 24) == 1 {
+                self.set(load_u64(old_slots + i * 24 + 8), load_u64(old_slots + i * 24 + 16));
+            }
+            i += 1;
+        }
+        free_pages(old_slots, old_cap * 24);
+    }
+
+    fn set(self, key: i64, val: i64) -> void {
+        if (self.count + 1) * 10 >= self.cap * 7 { self.rehash(); }
+        var idx: i64 = self.hash_idx(key);
+        var first_tomb: i64 = -1;
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 24);
+            if st == 0 {
+                let dst: i64 = first_tomb >= 0 ? first_tomb : idx;
+                store_u64(self.slots + dst * 24, 1);
+                store_u64(self.slots + dst * 24 + 8, key);
+                store_u64(self.slots + dst * 24 + 16, val);
+                self.count += 1;
+                return;
+            }
+            if st == 1 && load_u64(self.slots + idx * 24 + 8) == key {
+                store_u64(self.slots + idx * 24 + 16, val);
+                return;
+            }
+            if st == 2 && first_tomb < 0 { first_tomb = idx; }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+    }
+
+    fn get(self, key: i64) -> (i64, bool) {
+        var idx: i64 = self.hash_idx(key);
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 24);
+            if st == 0 { return (0, false); }
+            if st == 1 && load_u64(self.slots + idx * 24 + 8) == key {
+                return (load_u64(self.slots + idx * 24 + 16), true);
+            }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+        return (0, false);
+    }
+
+    fn has(self, key: i64) -> bool {
+        let (_, ok): (i64, bool) = self.get(key);
+        return ok;
+    }
+
+    fn remove(self, key: i64) -> bool {
+        var idx: i64 = self.hash_idx(key);
+        var step: i64 = 0;
+        while step < self.cap {
+            let st: i64 = load_u64(self.slots + idx * 24);
+            if st == 0 { return false; }
+            if st == 1 && load_u64(self.slots + idx * 24 + 8) == key {
+                store_u64(self.slots + idx * 24, 2);
+                self.count -= 1;
+                return true;
+            }
+            idx = (idx + 1) % self.cap;
+            step += 1;
+        }
+        return false;
+    }
+
+    fn len(self) -> i64 { return self.count; }
+    fn destroy(self) -> void {
+        if self.slots != 0 {
+            free_pages(self.slots, self.cap * 24);
+            self.slots = 0; self.cap = 0; self.count = 0;
+        }
+    }
+}
+
+// =============================================================================
+// BinaryHeap: 小顶堆优先队列 (i64)
+// =============================================================================
+
+export class BinaryHeap {
+    data: i64,
+    len: i64,
+    cap: i64,
+
+    static fn create(init_cap: i64) -> BinaryHeap {
+        var c: i64 = init_cap;
+        if c < 16 { c = 16; }
+        return BinaryHeap { data: alloc_pages(c * 8), len: 0, cap: c };
+    }
+
+    fn push(self, val: i64) -> void {
+        if self.len >= self.cap {
+            let ncap: i64 = self.cap * 2;
+            let nd: i64 = alloc_pages(ncap * 8);
+            memcpy(nd, self.data, self.len * 8);
+            free_pages(self.data, self.cap * 8);
+            self.data = nd;
+            self.cap = ncap;
+        }
+        var i: i64 = self.len;
+        self.len += 1;
+        store_u64(self.data + i * 8, val);
+        while i > 0 {
+            let p: i64 = (i - 1) / 2;
+            let pv: i64 = load_u64(self.data + p * 8);
+            let cv: i64 = load_u64(self.data + i * 8);
+            if cv >= pv { break; }
+            store_u64(self.data + p * 8, cv);
+            store_u64(self.data + i * 8, pv);
+            i = p;
+        }
+    }
+
+    fn peek(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        return load_u64(self.data);
+    }
+
+    fn pop(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        let top: i64 = load_u64(self.data);
+        self.len -= 1;
+        if self.len > 0 {
+            store_u64(self.data, load_u64(self.data + self.len * 8));
+            var i: i64 = 0;
+            while true {
+                let l: i64 = i * 2 + 1;
+                let r: i64 = i * 2 + 2;
+                var sm: i64 = i;
+                if l < self.len && load_u64(self.data + l * 8) < load_u64(self.data + sm * 8) { sm = l; }
+                if r < self.len && load_u64(self.data + r * 8) < load_u64(self.data + sm * 8) { sm = r; }
+                if sm == i { break; }
+                let tmp: i64 = load_u64(self.data + i * 8);
+                store_u64(self.data + i * 8, load_u64(self.data + sm * 8));
+                store_u64(self.data + sm * 8, tmp);
+                i = sm;
+            }
+        }
+        return top;
+    }
+
+    fn is_empty(self) -> bool { return self.len == 0; }
+    fn destroy(self) -> void {
+        if self.data != 0 {
+            free_pages(self.data, self.cap * 8);
+            self.data = 0; self.len = 0; self.cap = 0;
+        }
+    }
+}
+
+// =============================================================================
+// RingBuf: 定长环形缓冲区 (i64)
+// =============================================================================
+
+export class RingBuf {
+    data: i64,
+    cap: i64,
+    head: i64,
+    count: i64,
+
+    static fn create(cap: i64) -> RingBuf {
+        var c: i64 = cap;
+        if c < 4 { c = 4; }
+        return RingBuf { data: alloc_pages(c * 8), cap: c, head: 0, count: 0 };
+    }
+
+    fn push(self, val: i64) -> bool {
+        if self.count >= self.cap { return false; }
+        let tail: i64 = (self.head + self.count) % self.cap;
+        store_u64(self.data + tail * 8, val);
+        self.count += 1;
+        return true;
+    }
+
+    fn pop(self) -> (i64, bool) {
+        if self.count <= 0 { return (0, false); }
+        let v: i64 = load_u64(self.data + self.head * 8);
+        self.head = (self.head + 1) % self.cap;
+        self.count -= 1;
+        return (v, true);
+    }
+
+    fn len(self) -> i64 { return self.count; }
+    fn is_empty(self) -> bool { return self.count == 0; }
+    fn is_full(self) -> bool { return self.count >= self.cap; }
+    fn destroy(self) -> void {
+        if self.data != 0 {
+            free_pages(self.data, self.cap * 8);
+            self.data = 0; self.cap = 0; self.head = 0; self.count = 0;
+        }
+    }
+}
+
+// =============================================================================
+// BitSet: 位图集合 (每 64 位压缩存储于 1 个 i64，内存省 8 倍)
+// =============================================================================
+
+export class BitSet {
+    words: i64,
+    nwords: i64,
+    nbits: i64,
+
+    static fn create(nbits: i64) -> BitSet {
+        let nw: i64 = (nbits + 63) / 64;
+        let mem: i64 = alloc_pages(nw * 8);
+        memset(mem, 0, nw * 8);
+        return BitSet { words: mem, nwords: nw, nbits: nbits };
+    }
+
+    fn set(self, idx: i64) -> void {
+        if idx < 0 || idx >= self.nbits { return; }
+        let wi: i64 = idx >> 6;
+        let mask: i64 = 1 << (idx & 63);
+        store_u64(self.words + wi * 8, load_u64(self.words + wi * 8) | mask);
+    }
+
+    fn clear_bit(self, idx: i64) -> void {
+        if idx < 0 || idx >= self.nbits { return; }
+        let wi: i64 = idx >> 6;
+        let mask: i64 = 1 << (idx & 63);
+        store_u64(self.words + wi * 8, load_u64(self.words + wi * 8) & (~mask));
+    }
+
+    fn get(self, idx: i64) -> bool {
+        if idx < 0 || idx >= self.nbits { return false; }
+        let wi: i64 = idx >> 6;
+        return ((load_u64(self.words + wi * 8) >> (idx & 63)) & 1) != 0;
+    }
+
+    fn count_ones(self) -> i64 {
+        var total: i64 = 0;
+        var i: i64 = 0;
+        while i < self.nwords {
+            var w: i64 = load_u64(self.words + i * 8);
+            while w != 0 {
+                w = w & (w - 1);
+                total += 1;
+            }
+            i += 1;
+        }
+        return total;
+    }
+
+    fn destroy(self) -> void {
+        if self.words != 0 {
+            free_pages(self.words, self.nwords * 8);
+            self.words = 0; self.nwords = 0; self.nbits = 0;
+        }
+    }
+}

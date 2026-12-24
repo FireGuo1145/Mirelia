@@ -44,6 +44,11 @@ export extern "C" fn GetSystemTimeAsFileTime(lpFileTime: i64) -> void;
 export extern "C" fn WaitForSingleObject(hHandle: i64, dwMilliseconds: i64) -> i64;
 export extern "C" fn GetExitCodeProcess(hProcess: i64, lpExitCode: i64) -> i64;
 export extern "C" fn Sleep(dwMilliseconds: i64) -> void;
+export extern "C" fn CreateDirectoryA(lpPath: i64, lpSec: i64) -> i64;
+export extern "C" fn RemoveDirectoryA(lpPath: i64) -> i64;
+export extern "C" fn MoveFileA(lpExisting: i64, lpNew: i64) -> i64;
+export extern "C" fn SetCurrentDirectoryA(lpPath: i64) -> i64;
+export extern "C" fn GetCurrentDirectoryA(nLen: i64, lpBuf: i64) -> i64;
 export extern "C" fn GetCommandLineA() -> i64;
 export extern "C" fn GetEnvironmentVariableA(lpName: i64, lpBuffer: i64, nSize: i64) -> i64;
 export extern "C" fn CreateProcessA(

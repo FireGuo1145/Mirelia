@@ -1,7 +1,7 @@
 // targets/x86_64-windows/pal_time.mirs
 // Windows 时间平台原语 (GetSystemTimeAsFileTime -> Unix epoch 微秒)
 
-import { GetSystemTimeAsFileTime } from "./sys";
+import { GetSystemTimeAsFileTime, Sleep } from "./sys";
 
 export fn pal_now_us() -> i64 {
     var ft: i64 = 0;
@@ -12,4 +12,9 @@ export fn pal_now_us() -> i64 {
 
 export fn pal_now_ms() -> i64 {
     return pal_now_us() / 1000;
+}
+
+export fn pal_sleep_ms(ms: i64) -> void {
+    if ms <= 0 { return; }
+    Sleep(ms);
 }

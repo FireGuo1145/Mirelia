@@ -9,7 +9,9 @@ import {
     pal_sock_read, pal_sock_write, pal_sock_sendto, pal_sock_recvfrom,
     pal_sock_shutdown_write, pal_sock_close
 } from "target/pal_net";
-import { Error } from "std/err";
+import { load_u8, store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { Error, ERR_INVALID } from "std/err";
 
 export struct IpAddrV4 {
     a: i64,
@@ -183,5 +185,114 @@ export class UdpSocket {
             return rc;
         }
         return 0;
+    }
+}
+
+// =============================================================================
+// Dns: 纯 Mirelia RFC 1035 UDP DNS A 记录解析器 (零 libc)
+// =============================================================================
+
+export class Dns {
+    static fn resolve_with(host: []u8, sa: i64, sb: i64, sc: i64, sd: i64) -> (IpAddrV4, Error) {
+        let zero: IpAddrV4 = IpAddrV4.new(0, 0, 0, 0);
+        let hlen: i64 = host.len as i64;
+        if hlen <= 0 || hlen > 250 {
+            return (zero, Error.new(ERR_INVALID, "Dns.resolve: invalid hostname"));
+        }
+        let (sock, serr): (UdpSocket, Error) = UdpSocket.open();
+        if serr.is_err() { return (zero, serr); }
+
+        let buf: i64 = alloc_pages(PAGE_SIZE);
+        memset(buf, 0, 512);
+        store_u8(buf + 0, 0x12); store_u8(buf + 1, 0x34);
+        store_u8(buf + 2, 0x01); store_u8(buf + 3, 0x00);
+        store_u8(buf + 4, 0x00); store_u8(buf + 5, 0x01);
+
+        var pos: i64 = 12;
+        var i: i64 = 0;
+        let hptr: i64 = host.ptr as i64;
+        while i < hlen {
+            let start: i64 = i;
+            while i < hlen && load_u8(hptr + i) != '.' { i += 1; }
+            let llen: i64 = i - start;
+            store_u8(buf + pos, llen);
+            pos += 1;
+            var k: i64 = 0;
+            while k < llen {
+                store_u8(buf + pos, load_u8(hptr + start + k));
+                pos += 1;
+                k += 1;
+            }
+            if i < hlen && load_u8(hptr + i) == '.' { i += 1; }
+        }
+        store_u8(buf + pos, 0); pos += 1;
+        store_u8(buf + pos, 0); store_u8(buf + pos + 1, 1); pos += 2;
+        store_u8(buf + pos, 0); store_u8(buf + pos + 1, 1); pos += 2;
+
+        let (_, werr): (i64, Error) = sock.send_to_raw(sa, sb, sc, sd, 53, buf, pos);
+        if werr.is_err() {
+            sock.close();
+            free_pages(buf, PAGE_SIZE);
+            return (zero, werr);
+        }
+
+        let rbuf: i64 = buf + 1024;
+        let (rn, rerr): (i64, Error) = sock.recv_from(rbuf, 1024);
+        sock.close();
+        if rerr.is_err() || rn < 12 {
+            free_pages(buf, PAGE_SIZE);
+            return (zero, Error.new(1, "Dns.resolve: recv failed"));
+        }
+
+        let ancount: i64 = (load_u8(rbuf + 6) << 8) | load_u8(rbuf + 7);
+        if ancount <= 0 {
+            free_pages(buf, PAGE_SIZE);
+            return (zero, Error.new(1, "Dns.resolve: no A record found"));
+        }
+
+        var p: i64 = 12;
+        while p < rn {
+            let l: i64 = load_u8(rbuf + p);
+            if l == 0 { p += 1; break; }
+            if (l & 0xC0) == 0xC0 { p += 2; break; }
+            p += 1 + l;
+        }
+        p += 4;
+
+        var a_idx: i64 = 0;
+        while a_idx < ancount && p + 12 <= rn {
+            let l2: i64 = load_u8(rbuf + p);
+            if (l2 & 0xC0) == 0xC0 { p += 2; }
+            else {
+                while p < rn {
+                    let ll: i64 = load_u8(rbuf + p);
+                    if ll == 0 { p += 1; break; }
+                    p += 1 + ll;
+                }
+            }
+            if p + 10 > rn { break; }
+            let rtype: i64 = (load_u8(rbuf + p) << 8) | load_u8(rbuf + p + 1);
+            let rdlen: i64 = (load_u8(rbuf + p + 8) << 8) | load_u8(rbuf + p + 9);
+            p += 10;
+            if rtype == 1 && rdlen == 4 && p + 4 <= rn {
+                let ip: IpAddrV4 = IpAddrV4.new(
+                    load_u8(rbuf + p),
+                    load_u8(rbuf + p + 1),
+                    load_u8(rbuf + p + 2),
+                    load_u8(rbuf + p + 3)
+                );
+                free_pages(buf, PAGE_SIZE);
+                return (ip, Error.ok());
+            }
+            p += rdlen;
+            a_idx += 1;
+        }
+
+        free_pages(buf, PAGE_SIZE);
+        return (zero, Error.new(1, "Dns.resolve: no IPv4 answer"));
+    }
+
+    static fn resolve(host: []u8) -> (IpAddrV4, Error) {
+        return Dns.resolve_with(host, 1, 1, 1, 1);
     }
 }

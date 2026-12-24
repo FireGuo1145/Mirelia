@@ -2,13 +2,18 @@
 // Linux AArch64 原生系统调用 (asm-generic/unistd.h, svc #0, syscall 号在 x8)
 
 export const AT_FDCWD: i64 = -100;
+export const AT_REMOVEDIR: i64 = 0x200;
 
+export const SYS_GETCWD: i64 = 17;
 export const SYS_EPOLL_CREATE1: i64 = 20;
 export const SYS_EPOLL_CTL: i64 = 21;
 export const SYS_EPOLL_PWAIT: i64 = 22;
 export const SYS_FCNTL: i64 = 25;
+export const SYS_MKDIRAT: i64 = 34;
 export const SYS_UNLINKAT: i64 = 35;
+export const SYS_RENAMEAT: i64 = 38;
 export const SYS_FACCESSAT: i64 = 48;
+export const SYS_CHDIR: i64 = 49;
 export const SYS_OPENAT: i64 = 56;
 export const SYS_CLOSE: i64 = 57;
 export const SYS_LSEEK: i64 = 62;
@@ -40,6 +45,7 @@ export const O_RDWR: i64 = 2;
 export const O_CREAT: i64 = 64;
 export const O_TRUNC: i64 = 512;
 export const O_APPEND: i64 = 1024;
+export const O_DIRECTORY: i64 = 0x4000;
 
 export const SEEK_SET: i64 = 0;
 export const SEEK_CUR: i64 = 1;
@@ -159,6 +165,12 @@ export fn fcntl(fd: i64, cmd: i64, arg: i64) -> i64 { return syscall3(SYS_FCNTL,
 export fn epoll_create1(flags: i64) -> i64 { return syscall1(SYS_EPOLL_CREATE1, flags); }
 export fn epoll_ctl(epfd: i64, op: i64, fd: i64, event_ptr: i64) -> i64 { return syscall4(SYS_EPOLL_CTL, epfd, op, fd, event_ptr); }
 export fn epoll_pwait(epfd: i64, events_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 { return syscall6(SYS_EPOLL_PWAIT, epfd, events_ptr, maxevents, timeout_ms, 0, 0); }
+export fn mkdir(path_cstr: i64, mode: i64) -> i64 { return syscall3(SYS_MKDIRAT, AT_FDCWD, path_cstr, mode); }
+export fn rmdir(path_cstr: i64) -> i64 { return syscall3(SYS_UNLINKAT, AT_FDCWD, path_cstr, AT_REMOVEDIR); }
+export fn rename(old_cstr: i64, new_cstr: i64) -> i64 { return syscall4(SYS_RENAMEAT, AT_FDCWD, old_cstr, AT_FDCWD, new_cstr); }
+export fn chdir(path_cstr: i64) -> i64 { return syscall1(SYS_CHDIR, path_cstr); }
+export fn getcwd(buf: i64, size: i64) -> i64 { return syscall2(SYS_GETCWD, buf, size); }
+export fn nanosleep(req: i64, rem: i64) -> i64 { return syscall2(SYS_NANOSLEEP, req, rem); }
 
 export fn exit(code: i64) -> never {
     asm volatile {

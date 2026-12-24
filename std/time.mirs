@@ -1,21 +1,15 @@
 // std/time.mirs
-// 跨平台时间戳与计时器标准库
-// 底层由当前目标的 target/pal_time 提供 (macOS/Linux: gettimeofday, Windows: GetSystemTimeAsFileTime)
+// 跨平台时间戳、阻塞休眠、计时器与 UTC 日期时间 (DateTime / ISO-8601)
+// 底层由当前目标的 target/pal_time 提供
 
-import { pal_now_us, pal_now_ms } from "target/pal_time";
+import { pal_now_us, pal_now_ms, pal_sleep_ms } from "target/pal_time";
+import { StringBuilder } from "std/str";
 
 export class Time {
-    static fn now_us() -> i64 {
-        return pal_now_us();
-    }
-
-    static fn now_ms() -> i64 {
-        return pal_now_ms();
-    }
-
-    static fn now_sec() -> i64 {
-        return pal_now_us() / 1000000;
-    }
+    static fn now_us() -> i64 { return pal_now_us(); }
+    static fn now_ms() -> i64 { return pal_now_ms(); }
+    static fn now_sec() -> i64 { return pal_now_us() / 1000000; }
+    static fn sleep_ms(ms: i64) -> void { pal_sleep_ms(ms); }
 }
 
 export struct Duration {
@@ -34,23 +28,69 @@ export struct Duration {
 export class Instant {
     start_us: i64,
 
-    static fn now() -> Instant {
-        return Instant { start_us: Time.now_us() };
+    static fn now() -> Instant { return Instant { start_us: Time.now_us() }; }
+    fn elapsed_us(self) -> i64 { return Time.now_us() - self.start_us; }
+    fn elapsed_ms(self) -> i64 { return (Time.now_us() - self.start_us) / 1000; }
+    fn elapsed(self) -> Duration { return Duration { us: Time.now_us() - self.start_us }; }
+    fn reset(self) -> void { self.start_us = Time.now_us(); }
+}
+
+// UTC 日期时间（Howard Hinnant civil-from-days 算法，精确处理闰年）
+export struct DateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+
+    static fn from_unix_sec(sec: i64) -> DateTime {
+        var days: i64 = sec / 86400;
+        var rem: i64 = sec % 86400;
+        if rem < 0 { rem += 86400; days -= 1; }
+        let hh: i64 = rem / 3600;
+        let mm: i64 = (rem % 3600) / 60;
+        let ss: i64 = rem % 60;
+
+        let z: i64 = days + 719468;
+        var era: i64 = 0;
+        if z >= 0 { era = z / 146097; } else { era = (z - 146096) / 146097; }
+        let doe: i64 = z - era * 146097;
+        let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y0: i64 = yoe + era * 400;
+        let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp: i64 = (5 * doy + 2) / 153;
+        let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+        var m: i64 = mp + 3;
+        if mp >= 10 { m = mp - 9; }
+        var y: i64 = y0;
+        if m <= 2 { y = y0 + 1; }
+        return DateTime { year: y, month: m, day: d, hour: hh, minute: mm, second: ss };
     }
 
-    fn elapsed_us(self) -> i64 {
-        return Time.now_us() - self.start_us;
+    static fn now_utc() -> DateTime {
+        return DateTime.from_unix_sec(Time.now_sec());
     }
 
-    fn elapsed_ms(self) -> i64 {
-        return (Time.now_us() - self.start_us) / 1000;
-    }
-
-    fn elapsed(self) -> Duration {
-        return Duration { us: Time.now_us() - self.start_us };
-    }
-
-    fn reset(self) -> void {
-        self.start_us = Time.now_us();
+    fn to_iso8601(self) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append_i64(self.year);
+        sb.append_byte('-');
+        if self.month < 10 { sb.append_byte('0'); }
+        sb.append_i64(self.month);
+        sb.append_byte('-');
+        if self.day < 10 { sb.append_byte('0'); }
+        sb.append_i64(self.day);
+        sb.append_byte('T');
+        if self.hour < 10 { sb.append_byte('0'); }
+        sb.append_i64(self.hour);
+        sb.append_byte(':');
+        if self.minute < 10 { sb.append_byte('0'); }
+        sb.append_i64(self.minute);
+        sb.append_byte(':');
+        if self.second < 10 { sb.append_byte('0'); }
+        sb.append_i64(self.second);
+        sb.append_byte('Z');
+        return sb;
     }
 }

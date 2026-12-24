@@ -4,8 +4,10 @@
 
 import {
     pal_open_read, pal_open_write, pal_file_size,
-    pal_read, pal_write, pal_close, pal_exists, pal_remove
+    pal_read, pal_write, pal_close, pal_exists, pal_remove,
+    pal_mkdir, pal_rmdir, pal_rename, pal_chdir, pal_getcwd, pal_is_dir
 } from "target/pal_fs";
+import { cstr_len } from "std/str";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
 import { StringBuilder, make_slice } from "std/str";
 import { Error, ERR_IO } from "std/err";
@@ -159,5 +161,68 @@ export class Fs {
         pal_close(fd);
         if sz < 0 { return (0, Error.from_errno(sz, "Fs.file_size seek failed")); }
         return (sz, Error.ok());
+    }
+
+    static fn mkdir(path: []u8) -> Error {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        let rc: i64 = pal_mkdir(sb.to_cstr());
+        if rc < 0 { return Error.from_errno(rc, "Fs.mkdir failed"); }
+        return Error.ok();
+    }
+
+    static fn rmdir(path: []u8) -> Error {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        let rc: i64 = pal_rmdir(sb.to_cstr());
+        if rc < 0 { return Error.from_errno(rc, "Fs.rmdir failed"); }
+        return Error.ok();
+    }
+
+    static fn rename(old_path: []u8, new_path: []u8) -> Error {
+        var sb1: StringBuilder = StringBuilder.create();
+        defer sb1.destroy();
+        sb1.append(old_path);
+        var sb2: StringBuilder = StringBuilder.create();
+        defer sb2.destroy();
+        sb2.append(new_path);
+        let rc: i64 = pal_rename(sb1.to_cstr(), sb2.to_cstr());
+        if rc < 0 { return Error.from_errno(rc, "Fs.rename failed"); }
+        return Error.ok();
+    }
+
+    static fn chdir(path: []u8) -> Error {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        let rc: i64 = pal_chdir(sb.to_cstr());
+        if rc < 0 { return Error.from_errno(rc, "Fs.chdir failed"); }
+        return Error.ok();
+    }
+
+    static fn cwd() -> (StringBuilder, Error) {
+        var out: StringBuilder = StringBuilder.create();
+        let buf: i64 = alloc_pages(PAGE_SIZE);
+        let rc: i64 = pal_getcwd(buf, PAGE_SIZE);
+        if rc < 0 {
+            free_pages(buf, PAGE_SIZE);
+            return (out, Error.from_errno(rc, "Fs.cwd failed"));
+        }
+        out.append_raw(buf, cstr_len(buf));
+        free_pages(buf, PAGE_SIZE);
+        return (out, Error.ok());
+    }
+
+    static fn is_dir(path: []u8) -> bool {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        return pal_is_dir(sb.to_cstr());
+    }
+
+    static fn is_file(path: []u8) -> bool {
+        return Fs.exists(path) && !Fs.is_dir(path);
     }
 }

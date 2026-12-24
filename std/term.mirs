@@ -1,0 +1,119 @@
+// std/term.mirs
+// 跨平台终端 UI 标准库：ANSI 颜色、Cargo 风格状态行、动态进度条与光标控制（支持 NO_COLOR）
+
+import { File } from "std/io";
+import { Env } from "std/env";
+import { StringBuilder } from "std/str";
+
+var g_term_no_color: i64 = -1;
+
+export class Term {
+    static fn use_color() -> bool {
+        if g_term_no_color < 0 {
+            if Env.get_cstr("NO_COLOR") != 0 { g_term_no_color = 1; }
+            else { g_term_no_color = 0; }
+        }
+        return g_term_no_color == 0;
+    }
+
+    static fn write_ansi(out: File, code: []u8) -> void {
+        if !Term.use_color() { return; }
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append_byte(27);
+        sb.append_byte('[');
+        sb.append(code);
+        sb.append_byte('m');
+        out.write_raw(sb.buf, sb.len);
+    }
+
+    static fn status(out: File, color: []u8, verb: []u8, msg: []u8) -> void {
+        var pad: i64 = 12 - (verb.len as i64);
+        while pad > 0 { out.write(" "); pad -= 1; }
+        Term.write_ansi(out, color);
+        out.write(verb);
+        Term.write_ansi(out, "0");
+        out.write(" ");
+        out.writeln(msg);
+    }
+
+    static fn ok(out: File, verb: []u8, msg: []u8) -> void {
+        Term.status(out, "1;32", verb, msg);
+    }
+
+    static fn info(out: File, verb: []u8, msg: []u8) -> void {
+        Term.status(out, "1;36", verb, msg);
+    }
+
+    static fn warn(err: File, msg: []u8) -> void {
+        Term.write_ansi(err, "1;33");
+        err.write("warning");
+        Term.write_ansi(err, "0");
+        err.write(": ");
+        err.writeln(msg);
+    }
+
+    static fn error(err: File, msg: []u8) -> void {
+        Term.write_ansi(err, "1;31");
+        err.write("error");
+        Term.write_ansi(err, "0");
+        err.write(": ");
+        err.writeln(msg);
+    }
+
+    static fn progress(out: File, cur: i64, total: i64, verb: []u8, detail: []u8) -> void {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append_byte(13);
+        var pad: i64 = 12 - (verb.len as i64);
+        while pad > 0 { sb.append_byte(' '); pad -= 1; }
+        if Term.use_color() { sb.append_byte(27); sb.append("[1;36m"); }
+        sb.append(verb);
+        if Term.use_color() { sb.append_byte(27); sb.append("[0m"); }
+        sb.append(" [");
+        let width: i64 = 24;
+        var filled: i64 = 0;
+        if total > 0 { filled = (cur * width) / total; }
+        if filled > width { filled = width; }
+        if Term.use_color() { sb.append_byte(27); sb.append("[1;32m"); }
+        var i: i64 = 0;
+        while i < width {
+            if i < filled { sb.append_byte('='); }
+            else if i == filled && cur < total { sb.append_byte('>'); }
+            else { sb.append_byte(' '); }
+            i += 1;
+        }
+        if Term.use_color() { sb.append_byte(27); sb.append("[0m"); }
+        sb.append("] ");
+        sb.append_i64(cur);
+        sb.append_byte('/');
+        sb.append_i64(total);
+        if detail.len > 0 {
+            sb.append(": ");
+            if Term.use_color() { sb.append_byte(27); sb.append("[2m"); }
+            sb.append(detail);
+            if Term.use_color() { sb.append_byte(27); sb.append("[0m"); }
+        }
+        if Term.use_color() { sb.append_byte(27); sb.append("[K"); }
+        out.write_raw(sb.buf, sb.len);
+    }
+
+    static fn clear_line(out: File) -> void {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append_byte(13);
+        if Term.use_color() { sb.append_byte(27); sb.append("[K"); }
+        out.write_raw(sb.buf, sb.len);
+    }
+
+    static fn cursor_up(out: File, lines: i64) -> void {
+        if !Term.use_color() || lines <= 0 { return; }
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append_byte(27);
+        sb.append_byte('[');
+        sb.append_i64(lines);
+        sb.append_byte('A');
+        out.write_raw(sb.buf, sb.len);
+    }
+}

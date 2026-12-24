@@ -1,0 +1,116 @@
+// examples/stdlib_wave3_demo.mirs
+// 验证 Wave 3 标准库：Fs 目录操作、Time.sleep_ms / DateTime ISO-8601、IntMap / BinaryHeap / RingBuf / BitSet、std/term、std/sync
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Fs } from "std/fs";
+import { Time, DateTime } from "std/time";
+import { IntMap, BinaryHeap, RingBuf, BitSet } from "std/collections";
+import { Term } from "std/term";
+import { AtomicI64, SpinLock } from "std/sync";
+import { StringBuilder, raw_eq } from "std/str";
+import { Error } from "std/err";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed: i64 = 0;
+
+    // 1. Fs directory ops: mkdir, is_dir, rename, rmdir, cwd
+    let (cw, cerr): (StringBuilder, Error) = Fs.cwd();
+    let d1: []u8 = "/tmp/mirelia_w3_dir_a";
+    let d2: []u8 = "/tmp/mirelia_w3_dir_b";
+    let _r1: Error = Fs.rmdir(d1);
+    let _r2: Error = Fs.rmdir(d2);
+    let e1: Error = Fs.mkdir(d1);
+    let is_d: bool = Fs.is_dir(d1);
+    let e2: Error = Fs.rename(d1, d2);
+    let is_d2: bool = Fs.is_dir(d2) && !Fs.exists(d1);
+    let e3: Error = Fs.rmdir(d2);
+    if cerr.is_ok() && cw.len > 0 && e1.is_ok() && is_d && e2.is_ok() && is_d2 && e3.is_ok() {
+        Term.ok(out, "PASS", "1. Fs (cwd / mkdir / is_dir / rename / rmdir)");
+        passed += 1;
+    }
+    cw.destroy();
+
+    // 2. Time.sleep_ms + DateTime UTC ISO-8601
+    let t0: i64 = Time.now_ms();
+    Time.sleep_ms(15);
+    let dt_ms: i64 = Time.now_ms() - t0;
+    // 1700000000 = 2023-11-14T22:13:20Z
+    let dt: DateTime = DateTime.from_unix_sec(1700000000);
+    var iso: StringBuilder = dt.to_iso8601();
+    if dt_ms >= 10 && raw_eq(iso.buf, iso.len, "2023-11-14T22:13:20Z".ptr as i64, 20) {
+        Term.ok(out, "PASS", "2. Time.sleep_ms & DateTime.to_iso8601");
+        passed += 1;
+    }
+    iso.destroy();
+
+    // 3. IntMap (with rehash & remove)
+    var imap = IntMap.create(16);
+    for i in 0..40 { imap.set(i * 10, i * i); }
+    let (v7, ok7): (i64, bool) = imap.get(70);
+    let rem_ok: bool = imap.remove(70);
+    let (_, ok7_after): (i64, bool) = imap.get(70);
+    if ok7 && v7 == 49 && rem_ok && !ok7_after && imap.len() == 39 {
+        Term.ok(out, "PASS", "3. IntMap (set / rehash / get / remove)");
+        passed += 1;
+    }
+    imap.destroy();
+
+    // 4. BinaryHeap (min-heap)
+    var heap = BinaryHeap.create(16);
+    heap.push(50); heap.push(10); heap.push(30); heap.push(5); heap.push(20);
+    let h1 = heap.pop();
+    let h2 = heap.pop();
+    let h3 = heap.pop();
+    if h1 == 5 && h2 == 10 && h3 == 20 && heap.peek() == 30 {
+        Term.ok(out, "PASS", "4. BinaryHeap (min-heap priority queue)");
+        passed += 1;
+    }
+    heap.destroy();
+
+    // 5. RingBuf
+    var rb = RingBuf.create(4);
+    rb.push(100); rb.push(200); rb.push(300); rb.push(400);
+    let full_reject: bool = !rb.push(500);
+    let (r1, rok1): (i64, bool) = rb.pop();
+    let (r2, rok2): (i64, bool) = rb.pop();
+    rb.push(500);
+    if full_reject && rok1 && r1 == 100 && rok2 && r2 == 200 && rb.len() == 3 {
+        Term.ok(out, "PASS", "5. RingBuf (circular buffer)");
+        passed += 1;
+    }
+    rb.destroy();
+
+    // 6. BitSet
+    var bs = BitSet.create(256);
+    bs.set(3); bs.set(64); bs.set(200); bs.clear_bit(64);
+    if bs.get(3) && !bs.get(64) && bs.get(200) && bs.count_ones() == 2 {
+        Term.ok(out, "PASS", "6. BitSet (64-bit packed bitmap)");
+        passed += 1;
+    }
+    bs.destroy();
+
+    // 7. AtomicI64 & SpinLock
+    var atom = AtomicI64.create(10);
+    let prev = atom.fetch_add(5);
+    let cas1 = atom.compare_exchange(15, 42);
+    let cas2 = atom.compare_exchange(15, 99);
+    var lk = SpinLock.create();
+    lk.lock();
+    let locked_fail = !lk.try_lock();
+    lk.unlock();
+    let relock_ok = lk.try_lock();
+    lk.unlock();
+    if prev == 10 && cas1 && !cas2 && atom.load() == 42 && locked_fail && relock_ok {
+        Term.ok(out, "PASS", "7. std/sync (AtomicI64 & SpinLock)");
+        passed += 1;
+    }
+    atom.destroy();
+    lk.destroy();
+
+    out.writeln(`=== Wave 3 Stdlib: ${passed}/7 PASSED ===`);
+    if passed == 7 { return 0; }
+    return 1;
+}

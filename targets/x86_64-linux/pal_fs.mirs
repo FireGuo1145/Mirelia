@@ -3,7 +3,8 @@
 
 import {
     open, close, read, write, lseek, unlink, access,
-    O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, SEEK_SET, SEEK_END
+    mkdir, rmdir, rename, chdir, getcwd,
+    O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_DIRECTORY, SEEK_SET, SEEK_END
 } from "./sys";
 
 export fn pal_stdin() -> i64 { return 0; }
@@ -42,4 +43,35 @@ export fn pal_exists(path_cstr: i64) -> bool {
 
 export fn pal_remove(path_cstr: i64) -> i64 {
     return unlink(path_cstr);
+}
+
+export fn pal_mkdir(path_cstr: i64) -> i64 {
+    return mkdir(path_cstr, 493);
+}
+
+export fn pal_rmdir(path_cstr: i64) -> i64 {
+    return rmdir(path_cstr);
+}
+
+export fn pal_rename(old_cstr: i64, new_cstr: i64) -> i64 {
+    return rename(old_cstr, new_cstr);
+}
+
+export fn pal_chdir(path_cstr: i64) -> i64 {
+    return chdir(path_cstr);
+}
+
+export fn pal_getcwd(buf: i64, cap: i64) -> i64 {
+    let rc: i64 = getcwd(buf, cap);
+    if rc < 0 { return rc; }
+    return 0;
+}
+
+export fn pal_is_dir(path_cstr: i64) -> bool {
+    let fd: i64 = open(path_cstr, O_RDONLY | O_DIRECTORY, 0);
+    if fd >= 0 {
+        close(fd);
+        return true;
+    }
+    return false;
 }

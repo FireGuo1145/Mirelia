@@ -14,12 +14,14 @@ export const SYS_ACCESS: i64 = 21;
 export const SYS_PIPE: i64 = 22;
 export const SYS_DUP: i64 = 32;
 export const SYS_DUP2: i64 = 33;
+export const SYS_NANOSLEEP: i64 = 35;
 export const SYS_GETPID: i64 = 39;
 export const SYS_FORK: i64 = 57;
 export const SYS_EXECVE: i64 = 59;
 export const SYS_EXIT: i64 = 60;
 export const SYS_WAIT4: i64 = 61;
 export const SYS_KILL: i64 = 62;
+export const SYS_GETCWD: i64 = 79;
 export const SYS_CHDIR: i64 = 80;
 export const SYS_RENAME: i64 = 82;
 export const SYS_MKDIR: i64 = 83;
@@ -79,6 +81,7 @@ export const O_RDWR: i64 = 0x0002;
 export const O_CREAT: i64 = 0x0040;
 export const O_TRUNC: i64 = 0x0200;
 export const O_APPEND: i64 = 0x0400;
+export const O_DIRECTORY: i64 = 0x10000;
 
 export const SEEK_SET: i64 = 0;
 export const SEEK_CUR: i64 = 1;
@@ -262,6 +265,14 @@ export fn chdir(path_cstr: i64) -> i64 {
 
 export fn rename(old_cstr: i64, new_cstr: i64) -> i64 {
     return syscall2(SYS_RENAME, old_cstr, new_cstr);
+}
+
+export fn getcwd(buf: i64, size: i64) -> i64 {
+    return syscall2(SYS_GETCWD, buf, size);
+}
+
+export fn nanosleep(req: i64, rem: i64) -> i64 {
+    return syscall2(SYS_NANOSLEEP, req, rem);
 }
 
 export fn access(path_cstr: i64, mode: i64) -> i64 {
