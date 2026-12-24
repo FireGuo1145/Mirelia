@@ -194,12 +194,12 @@ export class UdpSocket {
 
 export class Dns {
     static fn resolve_with(host: []u8, sa: i64, sb: i64, sc: i64, sd: i64) -> (IpAddrV4, Error) {
-        let zero: IpAddrV4 = IpAddrV4.new(0, 0, 0, 0);
+        let zero: IpAddrV4 = IpAddrV4.any();
         let hlen: i64 = host.len as i64;
         if hlen <= 0 || hlen > 250 {
             return (zero, Error.new(ERR_INVALID, "Dns.resolve: invalid hostname"));
         }
-        let (sock, serr): (UdpSocket, Error) = UdpSocket.open();
+        let (sock, serr): (UdpSocket, Error) = UdpSocket.unbound();
         if serr.is_err() { return (zero, serr); }
 
         let buf: i64 = alloc_pages(PAGE_SIZE);
@@ -275,12 +275,12 @@ export class Dns {
             let rdlen: i64 = (load_u8(rbuf + p + 8) << 8) | load_u8(rbuf + p + 9);
             p += 10;
             if rtype == 1 && rdlen == 4 && p + 4 <= rn {
-                let ip: IpAddrV4 = IpAddrV4.new(
-                    load_u8(rbuf + p),
-                    load_u8(rbuf + p + 1),
-                    load_u8(rbuf + p + 2),
-                    load_u8(rbuf + p + 3)
-                );
+                let ip: IpAddrV4 = IpAddrV4 {
+                    a: load_u8(rbuf + p),
+                    b: load_u8(rbuf + p + 1),
+                    c: load_u8(rbuf + p + 2),
+                    d: load_u8(rbuf + p + 3)
+                };
                 free_pages(buf, PAGE_SIZE);
                 return (ip, Error.ok());
             }
