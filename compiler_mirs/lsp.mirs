@@ -12,7 +12,7 @@ import { StringBuilder, raw_eq } from "std/str";
 import { Fs, ReadResult } from "std/fs";
 import { Error } from "std/err";
 import * as tk from "./token.mirs";
-import * as pkg from "./pkg.mirs";
+import * as pkg from "ccb/manifest.mirs";
 
 // =============================================================================
 // 1. 全局状态、文档存储与分析缓冲

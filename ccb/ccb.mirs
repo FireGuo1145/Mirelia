@@ -1,0 +1,867 @@
+// ccb/ccb.mirs
+// CCB — Cross-platform Code Builder for Mirelia (Cargo 风格包管理 + 跨平台组装构建工具)
+// 零内置函数、零 libc，独立可执行二进制
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Args, Env } from "std/env";
+import { Fs, ReadResult } from "std/fs";
+import { Process } from "std/proc";
+import { Vec } from "std/vec";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { load_u8 } from "std/cpu";
+import { Error } from "std/err";
+import * as mf from "./manifest.mirs";
+
+// =============================================================================
+// 1. 跨平台 Shell 与工具查找辅助
+// =============================================================================
+
+fn run_shell_cmd(cmd_cstr: i64) -> i64 {
+    var argv: Vec = Vec.create(8);
+    defer argv.destroy();
+    var sh_sb: StringBuilder = StringBuilder.create();
+    defer sh_sb.destroy();
+    var c_sb: StringBuilder = StringBuilder.create();
+    defer c_sb.destroy();
+    if rt.is_windows() {
+        sh_sb.append("cmd.exe");
+        c_sb.append("/C");
+    } else {
+        sh_sb.append("/bin/sh");
+        c_sb.append("-c");
+    }
+    argv.push(sh_sb.to_cstr());
+    argv.push(c_sb.to_cstr());
+    argv.push(cmd_cstr);
+    argv.push(0);
+    let (rc, perr): (i64, Error) = Process.run_argv(sh_sb.to_cstr(), argv.data);
+    if perr.is_err() { return -1; }
+    return rc;
+}
+
+fn ensure_dir_exists(dir_p: i64, dir_l: i64) -> void {
+    if dir_l <= 0 { return; }
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("if not exist \"");
+        cmd.append_raw(dir_p, dir_l);
+        cmd.append("\" mkdir \"");
+        cmd.append_raw(dir_p, dir_l);
+        cmd.append("\"");
+    } else {
+        cmd.append("mkdir -p '");
+        cmd.append_raw(dir_p, dir_l);
+        cmd.append("'");
+    }
+    run_shell_cmd(cmd.to_cstr());
+}
+
+fn try_exe_path(dir_p: i64, dir_l: i64, sub: []u8, name: []u8) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    if dir_l > 0 { sb.append_raw(dir_p, dir_l); }
+    sb.append(sub);
+    sb.append(name);
+    if rt.is_windows() { sb.append(".exe"); }
+    if Fs.exists_cstr(sb.to_cstr()) {
+        return mf.p_dup(sb.buf, sb.len);
+    }
+    return 0;
+}
+
+fn resolve_mireliac(exe_argv0: i64, override_cstr: i64) -> i64 {
+    if override_cstr != 0 && Fs.exists_cstr(override_cstr) {
+        return override_cstr;
+    }
+    let env_c: i64 = Env.get_cstr("CCB_MIRELIAC");
+    if env_c != 0 && Fs.exists_cstr(env_c) {
+        return env_c;
+    }
+    // 1. Sibling of ccb binary: <ccb_dir>/mireliac
+    if exe_argv0 != 0 {
+        let el: i64 = cstr_len(exe_argv0);
+        var last_sl: i64 = -1;
+        var k: i64 = 0;
+        while k < el {
+            let c: i64 = load_u8(exe_argv0 + k);
+            if c == '/' || c == '\\' { last_sl = k; }
+            k += 1;
+        }
+        if last_sl > 0 {
+            let p1: i64 = try_exe_path(exe_argv0, last_sl, "/", "mireliac");
+            if p1 != 0 { return p1; }
+        }
+    }
+    // 2. Local ./build/mireliac or ./mireliac
+    let p2: i64 = try_exe_path("build".ptr as i64, 5, "/", "mireliac");
+    if p2 != 0 { return p2; }
+    let p3: i64 = try_exe_path(".".ptr as i64, 1, "/", "mireliac");
+    if p3 != 0 { return p3; }
+    // 3. System PATH locations
+    if !rt.is_windows() {
+        let p4: i64 = try_exe_path("/usr/local/bin".ptr as i64, 14, "/", "mireliac");
+        if p4 != 0 { return p4; }
+        let p5: i64 = try_exe_path("/usr/bin".ptr as i64, 8, "/", "mireliac");
+        if p5 != 0 { return p5; }
+    }
+    return 0;
+}
+
+// =============================================================================
+// 2. 去中心化依赖拉取引擎 (Go 风格浅克隆 + 全局共享缓存)
+// =============================================================================
+
+fn build_git_url(mod_p: i64, mod_l: i64) -> StringBuilder {
+    var sb: StringBuilder = StringBuilder.create();
+    if (mod_l >= 7 && raw_eq(mod_p, 7, "http://".ptr as i64, 7)) ||
+       (mod_l >= 8 && raw_eq(mod_p, 8, "https://".ptr as i64, 8)) ||
+       (mod_l >= 7 && raw_eq(mod_p, 7, "file://".ptr as i64, 7)) ||
+       (mod_l >= 1 && load_u8(mod_p) == '/') {
+        sb.append_raw(mod_p, mod_l);
+    } else {
+        sb.append("https://");
+        sb.append_raw(mod_p, mod_l);
+        sb.append(".git");
+    }
+    return sb;
+}
+
+fn fetch_into_cache(mod_p: i64, mod_l: i64, ver_p: i64, ver_l: i64, url_p: i64, url_l: i64) -> (StringBuilder, Error) {
+    var dest: StringBuilder = mf.cache_pkg_dir(mod_p, mod_l, ver_p, ver_l);
+    defer dest.destroy();
+
+    var marker: StringBuilder = StringBuilder.create();
+    defer marker.destroy();
+    marker.append_raw(dest.buf, dest.len);
+    marker.append("/.mirelia_commit");
+
+    var commit_sb: StringBuilder = StringBuilder.create();
+    if Fs.exists_cstr(marker.to_cstr()) {
+        let (crd, cerr): (ReadResult, Error) = Fs.read_all_cstr(marker.to_cstr());
+        if cerr.is_ok() && crd.buf != 0 {
+            var clen: i64 = crd.len;
+            while clen > 0 && (load_u8(crd.buf + clen - 1) == 10 || load_u8(crd.buf + clen - 1) == 13) {
+                clen -= 1;
+            }
+            commit_sb.append_raw(crd.buf, clen);
+            Fs.free_read_result(crd);
+        }
+        return (commit_sb, Error.ok());
+    }
+
+    var parent_len: i64 = dest.len;
+    while parent_len > 0 && load_u8(dest.buf + parent_len - 1) != '/' && load_u8(dest.buf + parent_len - 1) != '\\' {
+        parent_len -= 1;
+    }
+
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("mkdir \""); cmd.append_raw(dest.buf, parent_len); cmd.append("\" 2>nul & ");
+        cmd.append("rmdir /s /q \""); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp\" 2>nul & ");
+        cmd.append("git clone --depth 1 ");
+        if ver_l > 0 && !raw_eq(ver_p, ver_l, "latest".ptr as i64, 6) {
+            cmd.append("--branch \""); cmd.append_raw(ver_p, ver_l); cmd.append("\" ");
+        }
+        cmd.append("\""); cmd.append_raw(url_p, url_l); cmd.append("\" \""); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp\" >nul 2>&1 && ");
+        cmd.append("git -C \""); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp\" rev-parse HEAD > \""); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp\\.mirelia_commit\" && ");
+        cmd.append("move /Y \""); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp\" \""); cmd.append_raw(dest.buf, dest.len); cmd.append("\" >nul");
+    } else {
+        cmd.append("export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; ");
+        cmd.append("mkdir -p '"); cmd.append_raw(dest.buf, parent_len); cmd.append("' && ");
+        cmd.append("rm -rf '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp' '"); cmd.append_raw(dest.buf, dest.len); cmd.append("' && ");
+        cmd.append("git clone --depth 1 ");
+        if ver_l > 0 && !raw_eq(ver_p, ver_l, "latest".ptr as i64, 6) {
+            cmd.append("--branch '"); cmd.append_raw(ver_p, ver_l); cmd.append("' ");
+        }
+        cmd.append("'"); cmd.append_raw(url_p, url_l); cmd.append("' '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp' >/dev/null 2>&1 && ");
+        cmd.append("git -C '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp' rev-parse HEAD > '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp/.mirelia_commit' && ");
+        cmd.append("rm -rf '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp/.git' && ");
+        cmd.append("mv '"); cmd.append_raw(dest.buf, dest.len); cmd.append(".tmp' '"); cmd.append_raw(dest.buf, dest.len); cmd.append("'");
+    }
+
+    let rc: i64 = run_shell_cmd(cmd.to_cstr());
+    if rc != 0 {
+        return (commit_sb, Error.new(1, "git clone failed for package"));
+    }
+
+    let (crd2, cerr2): (ReadResult, Error) = Fs.read_all_cstr(marker.to_cstr());
+    if cerr2.is_ok() && crd2.buf != 0 {
+        var clen2: i64 = crd2.len;
+        while clen2 > 0 && (load_u8(crd2.buf + clen2 - 1) == 10 || load_u8(crd2.buf + clen2 - 1) == 13) {
+            clen2 -= 1;
+        }
+        commit_sb.append_raw(crd2.buf, clen2);
+        Fs.free_read_result(crd2);
+    }
+    return (commit_sb, Error.ok());
+}
+
+fn ensure_all_deps_fetched() -> Error {
+    mf.load_lock_file("mirelia.lock");
+    var i: i64 = 0;
+    var updated: i64 = 0;
+    let dn: i64 = mf.dep_count();
+    let lkn: i64 = mf.lk_count();
+    while i < dn {
+        let np: i64 = mf.dep_np(i);
+        let nl: i64 = mf.dep_nl(i);
+        let vp: i64 = mf.dep_vp(i);
+        let vl: i64 = mf.dep_vl(i);
+        var url_sb: StringBuilder = build_git_url(np, nl);
+        var li: i64 = 0;
+        while li < lkn {
+            if raw_eq(mf.lk_np(li), mf.lk_nl(li), np, nl) && mf.lk_ul(li) > 0 {
+                url_sb.clear();
+                url_sb.append_raw(mf.lk_up(li), mf.lk_ul(li));
+                break;
+            }
+            li += 1;
+        }
+        let (commit_sb, ferr): (StringBuilder, Error) = fetch_into_cache(np, nl, vp, vl, url_sb.buf, url_sb.len);
+        if ferr.is_err() {
+            commit_sb.destroy();
+            url_sb.destroy();
+            return ferr;
+        }
+        mf.set_lock(np, nl, vp, vl, commit_sb.buf, commit_sb.len, url_sb.buf, url_sb.len);
+        commit_sb.destroy();
+        url_sb.destroy();
+        updated = 1;
+        i += 1;
+    }
+    if updated == 1 {
+        let _e: Error = mf.save_lock_file("mirelia.lock");
+    }
+    return Error.ok();
+}
+
+// =============================================================================
+// 3. 项目脚手架：ccb init / ccb new
+// =============================================================================
+
+fn write_starter_main(path_cstr: i64, mod_p: i64, mod_l: i64) -> void {
+    if Fs.exists_cstr(path_cstr) { return; }
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append("import * as rt from \"std/rt\";\n");
+    sb.append("import { File } from \"std/io\";\n\n");
+    sb.append("export(link_name = \"mirelia_main\")\n");
+    sb.append("fn main() -> i64 {\n");
+    sb.append("    let out: File = File.stdout();\n");
+    sb.append("    out.writeln(\"Hello from ");
+    sb.append_raw(mod_p, mod_l);
+    sb.append(" (built with CCB)!\");\n");
+    sb.append("    return 0;\n");
+    sb.append("}\n");
+    let (_, _): (i64, Error) = Fs.write_all_cstr(path_cstr, sb.buf, sb.len);
+}
+
+fn cmd_init(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    var name_p: i64 = mf.p_dup_lit("mirelia-app");
+    var name_l: i64 = 11;
+    var ai: i64 = 2;
+    if args.count() >= 3 && load_u8(args.get_cstr(2)) != '-' {
+        name_p = args.get_cstr(2);
+        name_l = args.get_len(2);
+        ai = 3;
+    }
+    mf.reset_manifest(name_p, name_l);
+
+    while ai + 1 < args.count() {
+        if args.eq(ai, "--entry") {
+            mf.set_mod_entry(args.get_cstr(ai + 1), args.get_len(ai + 1));
+            ai += 2;
+        } else if args.eq(ai, "--root") {
+            mf.set_mod_root(args.get_cstr(ai + 1), args.get_len(ai + 1));
+            ai += 2;
+        } else if args.eq(ai, "--target") {
+            mf.set_mod_target(args.get_cstr(ai + 1), args.get_len(ai + 1));
+            ai += 2;
+        } else {
+            ai += 1;
+        }
+    }
+
+    let serr: Error = mf.save_manifest_file("mirelia.json");
+    if serr.is_err() {
+        err.write("[ccb] Error: "); err.writeln(serr.msg);
+        return 1;
+    }
+
+    ensure_dir_exists(mf.mod_root_p(), mf.mod_root_l());
+    write_starter_main(mf.mod_entry_p(), mf.mod_name_p(), mf.mod_name_l());
+
+    out.write("[ccb] Initialized project '");
+    out.write_raw(mf.mod_name_p(), mf.mod_name_l());
+    out.write("' (entry=");
+    out.write_raw(mf.mod_entry_p(), mf.mod_entry_l());
+    out.writeln(")");
+    return 0;
+}
+
+fn cmd_new(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 3 {
+        err.writeln("Usage: ccb new <project-name> [--target <triple>]");
+        return 1;
+    }
+    let np: i64 = args.get_cstr(2);
+    let nl: i64 = args.get_len(2);
+
+    var src_dir: StringBuilder = StringBuilder.create();
+    defer src_dir.destroy();
+    src_dir.append_raw(np, nl);
+    src_dir.append("/src");
+    ensure_dir_exists(src_dir.buf, src_dir.len);
+
+    mf.reset_manifest(np, nl);
+    if args.count() >= 5 && args.eq(3, "--target") {
+        mf.set_mod_target(args.get_cstr(4), args.get_len(4));
+    }
+
+    var jpath: StringBuilder = StringBuilder.create();
+    defer jpath.destroy();
+    jpath.append_raw(np, nl);
+    jpath.append("/mirelia.json");
+    let serr: Error = mf.save_manifest_file(jpath.as_slice());
+    if serr.is_err() {
+        err.write("[ccb] Error: "); err.writeln(serr.msg);
+        return 1;
+    }
+
+    var mpath: StringBuilder = StringBuilder.create();
+    defer mpath.destroy();
+    mpath.append_raw(np, nl);
+    mpath.append("/src/main.mirs");
+    write_starter_main(mpath.to_cstr(), np, nl);
+
+    out.write("[ccb] Created new Mirelia project '");
+    out.write_raw(np, nl);
+    out.writeln("/' (mirelia.json + src/main.mirs)");
+    return 0;
+}
+
+// =============================================================================
+// 4. 依赖管理命令：add / remove / install / list
+// =============================================================================
+
+fn cmd_add(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 3 {
+        err.writeln("Usage: ccb add <module>[@<version>] [--url <git-url>]");
+        err.writeln("       ccb add --local <module> <local-dir>");
+        return 1;
+    }
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found. Run `ccb init` first.");
+        return 1;
+    }
+    mf.load_lock_file("mirelia.lock");
+
+    if args.eq(2, "--local") && args.count() >= 5 {
+        let lp: i64 = args.get_cstr(3);
+        let ll: i64 = args.get_len(3);
+        let dp: i64 = args.get_cstr(4);
+        let dl: i64 = args.get_len(4);
+        mf.set_replace(lp, ll, dp, dl);
+        let serr: Error = mf.save_manifest_file("mirelia.json");
+        if serr.is_err() { err.writeln(serr.msg); return 1; }
+        out.write("[ccb] Linked local dependency ");
+        out.write_raw(lp, ll); out.write(" -> "); out.write_raw(dp, dl); out.writeln("");
+        return 0;
+    }
+
+    let spec_p: i64 = args.get_cstr(2);
+    let spec_l: i64 = args.get_len(2);
+    var at_pos: i64 = -1;
+    var si: i64 = 0;
+    while si < spec_l {
+        if load_u8(spec_p + si) == '@' { at_pos = si; break; }
+        si += 1;
+    }
+    var mod_p: i64 = spec_p;
+    var mod_l: i64 = spec_l;
+    var ver_sb: StringBuilder = StringBuilder.create();
+    defer ver_sb.destroy();
+    if at_pos >= 0 {
+        mod_l = at_pos;
+        ver_sb.append_raw(spec_p + at_pos + 1, spec_l - at_pos - 1);
+    } else {
+        ver_sb.append("latest");
+    }
+
+    var url_sb: StringBuilder = build_git_url(mod_p, mod_l);
+    defer url_sb.destroy();
+    if args.count() >= 5 && args.eq(3, "--url") {
+        url_sb.clear();
+        url_sb.append_raw(args.get_cstr(4), args.get_len(4));
+    }
+
+    out.write("[ccb] Fetching ");
+    out.write_raw(mod_p, mod_l); out.write("@"); out.write_raw(ver_sb.buf, ver_sb.len); out.writeln("...");
+
+    let (commit_sb, ferr): (StringBuilder, Error) = fetch_into_cache(mod_p, mod_l, ver_sb.buf, ver_sb.len, url_sb.buf, url_sb.len);
+    defer commit_sb.destroy();
+    if ferr.is_err() {
+        err.write("[ccb] Error: "); err.writeln(ferr.msg);
+        return 1;
+    }
+
+    mf.set_dep(mod_p, mod_l, ver_sb.buf, ver_sb.len);
+    mf.set_lock(mod_p, mod_l, ver_sb.buf, ver_sb.len, commit_sb.buf, commit_sb.len, url_sb.buf, url_sb.len);
+    let _e1: Error = mf.save_manifest_file("mirelia.json");
+    let _e2: Error = mf.save_lock_file("mirelia.lock");
+
+    out.write("[ccb] Added ");
+    out.write_raw(mod_p, mod_l); out.write("@"); out.write_raw(ver_sb.buf, ver_sb.len);
+    out.write(" (commit ");
+    var show_c: i64 = commit_sb.len;
+    if show_c > 7 { show_c = 7; }
+    out.write_raw(commit_sb.buf, show_c);
+    out.writeln(")");
+    return 0;
+}
+
+fn cmd_remove(args: Args) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if args.count() < 3 {
+        err.writeln("Usage: ccb remove <module>");
+        return 1;
+    }
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found.");
+        return 1;
+    }
+    mf.load_lock_file("mirelia.lock");
+    let tp: i64 = args.get_cstr(2);
+    let tl: i64 = args.get_len(2);
+
+    mf.remove_pkg(tp, tl);
+
+    let _e3: Error = mf.save_manifest_file("mirelia.json");
+    let _e4: Error = mf.save_lock_file("mirelia.lock");
+    out.write("[ccb] Removed "); out.write_raw(tp, tl); out.writeln("");
+    return 0;
+}
+
+fn cmd_install() -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found.");
+        return 1;
+    }
+    let ferr: Error = ensure_all_deps_fetched();
+    if ferr.is_err() {
+        err.write("[ccb] Error: "); err.writeln(ferr.msg);
+        return 1;
+    }
+    out.write("[ccb] Installed "); out.write_i64(mf.dep_count()); out.writeln(" dependency package(s) into shared cache.");
+    return 0;
+}
+
+fn cmd_list() -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found.");
+        return 1;
+    }
+    mf.load_lock_file("mirelia.lock");
+    var croot: StringBuilder = mf.cache_root_dir();
+    defer croot.destroy();
+    out.write("Project: "); out.write_raw(mf.mod_name_p(), mf.mod_name_l());
+    out.write(" v"); out.write_raw(mf.mod_ver_p(), mf.mod_ver_l());
+    out.write(" (entry="); out.write_raw(mf.mod_entry_p(), mf.mod_entry_l());
+    out.write(", root="); out.write_raw(mf.mod_root_p(), mf.mod_root_l());
+    if mf.mod_target_l() > 0 {
+        out.write(", target="); out.write_raw(mf.mod_target_p(), mf.mod_target_l());
+    }
+    out.writeln(")");
+    out.write("Cache:   "); out.write_raw(croot.buf, croot.len); out.writeln("");
+
+    out.writeln("Dependencies:");
+    let dn: i64 = mf.dep_count();
+    var i: i64 = 0;
+    while i < dn {
+        out.write("  - ");
+        out.write_raw(mf.dep_np(i), mf.dep_nl(i));
+        out.write("@");
+        out.write_raw(mf.dep_vp(i), mf.dep_vl(i));
+        out.writeln("");
+        i += 1;
+    }
+    let rn: i64 = mf.rep_count();
+    if rn > 0 {
+        out.writeln("Local replacements:");
+        var j: i64 = 0;
+        while j < rn {
+            out.write("  - ");
+            out.write_raw(mf.rep_np(j), mf.rep_nl(j));
+            out.write(" -> ");
+            out.write_raw(mf.rep_pp(j), mf.rep_pl(j));
+            out.writeln("");
+            j += 1;
+        }
+    }
+    return 0;
+}
+
+// =============================================================================
+// 5. Cargo 风格组装构建与运行：ccb build / ccb run / ccb test / ccb clean
+// =============================================================================
+
+var g_last_built_exe_p: i64 = 0;
+var g_last_built_exe_l: i64 = 0;
+
+fn str_contains(hp: i64, hl: i64, needle: []u8) -> bool {
+    let np: i64 = needle.ptr as i64;
+    let nl: i64 = needle.len as i64;
+    if nl > hl { return false; }
+    var i: i64 = 0;
+    while i + nl <= hl {
+        if raw_eq(hp + i, nl, np, nl) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []u8) -> i64 {
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found in current directory. Run `ccb init` first.");
+        return 1;
+    }
+
+    // 1. Auto-fetch any missing remote dependencies
+    if mf.dep_count() > 0 {
+        let ferr: Error = ensure_all_deps_fetched();
+        if ferr.is_err() {
+            err.write("[ccb] Dependency fetch failed: "); err.writeln(ferr.msg);
+            return 1;
+        }
+    }
+
+    // 2. Gather build options from mirelia.json + CLI overrides
+    var tgt_p: i64 = mf.mod_target_p();
+    var tgt_l: i64 = mf.mod_target_l();
+    if tgt_l == 0 {
+        let ht: []u8 = rt.host_target();
+        tgt_p = ht.ptr as i64;
+        tgt_l = ht.len as i64;
+    }
+    var opt_p: i64 = mf.mod_opt_p();
+    var opt_l: i64 = mf.mod_opt_l();
+    if opt_l == 0 {
+        let dopt: []u8 = "O2";
+        opt_p = dopt.ptr as i64;
+        opt_l = dopt.len as i64;
+    }
+    var out_p: i64 = mf.mod_out_p();
+    var out_l: i64 = mf.mod_out_l();
+    var lscript_p: i64 = mf.mod_lscript_p();
+    var lscript_l: i64 = mf.mod_lscript_l();
+    var emit_obj: i64 = 0;
+    var no_entry: i64 = 0;
+    var mireliac_override: i64 = 0;
+    var extra_links: Vec = Vec.create(16);
+    defer extra_links.destroy();
+
+    var ai: i64 = 2;
+    while ai < args.count() {
+        if args.eq(ai, "--") { break; }
+        if args.eq(ai, "--target") && ai + 1 < args.count() {
+            tgt_p = args.get_cstr(ai + 1);
+            tgt_l = args.get_len(ai + 1);
+            ai += 2;
+        } else if args.eq(ai, "--release") {
+            let r: []u8 = "O3"; opt_p = r.ptr as i64; opt_l = 2;
+            ai += 1;
+        } else if args.eq(ai, "--debug") {
+            let d: []u8 = "O0"; opt_p = d.ptr as i64; opt_l = 2;
+            ai += 1;
+        } else if args.eq(ai, "--opt") && ai + 1 < args.count() {
+            opt_p = args.get_cstr(ai + 1);
+            opt_l = args.get_len(ai + 1);
+            ai += 2;
+        } else if args.eq(ai, "-o") && ai + 1 < args.count() {
+            out_p = args.get_cstr(ai + 1);
+            out_l = args.get_len(ai + 1);
+            ai += 2;
+        } else if (args.eq(ai, "-T") || args.eq(ai, "--linker-script")) && ai + 1 < args.count() {
+            lscript_p = args.get_cstr(ai + 1);
+            lscript_l = args.get_len(ai + 1);
+            ai += 2;
+        } else if args.eq(ai, "--emit-obj") {
+            emit_obj = 1;
+            ai += 1;
+        } else if args.eq(ai, "--no-entry") {
+            no_entry = 1;
+            ai += 1;
+        } else if args.eq(ai, "--link") && ai + 1 < args.count() {
+            extra_links.push(args.get_cstr(ai + 1));
+            ai += 2;
+        } else if args.eq(ai, "--mireliac") && ai + 1 < args.count() {
+            mireliac_override = args.get_cstr(ai + 1);
+            ai += 2;
+        } else {
+            ai += 1;
+        }
+    }
+
+    let entry_p: i64 = entry_override_p != 0 ? entry_override_p : mf.mod_entry_p();
+    let entry_l: i64 = entry_override_l != 0 ? entry_override_l : mf.mod_entry_l();
+    if !Fs.exists_cstr(entry_p) {
+        err.write("[ccb] Error: entry file not found: ");
+        err.write_raw(entry_p, entry_l); err.writeln("");
+        return 1;
+    }
+
+    let compiler_p: i64 = resolve_mireliac(args.get_cstr(0), mireliac_override);
+    if compiler_p == 0 {
+        err.writeln("[ccb] Error: could not locate 'mireliac'. Set CCB_MIRELIAC or pass --mireliac <path>.");
+        return 1;
+    }
+
+    // 3. Prepare build/ directory & output paths
+    let bdir: []u8 = "build";
+    ensure_dir_exists(bdir.ptr as i64, bdir.len as i64);
+
+    let is_win_tgt: bool = str_contains(tgt_p, tgt_l, "windows");
+    let is_wasm_tgt: bool = str_contains(tgt_p, tgt_l, "wasm");
+    let is_none_tgt: bool = str_contains(tgt_p, tgt_l, "unknown-none");
+    let is_macos_tgt: bool = raw_eq(tgt_p, tgt_l, "aarch64-macos".ptr as i64, 13);
+
+    var out_sb: StringBuilder = StringBuilder.create();
+    defer out_sb.destroy();
+    if out_p != 0 && out_l > 0 && suffix.len == 0 {
+        out_sb.append_raw(out_p, out_l);
+    } else {
+        out_sb.append("build/");
+        out_sb.append_raw(mf.mod_name_p(), mf.mod_name_l());
+        if suffix.len > 0 { out_sb.append(suffix); }
+        if emit_obj == 1 { out_sb.append(".o"); }
+        else if is_win_tgt { out_sb.append(".exe"); }
+        else if is_wasm_tgt { out_sb.append(".wasm"); }
+        else if is_none_tgt { out_sb.append(".elf"); }
+    }
+
+    var ir_sb: StringBuilder = StringBuilder.create();
+    defer ir_sb.destroy();
+    ir_sb.append("build/");
+    ir_sb.append_raw(mf.mod_name_p(), mf.mod_name_l());
+    if suffix.len > 0 { ir_sb.append(suffix); }
+    if is_macos_tgt { ir_sb.append(".o"); }
+    else { ir_sb.append(".ll"); }
+
+    out.write("[ccb] Compiling ");
+    out.write_raw(mf.mod_name_p(), mf.mod_name_l());
+    out.write(" ("); out.write_raw(entry_p, entry_l);
+    out.write(" -> "); out.write_raw(out_sb.buf, out_sb.len);
+    out.write(", target="); out.write_raw(tgt_p, tgt_l);
+    out.write(", -"); out.write_raw(opt_p, opt_l);
+    out.writeln(")");
+
+    // 4. Assemble mireliac argv
+    var cargv: Vec = Vec.create(32);
+    defer cargv.destroy();
+    cargv.push(compiler_p);
+    cargv.push(entry_p);
+    cargv.push(mf.p_dup_lit("--target"));
+    cargv.push(mf.p_dup(tgt_p, tgt_l));
+    if !is_macos_tgt {
+        cargv.push(mf.p_dup_lit("--backend"));
+        cargv.push(mf.p_dup_lit("llvm"));
+    }
+    cargv.push(mf.p_dup_lit("--opt"));
+    cargv.push(mf.p_dup(opt_p, opt_l));
+    if emit_obj == 1 {
+        cargv.push(mf.p_dup_lit("--emit-obj"));
+    }
+    if no_entry == 1 {
+        cargv.push(mf.p_dup_lit("--no-entry"));
+    }
+    if lscript_p != 0 && lscript_l > 0 {
+        cargv.push(mf.p_dup_lit("-T"));
+        cargv.push(mf.p_dup(lscript_p, lscript_l));
+    }
+    var li: i64 = 0;
+    while li < extra_links.len {
+        cargv.push(mf.p_dup_lit("--link"));
+        cargv.push(extra_links.get(li));
+        li += 1;
+    }
+    cargv.push(mf.p_dup_lit("-o"));
+    cargv.push(ir_sb.to_cstr());
+    cargv.push(mf.p_dup_lit("--build"));
+    cargv.push(out_sb.to_cstr());
+    cargv.push(0);
+
+    let (rc, perr): (i64, Error) = Process.run_argv(compiler_p, cargv.data);
+    if perr.is_err() || rc != 0 {
+        err.writeln("[ccb] Build failed.");
+        return 1;
+    }
+
+    g_last_built_exe_p = mf.p_dup(out_sb.buf, out_sb.len);
+    g_last_built_exe_l = out_sb.len;
+    out.write("[ccb] Finished -> "); out.write_raw(g_last_built_exe_p, g_last_built_exe_l); out.writeln("");
+    return 0;
+}
+
+fn cmd_run(args: Args) -> i64 {
+    let err: File = File.stderr();
+    let brc: i64 = do_build(args, 0, 0, "");
+    if brc != 0 { return brc; }
+
+    var rargv: Vec = Vec.create(32);
+    defer rargv.destroy();
+    rargv.push(g_last_built_exe_p);
+
+    // Forward arguments after `--`
+    var ai: i64 = 2;
+    var passthrough: i64 = 0;
+    while ai < args.count() {
+        if passthrough == 1 {
+            rargv.push(args.get_cstr(ai));
+        } else if args.eq(ai, "--") {
+            passthrough = 1;
+        }
+        ai += 1;
+    }
+    rargv.push(0);
+
+    let (rc, perr): (i64, Error) = Process.run_argv(g_last_built_exe_p, rargv.data);
+    if perr.is_err() {
+        err.writeln("[ccb] Failed to execute built binary.");
+        return 1;
+    }
+    return rc;
+}
+
+fn cmd_test(args: Args) -> i64 {
+    let err: File = File.stderr();
+    if !mf.load_manifest_file("mirelia.json") {
+        err.writeln("[ccb] Error: mirelia.json not found.");
+        return 1;
+    }
+    let brc: i64 = do_build(args, mf.mod_test_p(), mf.mod_test_l(), "_test");
+    if brc != 0 { return brc; }
+
+    var rargv: Vec = Vec.create(4);
+    defer rargv.destroy();
+    rargv.push(g_last_built_exe_p);
+    rargv.push(0);
+    let (rc, perr): (i64, Error) = Process.run_argv(g_last_built_exe_p, rargv.data);
+    if perr.is_err() { return 1; }
+    return rc;
+}
+
+fn cmd_clean() -> i64 {
+    let out: File = File.stdout();
+    var cmd: StringBuilder = StringBuilder.create();
+    defer cmd.destroy();
+    if rt.is_windows() {
+        cmd.append("rmdir /s /q build 2>nul");
+    } else {
+        cmd.append("rm -rf build");
+    }
+    run_shell_cmd(cmd.to_cstr());
+    out.writeln("[ccb] Cleaned build/ directory.");
+    return 0;
+}
+
+fn cmd_target(args: Args) -> i64 {
+    let err: File = File.stderr();
+    let compiler_p: i64 = resolve_mireliac(args.get_cstr(0), 0);
+    if compiler_p == 0 {
+        err.writeln("[ccb] Error: could not locate 'mireliac'.");
+        return 1;
+    }
+    var argv: Vec = Vec.create(16);
+    defer argv.destroy();
+    argv.push(compiler_p);
+    var i: i64 = 1;
+    while i < args.count() {
+        argv.push(args.get_cstr(i));
+        i += 1;
+    }
+    argv.push(0);
+    let (rc, perr): (i64, Error) = Process.run_argv(compiler_p, argv.data);
+    if perr.is_err() { return 1; }
+    return rc;
+}
+
+fn print_help(out: File) -> void {
+    out.writeln("CCB — Cross-platform Code Builder for Mirelia v0.1.0");
+    out.writeln("");
+    out.writeln("Usage: ccb <command> [options]");
+    out.writeln("");
+    out.writeln("Project & Build:");
+    out.writeln("  new <name> [--target <t>]        Create a new Mirelia project directory");
+    out.writeln("  init [name] [--entry <f>]        Initialize mirelia.json in current directory");
+    out.writeln("  build [options]                  Fetch deps, assemble, and build from mirelia.json");
+    out.writeln("  run [build-opts] [-- args...]    Build and run the project executable");
+    out.writeln("  test [build-opts]                Build and run test_entry (default tests/test.mirs)");
+    out.writeln("  clean                            Remove build/ artifacts");
+    out.writeln("");
+    out.writeln("Dependencies:");
+    out.writeln("  add <mod>[@ver] [--url <git>]    Fetch and add a dependency to mirelia.json + lock");
+    out.writeln("  add --local <mod> <dir>          Link a local dependency path");
+    out.writeln("  remove <mod>                     Remove a dependency");
+    out.writeln("  install                          Install all dependencies into shared cache");
+    out.writeln("  list                             Show project manifest and dependencies");
+    out.writeln("");
+    out.writeln("Targets:");
+    out.writeln("  target <list|check|install|uninstall>  Manage cross-compilation targets");
+    out.writeln("");
+    out.writeln("Build Options:");
+    out.writeln("  --target <triple|target.json>    Cross-compile for target (default: host)");
+    out.writeln("  --release / --debug / --opt O0..O3");
+    out.writeln("  -o <output>  -T <linker.ld>  --emit-obj  --no-entry  --link <arg>");
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let args: Args = Args.load();
+    let out: File = File.stdout();
+    let err: File = File.stderr();
+
+    if args.count() < 2 || args.eq(1, "--help") || args.eq(1, "-h") || args.eq(1, "help") {
+        print_help(out);
+        return 0;
+    }
+    if args.eq(1, "--version") || args.eq(1, "-V") {
+        out.write("ccb 0.1.0 (host=");
+        out.write(rt.host_target());
+        out.writeln(")");
+        return 0;
+    }
+    if args.eq(1, "init") { return cmd_init(args); }
+    if args.eq(1, "new") { return cmd_new(args); }
+    if args.eq(1, "add") { return cmd_add(args); }
+    if args.eq(1, "remove") { return cmd_remove(args); }
+    if args.eq(1, "install") || args.eq(1, "fetch") { return cmd_install(); }
+    if args.eq(1, "list") { return cmd_list(); }
+    if args.eq(1, "build") { return do_build(args, 0, 0, ""); }
+    if args.eq(1, "run") { return cmd_run(args); }
+    if args.eq(1, "test") { return cmd_test(args); }
+    if args.eq(1, "clean") { return cmd_clean(); }
+    if args.eq(1, "target") { return cmd_target(args); }
+
+    err.write("[ccb] Unknown command: ");
+    err.write_raw(args.get_cstr(1), args.get_len(1));
+    err.writeln(". Run `ccb --help` for usage.");
+    return 1;
+}

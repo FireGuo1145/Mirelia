@@ -1,0 +1,738 @@
+// ccb/manifest.mirs
+// CCB (Cross-platform Code Builder) 清单与依赖解析核心模块
+// 由 ccb 可执行程序与 mireliac 编译器共享，零重复代码、零 libc
+
+import * as rt from "std/rt";
+import { Env } from "std/env";
+import { Fs, ReadResult } from "std/fs";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
+import { Error } from "std/err";
+
+export const MAX_PKGS: i64 = 128;
+
+var g_pkg_inited: i64 = 0;
+
+// 当前项目的 mirelia.json 字段
+var g_mod_name_p: i64 = 0;
+var g_mod_name_l: i64 = 0;
+var g_mod_ver_p: i64 = 0;
+var g_mod_ver_l: i64 = 0;
+var g_mod_entry_p: i64 = 0;
+var g_mod_entry_l: i64 = 0;
+var g_mod_root_p: i64 = 0;
+var g_mod_root_l: i64 = 0;
+var g_mod_out_p: i64 = 0;
+var g_mod_out_l: i64 = 0;
+var g_mod_target_p: i64 = 0;
+var g_mod_target_l: i64 = 0;
+var g_mod_opt_p: i64 = 0;
+var g_mod_opt_l: i64 = 0;
+var g_mod_lscript_p: i64 = 0;
+var g_mod_lscript_l: i64 = 0;
+var g_mod_test_p: i64 = 0;
+var g_mod_test_l: i64 = 0;
+
+// dependencies: name -> version
+var g_dep_np: i64 = 0;
+var g_dep_nl: i64 = 0;
+var g_dep_vp: i64 = 0;
+var g_dep_vl: i64 = 0;
+var g_dep_n: i64 = 0;
+
+// replace: name -> local_path
+var g_rep_np: i64 = 0;
+var g_rep_nl: i64 = 0;
+var g_rep_pp: i64 = 0;
+var g_rep_pl: i64 = 0;
+var g_rep_n: i64 = 0;
+
+// lockfile: name -> (version, commit, url)
+var g_lk_np: i64 = 0;
+var g_lk_nl: i64 = 0;
+var g_lk_vp: i64 = 0;
+var g_lk_vl: i64 = 0;
+var g_lk_cp: i64 = 0;
+var g_lk_cl: i64 = 0;
+var g_lk_up: i64 = 0;
+var g_lk_ul: i64 = 0;
+var g_lk_n: i64 = 0;
+
+export fn reset_manifest(name_p: i64, name_l: i64) -> void {
+    pkg_init_tables();
+    g_mod_name_p = p_dup(name_p, name_l); g_mod_name_l = name_l;
+    g_mod_ver_p = p_dup_lit("0.1.0"); g_mod_ver_l = 5;
+    g_mod_entry_p = p_dup_lit("src/main.mirs"); g_mod_entry_l = 13;
+    g_mod_root_p = p_dup_lit("src"); g_mod_root_l = 3;
+    g_mod_out_p = 0; g_mod_out_l = 0;
+    g_mod_target_p = 0; g_mod_target_l = 0;
+    g_mod_opt_p = 0; g_mod_opt_l = 0;
+    g_mod_lscript_p = 0; g_mod_lscript_l = 0;
+    g_mod_test_p = p_dup_lit("tests/test.mirs"); g_mod_test_l = 15;
+    g_dep_n = 0;
+    g_rep_n = 0;
+}
+
+export fn set_mod_entry(p: i64, l: i64) -> void { g_mod_entry_p = p_dup(p, l); g_mod_entry_l = l; }
+export fn set_mod_root(p: i64, l: i64) -> void { g_mod_root_p = p_dup(p, l); g_mod_root_l = l; }
+export fn set_mod_target(p: i64, l: i64) -> void { g_mod_target_p = p_dup(p, l); g_mod_target_l = l; }
+
+export fn mod_name_p() -> i64 { return g_mod_name_p; }
+export fn mod_name_l() -> i64 { return g_mod_name_l; }
+export fn mod_ver_p() -> i64 { return g_mod_ver_p; }
+export fn mod_ver_l() -> i64 { return g_mod_ver_l; }
+export fn mod_entry_p() -> i64 { return g_mod_entry_p; }
+export fn mod_entry_l() -> i64 { return g_mod_entry_l; }
+export fn mod_root_p() -> i64 { return g_mod_root_p; }
+export fn mod_root_l() -> i64 { return g_mod_root_l; }
+export fn mod_out_p() -> i64 { return g_mod_out_p; }
+export fn mod_out_l() -> i64 { return g_mod_out_l; }
+export fn mod_target_p() -> i64 { return g_mod_target_p; }
+export fn mod_target_l() -> i64 { return g_mod_target_l; }
+export fn mod_opt_p() -> i64 { return g_mod_opt_p; }
+export fn mod_opt_l() -> i64 { return g_mod_opt_l; }
+export fn mod_lscript_p() -> i64 { return g_mod_lscript_p; }
+export fn mod_lscript_l() -> i64 { return g_mod_lscript_l; }
+export fn mod_test_p() -> i64 { return g_mod_test_p; }
+export fn mod_test_l() -> i64 { return g_mod_test_l; }
+
+export fn dep_count() -> i64 { return g_dep_n; }
+export fn dep_np(i: i64) -> i64 { return p_get(g_dep_np, i); }
+export fn dep_nl(i: i64) -> i64 { return p_get(g_dep_nl, i); }
+export fn dep_vp(i: i64) -> i64 { return p_get(g_dep_vp, i); }
+export fn dep_vl(i: i64) -> i64 { return p_get(g_dep_vl, i); }
+
+export fn rep_count() -> i64 { return g_rep_n; }
+export fn rep_np(i: i64) -> i64 { return p_get(g_rep_np, i); }
+export fn rep_nl(i: i64) -> i64 { return p_get(g_rep_nl, i); }
+export fn rep_pp(i: i64) -> i64 { return p_get(g_rep_pp, i); }
+export fn rep_pl(i: i64) -> i64 { return p_get(g_rep_pl, i); }
+
+export fn lk_count() -> i64 { return g_lk_n; }
+export fn lk_np(i: i64) -> i64 { return p_get(g_lk_np, i); }
+export fn lk_nl(i: i64) -> i64 { return p_get(g_lk_nl, i); }
+export fn lk_up(i: i64) -> i64 { return p_get(g_lk_up, i); }
+export fn lk_ul(i: i64) -> i64 { return p_get(g_lk_ul, i); }
+
+export fn remove_pkg(tp: i64, tl: i64) -> void {
+    var i: i64 = 0; var out_n: i64 = 0;
+    while i < g_dep_n {
+        if !raw_eq(p_get(g_dep_np, i), p_get(g_dep_nl, i), tp, tl) {
+            p_set(g_dep_np, out_n, p_get(g_dep_np, i));
+            p_set(g_dep_nl, out_n, p_get(g_dep_nl, i));
+            p_set(g_dep_vp, out_n, p_get(g_dep_vp, i));
+            p_set(g_dep_vl, out_n, p_get(g_dep_vl, i));
+            out_n += 1;
+        }
+        i += 1;
+    }
+    g_dep_n = out_n;
+
+    var j: i64 = 0; var out_r: i64 = 0;
+    while j < g_rep_n {
+        if !raw_eq(p_get(g_rep_np, j), p_get(g_rep_nl, j), tp, tl) {
+            p_set(g_rep_np, out_r, p_get(g_rep_np, j));
+            p_set(g_rep_nl, out_r, p_get(g_rep_nl, j));
+            p_set(g_rep_pp, out_r, p_get(g_rep_pp, j));
+            p_set(g_rep_pl, out_r, p_get(g_rep_pl, j));
+            out_r += 1;
+        }
+        j += 1;
+    }
+    g_rep_n = out_r;
+
+    var k: i64 = 0; var out_l: i64 = 0;
+    while k < g_lk_n {
+        if !raw_eq(p_get(g_lk_np, k), p_get(g_lk_nl, k), tp, tl) {
+            p_set(g_lk_np, out_l, p_get(g_lk_np, k)); p_set(g_lk_nl, out_l, p_get(g_lk_nl, k));
+            p_set(g_lk_vp, out_l, p_get(g_lk_vp, k)); p_set(g_lk_vl, out_l, p_get(g_lk_vl, k));
+            p_set(g_lk_cp, out_l, p_get(g_lk_cp, k)); p_set(g_lk_cl, out_l, p_get(g_lk_cl, k));
+            p_set(g_lk_up, out_l, p_get(g_lk_up, k)); p_set(g_lk_ul, out_l, p_get(g_lk_ul, k));
+            out_l += 1;
+        }
+        k += 1;
+    }
+    g_lk_n = out_l;
+}
+
+// 字符串持久化 Arena
+var g_str_arena: i64 = 0;
+var g_str_off: i64 = 0;
+
+export fn p_get(base: i64, idx: i64) -> i64 { return load_u64(base + idx * 8); }
+export fn p_set(base: i64, idx: i64, v: i64) -> void { store_u64(base + idx * 8, v); }
+
+fn p_alloc_arr(n: i64) -> i64 {
+    let b: i64 = ((n * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(b);
+    memset(p, 0, b);
+    return p;
+}
+
+export fn p_dup(ptr: i64, len: i64) -> i64 {
+    if g_str_arena == 0 {
+        g_str_arena = alloc_pages(1048576);
+        g_str_off = 0;
+    }
+    let aligned: i64 = ((len + 1 + 7) / 8) * 8;
+    let dst: i64 = g_str_arena + g_str_off;
+    g_str_off += aligned;
+    if len > 0 { memcpy(dst, ptr, len); }
+    store_u8(dst + len, 0);
+    return dst;
+}
+
+export fn p_dup_lit(s: []u8) -> i64 {
+    return p_dup(s.ptr as i64, s.len as i64);
+}
+
+export fn pkg_init_tables() -> void {
+    if g_pkg_inited == 1 { return; }
+    g_pkg_inited = 1;
+    g_dep_np = p_alloc_arr(MAX_PKGS);
+    g_dep_nl = p_alloc_arr(MAX_PKGS);
+    g_dep_vp = p_alloc_arr(MAX_PKGS);
+    g_dep_vl = p_alloc_arr(MAX_PKGS);
+
+    g_rep_np = p_alloc_arr(MAX_PKGS);
+    g_rep_nl = p_alloc_arr(MAX_PKGS);
+    g_rep_pp = p_alloc_arr(MAX_PKGS);
+    g_rep_pl = p_alloc_arr(MAX_PKGS);
+
+    g_lk_np = p_alloc_arr(MAX_PKGS);
+    g_lk_nl = p_alloc_arr(MAX_PKGS);
+    g_lk_vp = p_alloc_arr(MAX_PKGS);
+    g_lk_vl = p_alloc_arr(MAX_PKGS);
+    g_lk_cp = p_alloc_arr(MAX_PKGS);
+    g_lk_cl = p_alloc_arr(MAX_PKGS);
+    g_lk_up = p_alloc_arr(MAX_PKGS);
+    g_lk_ul = p_alloc_arr(MAX_PKGS);
+}
+
+fn is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn skip_ws(buf: i64, end: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < end && is_ws(load_u8(buf + i)) { i += 1; }
+    return i;
+}
+
+fn skip_json_val(buf: i64, end: i64, pos: i64) -> i64 {
+    var i: i64 = skip_ws(buf, end, pos);
+    if i >= end { return end; }
+    let c: i64 = load_u8(buf + i);
+    if c == '"' {
+        i += 1;
+        while i < end {
+            let ci: i64 = load_u8(buf + i);
+            if ci == '\\' { i += 2; continue; }
+            if ci == '"' { return i + 1; }
+            i += 1;
+        }
+        return end;
+    }
+    if c == '{' || c == '[' {
+        var depth: i64 = 0;
+        var in_s: i64 = 0;
+        while i < end {
+            let ci2: i64 = load_u8(buf + i);
+            if in_s == 1 {
+                if ci2 == '\\' { i += 2; continue; }
+                if ci2 == '"' { in_s = 0; }
+                i += 1;
+                continue;
+            }
+            if ci2 == '"' { in_s = 1; i += 1; continue; }
+            if ci2 == '{' || ci2 == '[' { depth += 1; }
+            else if ci2 == '}' || ci2 == ']' {
+                depth -= 1;
+                if depth == 0 { return i + 1; }
+            }
+            i += 1;
+        }
+        return end;
+    }
+    while i < end {
+        let ci3: i64 = load_u8(buf + i);
+        if ci3 == ',' || ci3 == '}' || ci3 == ']' || is_ws(ci3) { break; }
+        i += 1;
+    }
+    return i;
+}
+
+export struct JsonSpan {
+    ptr: i64,
+    len: i64,
+    next: i64,
+}
+
+export fn read_json_str(buf: i64, end: i64, pos: i64) -> JsonSpan {
+    var i: i64 = skip_ws(buf, end, pos);
+    if i >= end || load_u8(buf + i) != '"' {
+        return JsonSpan { ptr: 0, len: 0, next: i };
+    }
+    let s: i64 = i + 1;
+    i = s;
+    while i < end {
+        let c: i64 = load_u8(buf + i);
+        if c == '\\' { i += 2; continue; }
+        if c == '"' {
+            return JsonSpan { ptr: buf + s, len: i - s, next: i + 1 };
+        }
+        i += 1;
+    }
+    return JsonSpan { ptr: 0, len: 0, next: end };
+}
+
+export fn find_obj_key(buf: i64, obj_s: i64, obj_e: i64, key: []u8) -> i64 {
+    var i: i64 = skip_ws(buf, obj_e, obj_s);
+    if i >= obj_e || load_u8(buf + i) != '{' { return -1; }
+    i += 1;
+    while i < obj_e {
+        i = skip_ws(buf, obj_e, i);
+        if i >= obj_e || load_u8(buf + i) == '}' { break; }
+        let ks: JsonSpan = read_json_str(buf, obj_e, i);
+        if ks.ptr == 0 { break; }
+        i = skip_ws(buf, obj_e, ks.next);
+        if i >= obj_e || load_u8(buf + i) != ':' { break; }
+        let vpos: i64 = skip_ws(buf, obj_e, i + 1);
+        if raw_eq(ks.ptr, ks.len, key.ptr as i64, key.len as i64) {
+            return vpos;
+        }
+        i = skip_ws(buf, obj_e, skip_json_val(buf, obj_e, vpos));
+        if i < obj_e && load_u8(buf + i) == ',' { i += 1; }
+    }
+    return -1;
+}
+
+// =============================================================================
+// 全局共享缓存目录 (~/.mirelia/pkg/mod 或 $MIRELIA_CACHE)
+// =============================================================================
+
+export fn cache_root_dir() -> StringBuilder {
+    var sb: StringBuilder = StringBuilder.create();
+    let custom: i64 = Env.get_cstr("MIRELIA_CACHE");
+    if custom != 0 {
+        let clen: i64 = cstr_len(custom);
+        if clen > 0 {
+            sb.append_raw(custom, clen);
+            return sb;
+        }
+    }
+    let home: i64 = Env.get_cstr("HOME");
+    if home != 0 {
+        let hlen: i64 = cstr_len(home);
+        if hlen > 0 {
+            sb.append_raw(home, hlen);
+            sb.append("/.mirelia/pkg/mod");
+            return sb;
+        }
+    }
+    if rt.is_windows() {
+        let up: i64 = Env.get_cstr("USERPROFILE");
+        if up != 0 {
+            let upl: i64 = cstr_len(up);
+            if upl > 0 {
+                sb.append_raw(up, upl);
+                sb.append("/.mirelia/pkg/mod");
+                return sb;
+            }
+        }
+        let tmp: i64 = Env.get_cstr("TEMP");
+        if tmp != 0 {
+            let tl: i64 = cstr_len(tmp);
+            if tl > 0 {
+                sb.append_raw(tmp, tl);
+                sb.append("/.mirelia/pkg/mod");
+                return sb;
+            }
+        }
+        sb.append(".mirelia/pkg/mod");
+        return sb;
+    }
+    sb.append("/tmp/.mirelia/pkg/mod");
+    return sb;
+}
+
+export fn cache_pkg_dir(mod_p: i64, mod_l: i64, ver_p: i64, ver_l: i64) -> StringBuilder {
+    var sb: StringBuilder = cache_root_dir();
+    sb.append_byte('/');
+    sb.append_raw(mod_p, mod_l);
+    sb.append_byte('@');
+    sb.append_raw(ver_p, ver_l);
+    return sb;
+}
+
+// =============================================================================
+// 读写 mirelia.json 与 mirelia.lock
+// =============================================================================
+
+export fn set_dep(np: i64, nl: i64, vp: i64, vl: i64) -> void {
+    var i: i64 = 0;
+    while i < g_dep_n {
+        if raw_eq(p_get(g_dep_np, i), p_get(g_dep_nl, i), np, nl) {
+            p_set(g_dep_vp, i, p_dup(vp, vl));
+            p_set(g_dep_vl, i, vl);
+            return;
+        }
+        i += 1;
+    }
+    if g_dep_n >= MAX_PKGS { return; }
+    p_set(g_dep_np, g_dep_n, p_dup(np, nl));
+    p_set(g_dep_nl, g_dep_n, nl);
+    p_set(g_dep_vp, g_dep_n, p_dup(vp, vl));
+    p_set(g_dep_vl, g_dep_n, vl);
+    g_dep_n += 1;
+}
+
+export fn set_replace(np: i64, nl: i64, pp: i64, pl: i64) -> void {
+    var i: i64 = 0;
+    while i < g_rep_n {
+        if raw_eq(p_get(g_rep_np, i), p_get(g_rep_nl, i), np, nl) {
+            p_set(g_rep_pp, i, p_dup(pp, pl));
+            p_set(g_rep_pl, i, pl);
+            return;
+        }
+        i += 1;
+    }
+    if g_rep_n >= MAX_PKGS { return; }
+    p_set(g_rep_np, g_rep_n, p_dup(np, nl));
+    p_set(g_rep_nl, g_rep_n, nl);
+    p_set(g_rep_pp, g_rep_n, p_dup(pp, pl));
+    p_set(g_rep_pl, g_rep_n, pl);
+    g_rep_n += 1;
+}
+
+export fn set_lock(np: i64, nl: i64, vp: i64, vl: i64, cp: i64, cl: i64, up: i64, ul: i64) -> void {
+    var i: i64 = 0;
+    while i < g_lk_n {
+        if raw_eq(p_get(g_lk_np, i), p_get(g_lk_nl, i), np, nl) {
+            p_set(g_lk_vp, i, p_dup(vp, vl)); p_set(g_lk_vl, i, vl);
+            p_set(g_lk_cp, i, p_dup(cp, cl)); p_set(g_lk_cl, i, cl);
+            p_set(g_lk_up, i, p_dup(up, ul)); p_set(g_lk_ul, i, ul);
+            return;
+        }
+        i += 1;
+    }
+    if g_lk_n >= MAX_PKGS { return; }
+    p_set(g_lk_np, g_lk_n, p_dup(np, nl)); p_set(g_lk_nl, g_lk_n, nl);
+    p_set(g_lk_vp, g_lk_n, p_dup(vp, vl)); p_set(g_lk_vl, g_lk_n, vl);
+    p_set(g_lk_cp, g_lk_n, p_dup(cp, cl)); p_set(g_lk_cl, g_lk_n, cl);
+    p_set(g_lk_up, g_lk_n, p_dup(up, ul)); p_set(g_lk_ul, g_lk_n, ul);
+    g_lk_n += 1;
+}
+
+export fn load_manifest_file(path: []u8) -> bool {
+    pkg_init_tables();
+    g_mod_name_p = p_dup_lit("mirelia-app"); g_mod_name_l = 11;
+    g_mod_ver_p = p_dup_lit("0.1.0"); g_mod_ver_l = 5;
+    g_mod_entry_p = p_dup_lit("src/main.mirs"); g_mod_entry_l = 13;
+    g_mod_root_p = p_dup_lit("src"); g_mod_root_l = 3;
+    g_mod_out_p = 0; g_mod_out_l = 0;
+    g_mod_target_p = 0; g_mod_target_l = 0;
+    g_mod_opt_p = 0; g_mod_opt_l = 0;
+    g_mod_lscript_p = 0; g_mod_lscript_l = 0;
+    g_mod_test_p = p_dup_lit("tests/test.mirs"); g_mod_test_l = 15;
+    g_dep_n = 0;
+    g_rep_n = 0;
+
+    let (rd, rerr): (ReadResult, Error) = Fs.read_file(path);
+    if rerr.is_err() || rd.buf == 0 { return false; }
+    defer Fs.free_read_result(rd);
+
+    let b: i64 = rd.buf;
+    let e: i64 = rd.len;
+
+    let np: i64 = find_obj_key(b, 0, e, "name");
+    if np >= 0 {
+        let s: JsonSpan = read_json_str(b, e, np);
+        if s.ptr != 0 { g_mod_name_p = p_dup(s.ptr, s.len); g_mod_name_l = s.len; }
+    }
+    let vp: i64 = find_obj_key(b, 0, e, "version");
+    if vp >= 0 {
+        let s2: JsonSpan = read_json_str(b, e, vp);
+        if s2.ptr != 0 { g_mod_ver_p = p_dup(s2.ptr, s2.len); g_mod_ver_l = s2.len; }
+    }
+    let ep: i64 = find_obj_key(b, 0, e, "entry");
+    if ep >= 0 {
+        let s3: JsonSpan = read_json_str(b, e, ep);
+        if s3.ptr != 0 { g_mod_entry_p = p_dup(s3.ptr, s3.len); g_mod_entry_l = s3.len; }
+    }
+    let rp: i64 = find_obj_key(b, 0, e, "root");
+    if rp >= 0 {
+        let s4: JsonSpan = read_json_str(b, e, rp);
+        if s4.ptr != 0 { g_mod_root_p = p_dup(s4.ptr, s4.len); g_mod_root_l = s4.len; }
+    }
+    let op: i64 = find_obj_key(b, 0, e, "out");
+    if op >= 0 {
+        let s5: JsonSpan = read_json_str(b, e, op);
+        if s5.ptr != 0 && s5.len > 0 { g_mod_out_p = p_dup(s5.ptr, s5.len); g_mod_out_l = s5.len; }
+    }
+    let tp: i64 = find_obj_key(b, 0, e, "target");
+    if tp >= 0 {
+        let s6: JsonSpan = read_json_str(b, e, tp);
+        if s6.ptr != 0 && s6.len > 0 { g_mod_target_p = p_dup(s6.ptr, s6.len); g_mod_target_l = s6.len; }
+    }
+    let optp: i64 = find_obj_key(b, 0, e, "opt");
+    if optp >= 0 {
+        let s7: JsonSpan = read_json_str(b, e, optp);
+        if s7.ptr != 0 && s7.len > 0 { g_mod_opt_p = p_dup(s7.ptr, s7.len); g_mod_opt_l = s7.len; }
+    }
+    let lsp: i64 = find_obj_key(b, 0, e, "linker_script");
+    if lsp >= 0 {
+        let s8: JsonSpan = read_json_str(b, e, lsp);
+        if s8.ptr != 0 && s8.len > 0 { g_mod_lscript_p = p_dup(s8.ptr, s8.len); g_mod_lscript_l = s8.len; }
+    }
+    let testp: i64 = find_obj_key(b, 0, e, "test_entry");
+    if testp >= 0 {
+        let s9: JsonSpan = read_json_str(b, e, testp);
+        if s9.ptr != 0 && s9.len > 0 { g_mod_test_p = p_dup(s9.ptr, s9.len); g_mod_test_l = s9.len; }
+    }
+
+    let dpos: i64 = find_obj_key(b, 0, e, "dependencies");
+    if dpos >= 0 && load_u8(b + dpos) == '{' {
+        let dend: i64 = skip_json_val(b, e, dpos);
+        var i: i64 = dpos + 1;
+        while i < dend {
+            i = skip_ws(b, dend, i);
+            if i >= dend || load_u8(b + i) == '}' { break; }
+            let ks: JsonSpan = read_json_str(b, dend, i);
+            if ks.ptr == 0 { break; }
+            i = skip_ws(b, dend, ks.next);
+            if i >= dend || load_u8(b + i) != ':' { break; }
+            let vs: JsonSpan = read_json_str(b, dend, i + 1);
+            if vs.ptr != 0 { set_dep(ks.ptr, ks.len, vs.ptr, vs.len); }
+            i = skip_ws(b, dend, vs.next);
+            if i < dend && load_u8(b + i) == ',' { i += 1; }
+        }
+    }
+
+    let rpos: i64 = find_obj_key(b, 0, e, "replace");
+    if rpos >= 0 && load_u8(b + rpos) == '{' {
+        let rend: i64 = skip_json_val(b, e, rpos);
+        var j: i64 = rpos + 1;
+        while j < rend {
+            j = skip_ws(b, rend, j);
+            if j >= rend || load_u8(b + j) == '}' { break; }
+            let ks2: JsonSpan = read_json_str(b, rend, j);
+            if ks2.ptr == 0 { break; }
+            j = skip_ws(b, rend, ks2.next);
+            if j >= rend || load_u8(b + j) != ':' { break; }
+            let vs2: JsonSpan = read_json_str(b, rend, j + 1);
+            if vs2.ptr != 0 { set_replace(ks2.ptr, ks2.len, vs2.ptr, vs2.len); }
+            j = skip_ws(b, rend, vs2.next);
+            if j < rend && load_u8(b + j) == ',' { j += 1; }
+        }
+    }
+    return true;
+}
+
+export fn save_manifest_file(path: []u8) -> Error {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append("{\n  \"name\": \""); sb.append_raw(g_mod_name_p, g_mod_name_l); sb.append("\",\n");
+    sb.append("  \"version\": \""); sb.append_raw(g_mod_ver_p, g_mod_ver_l); sb.append("\",\n");
+    sb.append("  \"entry\": \""); sb.append_raw(g_mod_entry_p, g_mod_entry_l); sb.append("\",\n");
+    sb.append("  \"root\": \""); sb.append_raw(g_mod_root_p, g_mod_root_l); sb.append("\"");
+    if g_mod_out_l > 0 {
+        sb.append(",\n  \"out\": \""); sb.append_raw(g_mod_out_p, g_mod_out_l); sb.append("\"");
+    }
+    if g_mod_target_l > 0 {
+        sb.append(",\n  \"target\": \""); sb.append_raw(g_mod_target_p, g_mod_target_l); sb.append("\"");
+    }
+    if g_mod_opt_l > 0 {
+        sb.append(",\n  \"opt\": \""); sb.append_raw(g_mod_opt_p, g_mod_opt_l); sb.append("\"");
+    }
+    if g_mod_lscript_l > 0 {
+        sb.append(",\n  \"linker_script\": \""); sb.append_raw(g_mod_lscript_p, g_mod_lscript_l); sb.append("\"");
+    }
+    sb.append(",\n  \"dependencies\": {");
+    var i: i64 = 0;
+    while i < g_dep_n {
+        if i > 0 { sb.append_byte(','); }
+        sb.append("\n    \""); sb.append_raw(p_get(g_dep_np, i), p_get(g_dep_nl, i));
+        sb.append("\": \""); sb.append_raw(p_get(g_dep_vp, i), p_get(g_dep_vl, i)); sb.append_byte('"');
+        i += 1;
+    }
+    if g_dep_n > 0 { sb.append("\n  "); }
+    sb.append("}");
+    if g_rep_n > 0 {
+        sb.append(",\n  \"replace\": {");
+        var j: i64 = 0;
+        while j < g_rep_n {
+            if j > 0 { sb.append_byte(','); }
+            sb.append("\n    \""); sb.append_raw(p_get(g_rep_np, j), p_get(g_rep_nl, j));
+            sb.append("\": \""); sb.append_raw(p_get(g_rep_pp, j), p_get(g_rep_pl, j)); sb.append_byte('"');
+            j += 1;
+        }
+        sb.append("\n  }");
+    }
+    sb.append("\n}\n");
+
+    var psb: StringBuilder = StringBuilder.create();
+    defer psb.destroy();
+    psb.append(path);
+    let (_, werr): (i64, Error) = Fs.write_all_cstr(psb.to_cstr(), sb.buf, sb.len);
+    return werr;
+}
+
+export fn load_lock_file(path: []u8) -> bool {
+    pkg_init_tables();
+    g_lk_n = 0;
+    let (rd, rerr): (ReadResult, Error) = Fs.read_file(path);
+    if rerr.is_err() || rd.buf == 0 { return false; }
+    defer Fs.free_read_result(rd);
+
+    let b: i64 = rd.buf;
+    let e: i64 = rd.len;
+    let ppos: i64 = find_obj_key(b, 0, e, "packages");
+    if ppos < 0 || load_u8(b + ppos) != '{' { return true; }
+    let pend: i64 = skip_json_val(b, e, ppos);
+    var i: i64 = ppos + 1;
+    while i < pend {
+        i = skip_ws(b, pend, i);
+        if i >= pend || load_u8(b + i) == '}' { break; }
+        let ks: JsonSpan = read_json_str(b, pend, i);
+        if ks.ptr == 0 { break; }
+        i = skip_ws(b, pend, ks.next);
+        if i >= pend || load_u8(b + i) != ':' { break; }
+        let vpos: i64 = skip_ws(b, pend, i + 1);
+        let vend: i64 = skip_json_val(b, pend, vpos);
+        let v_p: i64 = find_obj_key(b, vpos, vend, "version");
+        let c_p: i64 = find_obj_key(b, vpos, vend, "commit");
+        let u_p: i64 = find_obj_key(b, vpos, vend, "url");
+        let vs: JsonSpan = read_json_str(b, vend, v_p);
+        let cs: JsonSpan = read_json_str(b, vend, c_p);
+        let us: JsonSpan = read_json_str(b, vend, u_p);
+        set_lock(ks.ptr, ks.len, vs.ptr, vs.len, cs.ptr, cs.len, us.ptr, us.len);
+        i = skip_ws(b, pend, vend);
+        if i < pend && load_u8(b + i) == ',' { i += 1; }
+    }
+    return true;
+}
+
+export fn save_lock_file(path: []u8) -> Error {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append("{\n  \"packages\": {");
+    var i: i64 = 0;
+    while i < g_lk_n {
+        if i > 0 { sb.append_byte(','); }
+        sb.append("\n    \""); sb.append_raw(p_get(g_lk_np, i), p_get(g_lk_nl, i)); sb.append("\": {\n");
+        sb.append("      \"version\": \""); sb.append_raw(p_get(g_lk_vp, i), p_get(g_lk_vl, i)); sb.append("\",\n");
+        sb.append("      \"commit\": \""); sb.append_raw(p_get(g_lk_cp, i), p_get(g_lk_cl, i)); sb.append("\",\n");
+        sb.append("      \"url\": \""); sb.append_raw(p_get(g_lk_up, i), p_get(g_lk_ul, i)); sb.append("\"\n    }");
+        i += 1;
+    }
+    if g_lk_n > 0 { sb.append("\n  "); }
+    sb.append("}\n}\n");
+
+    var psb: StringBuilder = StringBuilder.create();
+    defer psb.destroy();
+    psb.append(path);
+    let (_, werr): (i64, Error) = Fs.write_all_cstr(psb.to_cstr(), sb.buf, sb.len);
+    return werr;
+}
+
+// =============================================================================
+// 第三方包导入解析（供 mireliac 编译器与 LSP 使用，尊重目标包 mirelia.json 中的 entry / root）
+// =============================================================================
+
+export fn resolve_pkg_import(imp_p: i64, imp_l: i64) -> StringBuilder {
+    var empty: StringBuilder = StringBuilder.create();
+    if !load_manifest_file("mirelia.json") {
+        return empty;
+    }
+
+    var best_dir: StringBuilder = StringBuilder.create();
+    defer best_dir.destroy();
+    var best_plen: i64 = -1;
+
+    var ri: i64 = 0;
+    while ri < g_rep_n {
+        let np: i64 = p_get(g_rep_np, ri);
+        let nl: i64 = p_get(g_rep_nl, ri);
+        if nl <= imp_l && raw_eq(imp_p, nl, np, nl) && (nl == imp_l || load_u8(imp_p + nl) == '/') {
+            if nl > best_plen {
+                best_plen = nl;
+                best_dir.clear();
+                best_dir.append_raw(p_get(g_rep_pp, ri), p_get(g_rep_pl, ri));
+            }
+        }
+        ri += 1;
+    }
+
+    var di: i64 = 0;
+    while di < g_dep_n {
+        let np2: i64 = p_get(g_dep_np, di);
+        let nl2: i64 = p_get(g_dep_nl, di);
+        if nl2 <= imp_l && raw_eq(imp_p, nl2, np2, nl2) && (nl2 == imp_l || load_u8(imp_p + nl2) == '/') {
+            if nl2 > best_plen {
+                best_plen = nl2;
+                best_dir.clear();
+                var cdir: StringBuilder = cache_pkg_dir(np2, nl2, p_get(g_dep_vp, di), p_get(g_dep_vl, di));
+                best_dir.append_raw(cdir.buf, cdir.len);
+                cdir.destroy();
+            }
+        }
+        di += 1;
+    }
+
+    if best_plen < 0 || best_dir.len == 0 {
+        return empty;
+    }
+
+    var pkg_entry: StringBuilder = StringBuilder.create();
+    defer pkg_entry.destroy();
+    pkg_entry.append("src/mod.mirs");
+    var pkg_root: StringBuilder = StringBuilder.create();
+    defer pkg_root.destroy();
+    pkg_root.append("src");
+
+    var pjson: StringBuilder = StringBuilder.create();
+    defer pjson.destroy();
+    pjson.append_raw(best_dir.buf, best_dir.len);
+    pjson.append("/mirelia.json");
+
+    let (prd, perr): (ReadResult, Error) = Fs.read_all_cstr(pjson.to_cstr());
+    if perr.is_ok() && prd.buf != 0 {
+        let ep: i64 = find_obj_key(prd.buf, 0, prd.len, "entry");
+        if ep >= 0 {
+            let es: JsonSpan = read_json_str(prd.buf, prd.len, ep);
+            if es.ptr != 0 && es.len > 0 {
+                pkg_entry.clear();
+                pkg_entry.append_raw(es.ptr, es.len);
+            }
+        }
+        let rp: i64 = find_obj_key(prd.buf, 0, prd.len, "root");
+        if rp >= 0 {
+            let rs: JsonSpan = read_json_str(prd.buf, prd.len, rp);
+            if rs.ptr != 0 {
+                pkg_root.clear();
+                pkg_root.append_raw(rs.ptr, rs.len);
+            }
+        }
+        Fs.free_read_result(prd);
+    }
+
+    empty.append_raw(best_dir.buf, best_dir.len);
+    empty.append_byte('/');
+    if best_plen == imp_l {
+        empty.append_raw(pkg_entry.buf, pkg_entry.len);
+    } else {
+        if pkg_root.len > 0 && !raw_eq(pkg_root.buf, pkg_root.len, ".".ptr as i64, 1) {
+            empty.append_raw(pkg_root.buf, pkg_root.len);
+            empty.append_byte('/');
+        }
+        let sub_p: i64 = imp_p + best_plen + 1;
+        let sub_l: i64 = imp_l - best_plen - 1;
+        empty.append_raw(sub_p, sub_l);
+        if sub_l < 5 || !raw_eq(sub_p + sub_l - 5, 5, ".mirs".ptr as i64, 5) {
+            empty.append(".mirs");
+        }
+    }
+    return empty;
+}

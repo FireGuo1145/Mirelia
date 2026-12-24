@@ -15,7 +15,7 @@ import { alloc_pages, memcpy, PAGE_SIZE } from "std/mem";
 import * as tk from "./token.mirs";
 import * as asm_arm64 from "./asm_arm64.mirs";
 import * as lsp from "./lsp.mirs";
-import * as pkg from "./pkg.mirs";
+import * as pkg from "ccb/manifest.mirs";
 import * as sugar from "./sugar.mirs";
 
 // =============================================================================
@@ -841,6 +841,13 @@ fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_l
             sb.append_byte('/');
         }
         sb.append_raw(raw_ptr + 2, raw_len - 2);
+    } else if raw_len >= 3 && load_u8(raw_ptr) == '.' && load_u8(raw_ptr + 1) == '.' && load_u8(raw_ptr + 2) == '/' {
+        let dlen: i64 = dir_len_of(cur_path_ptr, cur_path_len);
+        if dlen > 0 {
+            sb.append_raw(cur_path_ptr, dlen);
+            sb.append_byte('/');
+        }
+        sb.append_raw(raw_ptr, raw_len);
     } else {
         var pkg_p: StringBuilder = pkg.resolve_pkg_import(raw_ptr, raw_len);
         if pkg_p.len > 0 {
@@ -6285,6 +6292,66 @@ fn main() -> i64 {
     let default_tdir: []u8 = "targets";
     g_targets_dir_ptr = default_tdir.ptr as i64;
     g_targets_dir_len = default_tdir.len as i64;
+
+    // Auto-discover std/ & targets/ relative to mireliac executable or $MIRELIA_HOME when running outside repo root
+    if !Fs.exists_cstr(make_cstr("std/rt.mirs")) {
+        let exe0: i64 = args.get_cstr(0);
+        if exe0 != 0 {
+            let exl: i64 = cstr_len(exe0);
+            var lsl: i64 = -1;
+            var k: i64 = 0;
+            while k < exl {
+                let ch: i64 = load_u8(exe0 + k);
+                if ch == '/' || ch == '\\' { lsl = k; }
+                k += 1;
+            }
+            if lsl > 0 {
+                // Check <exe_dir>/std/rt.mirs (release bundle)
+                var chk1: StringBuilder = StringBuilder.create();
+                chk1.append_raw(exe0, lsl); chk1.append("/std/rt.mirs");
+                if Fs.exists_cstr(chk1.to_cstr()) {
+                    var sd1: StringBuilder = StringBuilder.create();
+                    sd1.append_raw(exe0, lsl); sd1.append("/std");
+                    g_std_dir_ptr = alloc_str_copy(sd1.buf, sd1.len); g_std_dir_len = sd1.len;
+                    sd1.destroy();
+                    var td1: StringBuilder = StringBuilder.create();
+                    td1.append_raw(exe0, lsl); td1.append("/targets");
+                    g_targets_dir_ptr = alloc_str_copy(td1.buf, td1.len); g_targets_dir_len = td1.len;
+                    td1.destroy();
+                } else {
+                    // Check <exe_dir>/../std/rt.mirs (repo build/mireliac)
+                    var chk2: StringBuilder = StringBuilder.create();
+                    chk2.append_raw(exe0, lsl); chk2.append("/../std/rt.mirs");
+                    if Fs.exists_cstr(chk2.to_cstr()) {
+                        var sd2: StringBuilder = StringBuilder.create();
+                        sd2.append_raw(exe0, lsl); sd2.append("/../std");
+                        g_std_dir_ptr = alloc_str_copy(sd2.buf, sd2.len); g_std_dir_len = sd2.len;
+                        sd2.destroy();
+                        var td2: StringBuilder = StringBuilder.create();
+                        td2.append_raw(exe0, lsl); td2.append("/../targets");
+                        g_targets_dir_ptr = alloc_str_copy(td2.buf, td2.len); g_targets_dir_len = td2.len;
+                        td2.destroy();
+                    }
+                    chk2.destroy();
+                }
+                chk1.destroy();
+            }
+        }
+        let mhome: i64 = Env.get_cstr("MIRELIA_HOME");
+        if mhome != 0 && !Fs.exists_cstr(make_cstr("std/rt.mirs")) && raw_eq(g_std_dir_ptr, g_std_dir_len, "std".ptr as i64, 3) {
+            let ml: i64 = cstr_len(mhome);
+            if ml > 0 {
+                var sd3: StringBuilder = StringBuilder.create();
+                sd3.append_raw(mhome, ml); sd3.append("/std");
+                g_std_dir_ptr = alloc_str_copy(sd3.buf, sd3.len); g_std_dir_len = sd3.len;
+                sd3.destroy();
+                var td3: StringBuilder = StringBuilder.create();
+                td3.append_raw(mhome, ml); td3.append("/targets");
+                g_targets_dir_ptr = alloc_str_copy(td3.buf, td3.len); g_targets_dir_len = td3.len;
+                td3.destroy();
+            }
+        }
+    }
     let default_tgt: []u8 = rt.host_target();
     g_target_name_ptr = default_tgt.ptr as i64;
     g_target_name_len = default_tgt.len as i64;
@@ -6304,7 +6371,9 @@ fn main() -> i64 {
     }
 
     if args.count() >= 2 && (args.eq(1, "init") || args.eq(1, "add") || args.eq(1, "remove") || args.eq(1, "install") || args.eq(1, "list")) {
-        return pkg.handle_pkg_subcmd(args);
+        err.writeln("[mireliac] Package & build management has moved to 'ccb' (Cross-platform Code Builder).");
+        err.writeln("           Run: ccb init | new | add | remove | install | list | build | run | test | clean");
+        return 1;
     }
 
     if args.count() >= 2 && args.eq(1, "lsp") {
