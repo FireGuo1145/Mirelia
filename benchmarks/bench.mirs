@@ -14,7 +14,6 @@ fn fib(n: i64) -> i64 {
 
 fn bench_sieve(limit: i64) -> i64 {
     let raw = alloc_pages(limit + 1);
-    memset(raw, 0, limit + 1);
     let flags = make_slice(raw, limit + 1);
     var i: i64 = 2;
     while i * i <= limit {

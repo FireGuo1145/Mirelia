@@ -4106,7 +4106,7 @@ fn ll_gen_primary() -> i64 {
                     emit_s("  "); ll_emit_tmp(sv); emit_s(" = load { i64, i64 }, ptr %v_"); emit_i64(li); emit_line(", align 8");
                     emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = extractvalue { i64, i64 } "); ll_emit_tmp(sv); emit_line(", 0");
                     emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
-                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr inbounds i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
                     emit_s("  "); ll_emit_tmp(bv); emit_s(" = load i8, ptr "); ll_emit_tmp(ep); emit_line(", align 1");
                     emit_s("  "); ll_emit_tmp(r); emit_s(" = zext i8 "); ll_emit_tmp(bv); emit_line(" to i64");
                     g_ll_last_slice = 0;
@@ -4118,7 +4118,7 @@ fn ll_gen_primary() -> i64 {
                     let r: i64 = ll_new_tmp();
                     emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
                     emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
-                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr inbounds i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
                     emit_s("  "); ll_emit_tmp(r); emit_s(" = load i64, ptr "); ll_emit_tmp(ep); emit_line(", align 8");
                     g_ll_last_slice = 0;
                     return r;
@@ -4734,7 +4734,7 @@ fn ll_gen_stmt() -> void {
                     emit_s("  "); ll_emit_tmp(sv); emit_s(" = load { i64, i64 }, ptr %v_"); emit_i64(li); emit_line(", align 8");
                     emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = extractvalue { i64, i64 } "); ll_emit_tmp(sv); emit_line(", 0");
                     emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
-                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr inbounds i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
                     emit_s("  "); ll_emit_tmp(bv); emit_s(" = trunc i64 "); ll_emit_tmp(val_v); emit_line(" to i8");
                     emit_s("  store i8 "); ll_emit_tmp(bv); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 1");
                 } else {
@@ -4743,7 +4743,7 @@ fn ll_gen_stmt() -> void {
                     let ep: i64 = ll_new_tmp();
                     emit_s("  "); ll_emit_tmp(bp_i); emit_s(" = load i64, ptr %v_"); emit_i64(li); emit_line(", align 8");
                     emit_s("  "); ll_emit_tmp(bp); emit_s(" = inttoptr i64 "); ll_emit_tmp(bp_i); emit_line(" to ptr");
-                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
+                    emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr inbounds i64, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); ll_emit_tmp(idx_v); emit_nl();
                     emit_s("  store i64 "); ll_emit_tmp(val_v); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 8");
                 }
                 return;
@@ -4904,7 +4904,10 @@ fn gen_all_llvm() -> void {
         if rtid >= 100 { g_ll_has_sret = 1; } else { g_ll_has_sret = 0; }
 
         emit_s("define ");
-        if arr_get(g_fn_exp, fi) == 0 { emit_s("internal "); }
+        let fs_p: i64 = arr_get(g_fn_sptr, fi);
+        let fs_l: i64 = arr_get(g_fn_slen, fi);
+        let is_mangled: bool = (fs_l >= 5 && raw_eq(fs_p, 5, "mir_m".ptr as i64, 5)) || (fs_l >= 6 && raw_eq(fs_p, 6, "_mir_m".ptr as i64, 6));
+        if arr_get(g_fn_exp, fi) == 0 || is_mangled { emit_s("internal "); }
         ll_emit_ret_type(rtid);
         emit_ch(' ');
         ll_emit_fn_sym(fi);

@@ -10,8 +10,22 @@ export const PAGE_SIZE: i64 = 16384; // 16KB 通用页块 (4KB 的整数倍，�
 
 export fn memset(dst: i64, byte_val: i64, len: i64) -> i64 {
     var i: i64 = 0;
+    let b: i64 = byte_val & 255;
+    while i < len && ((dst + i) & 7) != 0 {
+        store_u8(dst + i, b);
+        i = i + 1;
+    }
+    if i + 8 <= len {
+        var w: i64 = b | (b << 8);
+        w = w | (w << 16);
+        w = w | (w << 32);
+        while i + 8 <= len {
+            *(dst + i) = w;
+            i = i + 8;
+        }
+    }
     while i < len {
-        store_u8(dst + i, byte_val);
+        store_u8(dst + i, b);
         i = i + 1;
     }
     return dst;
@@ -19,9 +33,18 @@ export fn memset(dst: i64, byte_val: i64, len: i64) -> i64 {
 
 export fn memcpy(dst: i64, src: i64, len: i64) -> i64 {
     var i: i64 = 0;
+    if ((dst ^ src) & 7) == 0 {
+        while i < len && ((dst + i) & 7) != 0 {
+            store_u8(dst + i, load_u8(src + i));
+            i = i + 1;
+        }
+        while i + 8 <= len {
+            *(dst + i) = *(src + i);
+            i = i + 8;
+        }
+    }
     while i < len {
-        let b: i64 = load_u8(src + i);
-        store_u8(dst + i, b);
+        store_u8(dst + i, load_u8(src + i));
         i = i + 1;
     }
     return dst;
