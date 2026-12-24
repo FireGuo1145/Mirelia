@@ -210,10 +210,14 @@ jobs:
               ln -sf lld "${STAGE_DIR}/toolchain/bin/ld64.lld"
               ln -sf lld "${STAGE_DIR}/toolchain/bin/lld-link"
               ln -sf lld "${STAGE_DIR}/toolchain/bin/wasm-ld"
-              for bin in "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"; do
-                ldd "${bin}" | awk '/libLLVM|liblld/{print $3}' | while read -r lib; do
-                  [ -f "${lib}" ] && cp -L "${lib}" "${STAGE_DIR}/toolchain/lib/"
+              for orig in "${LLD_BIN}" "${LLC_BIN}"; do
+                ldd "${orig}" | awk '/libLLVM|liblld/{print $3}' | while read -r lib; do
+                  [ -f "${lib}" ] || continue
+                  DEST="${STAGE_DIR}/toolchain/lib/$(basename "${lib}")"
+                  [ -f "${DEST}" ] || cp -L "${lib}" "${DEST}"
                 done
+              done
+              for bin in "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"; do
                 if command -v patchelf >/dev/null 2>&1; then
                   patchelf --set-rpath '$ORIGIN/../lib' "${bin}" || true
                 fi
