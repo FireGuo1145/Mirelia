@@ -11,7 +11,121 @@ import { Vec } from "std/vec";
 import { StringBuilder, raw_eq, cstr_len } from "std/str";
 import { load_u8 } from "std/cpu";
 import { Error } from "std/err";
+import { Time } from "std/time";
 import * as mf from "./manifest.mirs";
+
+// =============================================================================
+// 0. Cargo 风格终端彩色输出与进度条 UI
+// =============================================================================
+
+var g_no_color: i64 = -1;
+
+fn use_color() -> bool {
+    if g_no_color < 0 {
+        if Env.get_cstr("NO_COLOR") != 0 { g_no_color = 1; }
+        else { g_no_color = 0; }
+    }
+    return g_no_color == 0;
+}
+
+fn write_ansi(out: File, code: []u8) -> void {
+    if !use_color() { return; }
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append_byte(27);
+    sb.append_byte('[');
+    sb.append(code);
+    sb.append_byte('m');
+    out.write_raw(sb.buf, sb.len);
+}
+
+fn ui_status_raw(out: File, color: []u8, verb: []u8, msg_p: i64, msg_l: i64) -> void {
+    var pad: i64 = 12 - (verb.len as i64);
+    while pad > 0 { out.write(" "); pad -= 1; }
+    write_ansi(out, color);
+    out.write(verb);
+    write_ansi(out, "0");
+    out.write(" ");
+    if msg_p != 0 && msg_l > 0 { out.write_raw(msg_p, msg_l); }
+    out.writeln("");
+}
+
+fn ui_status(out: File, color: []u8, verb: []u8, msg: []u8) -> void {
+    ui_status_raw(out, color, verb, msg.ptr as i64, msg.len as i64);
+}
+
+fn ui_error(err: File, msg: []u8) -> void {
+    write_ansi(err, "1;31");
+    err.write("error");
+    write_ansi(err, "0");
+    err.write(": ");
+    err.writeln(msg);
+}
+
+fn ui_progress(out: File, cur: i64, total: i64, verb: []u8, detail_p: i64, detail_l: i64) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append_byte(13); // '\r'
+    var pad: i64 = 12 - (verb.len as i64);
+    while pad > 0 { sb.append_byte(' '); pad -= 1; }
+    if use_color() { sb.append_byte(27); sb.append("[1;36m"); }
+    sb.append(verb);
+    if use_color() { sb.append_byte(27); sb.append("[0m"); }
+    sb.append(" [");
+    let width: i64 = 24;
+    var filled: i64 = 0;
+    if total > 0 { filled = (cur * width) / total; }
+    if filled > width { filled = width; }
+    if use_color() { sb.append_byte(27); sb.append("[1;32m"); }
+    var i: i64 = 0;
+    while i < width {
+        if i < filled { sb.append_byte('='); }
+        else if i == filled && cur < total { sb.append_byte('>'); }
+        else { sb.append_byte(' '); }
+        i += 1;
+    }
+    if use_color() { sb.append_byte(27); sb.append("[0m"); }
+    sb.append("] ");
+    sb.append_i64(cur);
+    sb.append_byte('/');
+    sb.append_i64(total);
+    if detail_p != 0 && detail_l > 0 {
+        sb.append(": ");
+        if use_color() { sb.append_byte(27); sb.append("[2m"); }
+        sb.append_raw(detail_p, detail_l);
+        if use_color() { sb.append_byte(27); sb.append("[0m"); }
+    }
+    if use_color() {
+        sb.append_byte(27);
+        sb.append("[K");
+    }
+    out.write_raw(sb.buf, sb.len);
+}
+
+fn ui_progress_clear(out: File) -> void {
+    var sb: StringBuilder = StringBuilder.create();
+    defer sb.destroy();
+    sb.append_byte(13);
+    if use_color() {
+        sb.append_byte(27);
+        sb.append("[K");
+    }
+    out.write_raw(sb.buf, sb.len);
+}
+
+fn fmt_elapsed_sec(elapsed_ms: i64) -> StringBuilder {
+    var sb: StringBuilder = StringBuilder.create();
+    var ms: i64 = elapsed_ms;
+    if ms < 0 { ms = 0; }
+    let secs: i64 = ms / 1000;
+    let centis: i64 = (ms % 1000) / 10;
+    sb.append_i64(secs);
+    sb.append_byte('.');
+    if centis < 10 { sb.append_byte('0'); }
+    sb.append_i64(centis);
+    sb.append_byte('s');
+    return sb;
+}
 
 // =============================================================================
 // 1. 跨平台 Shell 与工具查找辅助
@@ -213,6 +327,7 @@ fn fetch_into_cache(mod_p: i64, mod_l: i64, ver_p: i64, ver_l: i64, url_p: i64, 
 }
 
 fn ensure_all_deps_fetched() -> Error {
+    let out: File = File.stdout();
     mf.load_lock_file("mirelia.lock");
     var i: i64 = 0;
     var updated: i64 = 0;
@@ -223,6 +338,7 @@ fn ensure_all_deps_fetched() -> Error {
         let nl: i64 = mf.dep_nl(i);
         let vp: i64 = mf.dep_vp(i);
         let vl: i64 = mf.dep_vl(i);
+        ui_progress(out, i, dn, "Fetching", np, nl);
         var url_sb: StringBuilder = build_git_url(np, nl);
         var li: i64 = 0;
         while li < lkn {
@@ -235,6 +351,7 @@ fn ensure_all_deps_fetched() -> Error {
         }
         let (commit_sb, ferr): (StringBuilder, Error) = fetch_into_cache(np, nl, vp, vl, url_sb.buf, url_sb.len);
         if ferr.is_err() {
+            ui_progress_clear(out);
             commit_sb.destroy();
             url_sb.destroy();
             return ferr;
@@ -244,6 +361,10 @@ fn ensure_all_deps_fetched() -> Error {
         url_sb.destroy();
         updated = 1;
         i += 1;
+        ui_progress(out, i, dn, "Fetching", np, nl);
+    }
+    if dn > 0 {
+        ui_progress_clear(out);
     }
     if updated == 1 {
         let _e: Error = mf.save_lock_file("mirelia.lock");
@@ -310,11 +431,11 @@ fn cmd_init(args: Args) -> i64 {
     ensure_dir_exists(mf.mod_root_p(), mf.mod_root_l());
     write_starter_main(mf.mod_entry_p(), mf.mod_name_p(), mf.mod_name_l());
 
-    out.write("[ccb] Initialized project '");
-    out.write_raw(mf.mod_name_p(), mf.mod_name_l());
-    out.write("' (entry=");
-    out.write_raw(mf.mod_entry_p(), mf.mod_entry_l());
-    out.writeln(")");
+    var msg: StringBuilder = StringBuilder.create();
+    defer msg.destroy();
+    msg.append("project `"); msg.append_raw(mf.mod_name_p(), mf.mod_name_l());
+    msg.append("` (entry="); msg.append_raw(mf.mod_entry_p(), mf.mod_entry_l()); msg.append(")");
+    ui_status_raw(out, "1;32", "Initialized", msg.buf, msg.len);
     return 0;
 }
 
@@ -355,9 +476,10 @@ fn cmd_new(args: Args) -> i64 {
     mpath.append("/src/main.mirs");
     write_starter_main(mpath.to_cstr(), np, nl);
 
-    out.write("[ccb] Created new Mirelia project '");
-    out.write_raw(np, nl);
-    out.writeln("/' (mirelia.json + src/main.mirs)");
+    var msg: StringBuilder = StringBuilder.create();
+    defer msg.destroy();
+    msg.append("binary package `"); msg.append_raw(np, nl); msg.append("/` (mirelia.json + src/main.mirs)");
+    ui_status_raw(out, "1;32", "Created", msg.buf, msg.len);
     return 0;
 }
 
@@ -387,8 +509,10 @@ fn cmd_add(args: Args) -> i64 {
         mf.set_replace(lp, ll, dp, dl);
         let serr: Error = mf.save_manifest_file("mirelia.json");
         if serr.is_err() { err.writeln(serr.msg); return 1; }
-        out.write("[ccb] Linked local dependency ");
-        out.write_raw(lp, ll); out.write(" -> "); out.write_raw(dp, dl); out.writeln("");
+        var lmsg: StringBuilder = StringBuilder.create();
+        defer lmsg.destroy();
+        lmsg.append_raw(lp, ll); lmsg.append(" -> "); lmsg.append_raw(dp, dl);
+        ui_status_raw(out, "1;32", "Linked", lmsg.buf, lmsg.len);
         return 0;
     }
 
@@ -418,28 +542,32 @@ fn cmd_add(args: Args) -> i64 {
         url_sb.append_raw(args.get_cstr(4), args.get_len(4));
     }
 
-    out.write("[ccb] Fetching ");
-    out.write_raw(mod_p, mod_l); out.write("@"); out.write_raw(ver_sb.buf, ver_sb.len); out.writeln("...");
+    ui_progress(out, 0, 1, "Fetching", mod_p, mod_l);
 
     let (commit_sb, ferr): (StringBuilder, Error) = fetch_into_cache(mod_p, mod_l, ver_sb.buf, ver_sb.len, url_sb.buf, url_sb.len);
     defer commit_sb.destroy();
     if ferr.is_err() {
-        err.write("[ccb] Error: "); err.writeln(ferr.msg);
+        ui_progress_clear(out);
+        ui_error(err, ferr.msg);
         return 1;
     }
+    ui_progress(out, 1, 1, "Fetching", mod_p, mod_l);
+    ui_progress_clear(out);
 
     mf.set_dep(mod_p, mod_l, ver_sb.buf, ver_sb.len);
     mf.set_lock(mod_p, mod_l, ver_sb.buf, ver_sb.len, commit_sb.buf, commit_sb.len, url_sb.buf, url_sb.len);
     let _e1: Error = mf.save_manifest_file("mirelia.json");
     let _e2: Error = mf.save_lock_file("mirelia.lock");
 
-    out.write("[ccb] Added ");
-    out.write_raw(mod_p, mod_l); out.write("@"); out.write_raw(ver_sb.buf, ver_sb.len);
-    out.write(" (commit ");
+    var amsg: StringBuilder = StringBuilder.create();
+    defer amsg.destroy();
+    amsg.append_raw(mod_p, mod_l); amsg.append("@"); amsg.append_raw(ver_sb.buf, ver_sb.len);
+    amsg.append(" (commit ");
     var show_c: i64 = commit_sb.len;
     if show_c > 7 { show_c = 7; }
-    out.write_raw(commit_sb.buf, show_c);
-    out.writeln(")");
+    amsg.append_raw(commit_sb.buf, show_c);
+    amsg.append(")");
+    ui_status_raw(out, "1;32", "Added", amsg.buf, amsg.len);
     return 0;
 }
 
@@ -462,23 +590,31 @@ fn cmd_remove(args: Args) -> i64 {
 
     let _e3: Error = mf.save_manifest_file("mirelia.json");
     let _e4: Error = mf.save_lock_file("mirelia.lock");
-    out.write("[ccb] Removed "); out.write_raw(tp, tl); out.writeln("");
+    ui_status_raw(out, "1;33", "Removed", tp, tl);
     return 0;
 }
 
 fn cmd_install() -> i64 {
     let out: File = File.stdout();
     let err: File = File.stderr();
+    let t0: i64 = Time.now_ms();
     if !mf.load_manifest_file("mirelia.json") {
-        err.writeln("[ccb] Error: mirelia.json not found.");
+        ui_error(err, "mirelia.json not found.");
         return 1;
     }
     let ferr: Error = ensure_all_deps_fetched();
     if ferr.is_err() {
-        err.write("[ccb] Error: "); err.writeln(ferr.msg);
+        ui_error(err, ferr.msg);
         return 1;
     }
-    out.write("[ccb] Installed "); out.write_i64(mf.dep_count()); out.writeln(" dependency package(s) into shared cache.");
+    var imsg: StringBuilder = StringBuilder.create();
+    defer imsg.destroy();
+    imsg.append_i64(mf.dep_count());
+    imsg.append(" dependency package(s) in ");
+    var el: StringBuilder = fmt_elapsed_sec(Time.now_ms() - t0);
+    defer el.destroy();
+    imsg.append_raw(el.buf, el.len);
+    ui_status_raw(out, "1;32", "Installed", imsg.buf, imsg.len);
     return 0;
 }
 
@@ -551,9 +687,10 @@ fn str_contains(hp: i64, hl: i64, needle: []u8) -> bool {
 fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []u8) -> i64 {
     let out: File = File.stdout();
     let err: File = File.stderr();
+    let t0: i64 = Time.now_ms();
 
     if !mf.load_manifest_file("mirelia.json") {
-        err.writeln("[ccb] Error: mirelia.json not found in current directory. Run `ccb init` first.");
+        ui_error(err, "mirelia.json not found in current directory. Run `ccb init` first.");
         return 1;
     }
 
@@ -561,7 +698,7 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     if mf.dep_count() > 0 {
         let ferr: Error = ensure_all_deps_fetched();
         if ferr.is_err() {
-            err.write("[ccb] Dependency fetch failed: "); err.writeln(ferr.msg);
+            ui_error(err, ferr.msg);
             return 1;
         }
     }
@@ -678,13 +815,16 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     if is_macos_tgt { ir_sb.append(".o"); }
     else { ir_sb.append(".ll"); }
 
-    out.write("[ccb] Compiling ");
-    out.write_raw(mf.mod_name_p(), mf.mod_name_l());
-    out.write(" ("); out.write_raw(entry_p, entry_l);
-    out.write(" -> "); out.write_raw(out_sb.buf, out_sb.len);
-    out.write(", target="); out.write_raw(tgt_p, tgt_l);
-    out.write(", -"); out.write_raw(opt_p, opt_l);
-    out.writeln(")");
+    var cmsg: StringBuilder = StringBuilder.create();
+    defer cmsg.destroy();
+    cmsg.append_raw(mf.mod_name_p(), mf.mod_name_l());
+    cmsg.append(" v"); cmsg.append_raw(mf.mod_ver_p(), mf.mod_ver_l());
+    cmsg.append(" ("); cmsg.append_raw(entry_p, entry_l);
+    cmsg.append(" -> "); cmsg.append_raw(out_sb.buf, out_sb.len);
+    cmsg.append(", target="); cmsg.append_raw(tgt_p, tgt_l);
+    cmsg.append(")");
+    ui_status_raw(out, "1;32", "Compiling", cmsg.buf, cmsg.len);
+    ui_progress(out, 1, 3, "Building", mf.mod_name_p(), mf.mod_name_l());
 
     // 4. Assemble mireliac argv
     var cargv: Vec = Vec.create(32);
@@ -721,22 +861,45 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     cargv.push(out_sb.to_cstr());
     cargv.push(0);
 
+    ui_progress(out, 2, 3, "Building", out_sb.buf, out_sb.len);
+    ui_progress_clear(out);
+
     let (rc, perr): (i64, Error) = Process.run_argv(compiler_p, cargv.data);
     if perr.is_err() || rc != 0 {
-        err.writeln("[ccb] Build failed.");
+        ui_error(err, "build failed.");
         return 1;
     }
 
     g_last_built_exe_p = mf.p_dup(out_sb.buf, out_sb.len);
     g_last_built_exe_l = out_sb.len;
-    out.write("[ccb] Finished -> "); out.write_raw(g_last_built_exe_p, g_last_built_exe_l); out.writeln("");
+
+    var fmsg: StringBuilder = StringBuilder.create();
+    defer fmsg.destroy();
+    if raw_eq(opt_p, opt_l, "O3".ptr as i64, 2) { fmsg.append("release [O3]"); }
+    else if raw_eq(opt_p, opt_l, "O0".ptr as i64, 2) { fmsg.append("debug [O0]"); }
+    else { fmsg.append("dev [-"); fmsg.append_raw(opt_p, opt_l); fmsg.append("]"); }
+    fmsg.append(" target(s) in ");
+    var el2: StringBuilder = fmt_elapsed_sec(Time.now_ms() - t0);
+    defer el2.destroy();
+    fmsg.append_raw(el2.buf, el2.len);
+    fmsg.append(" -> ");
+    fmsg.append_raw(g_last_built_exe_p, g_last_built_exe_l);
+    ui_status_raw(out, "1;32", "Finished", fmsg.buf, fmsg.len);
     return 0;
 }
 
 fn cmd_run(args: Args) -> i64 {
+    let out: File = File.stdout();
     let err: File = File.stderr();
     let brc: i64 = do_build(args, 0, 0, "");
     if brc != 0 { return brc; }
+
+    var rmsg: StringBuilder = StringBuilder.create();
+    defer rmsg.destroy();
+    rmsg.append_byte('`');
+    rmsg.append_raw(g_last_built_exe_p, g_last_built_exe_l);
+    rmsg.append_byte('`');
+    ui_status_raw(out, "1;32", "Running", rmsg.buf, rmsg.len);
 
     var rargv: Vec = Vec.create(32);
     defer rargv.destroy();
@@ -791,7 +954,7 @@ fn cmd_clean() -> i64 {
         cmd.append("rm -rf build");
     }
     run_shell_cmd(cmd.to_cstr());
-    out.writeln("[ccb] Cleaned build/ directory.");
+    ui_status(out, "1;36", "Cleaning", "removed build/ artifacts");
     return 0;
 }
 
