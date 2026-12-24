@@ -25,6 +25,9 @@ export const SOCK_DGRAM: i64 = 2;
 export const SOL_SOCKET: i64 = 0xFFFF;
 export const SO_REUSEADDR: i64 = 4;
 export const SD_SEND: i64 = 1;
+export const INFINITE: i64 = 0xFFFFFFFF;
+export const FIONBIO: i64 = 0x8004667E;
+export const POLLRDNORM: i64 = 0x0100;
 
 export extern "C" fn ExitProcess(code: i64) -> void;
 export extern "C" fn GetStdHandle(nStdHandle: i64) -> i64;
@@ -40,6 +43,14 @@ export extern "C" fn VirtualFree(lpAddr: i64, dwSize: i64, dwFreeType: i64) -> i
 export extern "C" fn GetSystemTimeAsFileTime(lpFileTime: i64) -> void;
 export extern "C" fn WaitForSingleObject(hHandle: i64, dwMilliseconds: i64) -> i64;
 export extern "C" fn GetExitCodeProcess(hProcess: i64, lpExitCode: i64) -> i64;
+export extern "C" fn Sleep(dwMilliseconds: i64) -> void;
+export extern "C" fn GetCommandLineA() -> i64;
+export extern "C" fn GetEnvironmentVariableA(lpName: i64, lpBuffer: i64, nSize: i64) -> i64;
+export extern "C" fn CreateProcessA(
+    lpAppName: i64, lpCmdLine: i64, lpProcAttrs: i64, lpThreadAttrs: i64,
+    bInheritHandles: i64, dwCreationFlags: i64, lpEnv: i64, lpCurDir: i64,
+    lpStartupInfo: i64, lpProcessInfo: i64
+) -> i64;
 
 export extern "C" fn WSAStartup(wVersion: i64, lpWSAData: i64) -> i64;
 export extern "C" fn socket(af: i64, stype: i64, proto: i64) -> i64;
@@ -54,3 +65,5 @@ export extern "C" fn recvfrom(s: i64, buf: i64, len: i64, flags: i64, src_addr: 
 export extern "C" fn setsockopt(s: i64, level: i64, optname: i64, optval: i64, optlen: i64) -> i64;
 export extern "C" fn shutdown(s: i64, how: i64) -> i64;
 export extern "C" fn closesocket(s: i64) -> i64;
+export extern "C" fn WSAPoll(fdArray: i64, fds: i64, timeout: i64) -> i64;
+export extern "C" fn ioctlsocket(s: i64, cmd: i64, argp: i64) -> i64;

@@ -1,15 +1,18 @@
 // std/async.mirs
-// Mirelia 异步运行时标准库：JS 风格 Promise + kqueue 驱动的事件循环 EventLoop
+// Mirelia 跨平台异步运行时标准库：JS 风格 Promise + EventLoop
+// 底层事件多路复用由当前目标的 target/pal_async 提供：
+//   - macOS:   kqueue / kevent
+//   - Linux:   epoll + 单调定时器
+//   - Windows: WSAPoll + Sleep + 定时器
 // 结合有栈协程 (std/coro) 与 Go 风格双返回值 (i64, Error)，零内置函数、零隐藏运行时
 
 import {
-    kqueue, kevent, fcntl, close,
-    F_GETFL, F_SETFL, O_NONBLOCK,
-    EVFILT_READ, EVFILT_TIMER, EV_ADD, EV_ENABLE, EV_ONESHOT
-} from "target/sys";
-import { load_u64, store_u64, store_u8 } from "std/cpu";
-import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
-import { coro_switch, ctx_init, call_fn2, CTX_SIZE } from "std/coro";
+    pal_async_init, pal_async_set_nonblocking,
+    pal_async_add_timer, pal_async_add_read, pal_async_poll_once
+} from "target/pal_async";
+import { load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, PAGE_SIZE } from "std/mem";
+import { coro_switch, ctx_init, call_fn2 } from "std/coro";
 import { Error } from "std/err";
 import * as rt from "std/rt";
 
@@ -21,10 +24,9 @@ const TASK_STACK_SIZE: i64 = 65536; // 64KB per coroutine (demand-paged)
 
 // 全局调度器状态
 var g_async_inited: i64 = 0;
-var g_kq_fd: i64 = -1;
 var g_sched_ctx: i64 = 0;
 var g_cur_task: i64 = -1;
-var g_pending_timers: i64 = 0;
+var g_pending_events: i64 = 0;
 
 // Promise 池 (每条 48 字节: state, val, err_code, err_ptr, err_len, waiter_tid)
 var g_prom_pool: i64 = 0;
@@ -40,29 +42,29 @@ var g_ready_head: i64 = 0;
 var g_ready_tail: i64 = 0;
 const READY_CAP: i64 = 1024;
 
-// kqueue 事件缓冲
-var g_kev_buf: i64 = 0;
+// PAL 轮询输出缓冲 (32 * 8 字节 udata)
+var g_poll_out: i64 = 0;
 
 fn ensure_init() -> void {
     if g_async_inited == 1 {
         return;
     }
     g_async_inited = 1;
-    g_kq_fd = kqueue();
-    if g_kq_fd < 0 {
-        rt.panic("EventLoop: kqueue() failed");
+    let rc: i64 = pal_async_init();
+    if rc < 0 {
+        rt.panic("EventLoop: pal_async_init() failed");
     }
     g_sched_ctx = alloc_pages(PAGE_SIZE);
     g_prom_pool = alloc_pages(PAGE_SIZE * 4);
     g_task_pool = alloc_pages(PAGE_SIZE * 4);
     g_ready_q = alloc_pages(PAGE_SIZE);
-    g_kev_buf = alloc_pages(PAGE_SIZE);
+    g_poll_out = alloc_pages(PAGE_SIZE);
     g_prom_count = 0;
     g_task_count = 0;
     g_ready_head = 0;
     g_ready_tail = 0;
     g_cur_task = -1;
-    g_pending_timers = 0;
+    g_pending_events = 0;
 }
 
 fn prom_base(pid: i64) -> i64 { return g_prom_pool + pid * 48; }
@@ -114,25 +116,6 @@ fn reject_promise_id(pid: i64, code: i64, msg_ptr: i64, msg_len: i64) -> void {
     wake_waiter(pid);
 }
 
-// 写入 Darwin 32 字节 struct kevent
-fn fill_kevent(buf: i64, ident: i64, filter: i64, flags: i64, fflags: i64, data: i64, udata: i64) -> void {
-    memset(buf, 0, 32);
-    store_u64(buf + 0, ident);
-    // filter (i16, little-endian)
-    store_u8(buf + 8, filter & 255);
-    store_u8(buf + 9, (filter >> 8) & 255);
-    // flags (u16, little-endian)
-    store_u8(buf + 10, flags & 255);
-    store_u8(buf + 11, (flags >> 8) & 255);
-    // fflags (u32, little-endian)
-    store_u8(buf + 12, fflags & 255);
-    store_u8(buf + 13, (fflags >> 8) & 255);
-    store_u8(buf + 14, (fflags >> 16) & 255);
-    store_u8(buf + 15, (fflags >> 24) & 255);
-    store_u64(buf + 16, data);
-    store_u64(buf + 24, udata);
-}
-
 // 协程统一入口包装器（由 coro_trampoline 跳转进入）
 fn task_runner(tid: i64) -> void {
     let tb: i64 = task_base(tid);
@@ -153,21 +136,13 @@ fn task_runner(tid: i64) -> void {
     coro_switch(my_ctx, g_sched_ctx);
 }
 
-fn poll_kqueue_once(blocking: i64) -> void {
-    var timeout_ptr: i64 = 0;
-    if blocking == 0 {
-        // 非阻塞 poll: timespec { 0, 0 }
-        timeout_ptr = g_kev_buf + 2048;
-        memset(timeout_ptr, 0, 16);
-    }
-    let out_ev: i64 = g_kev_buf + 512;
-    let n: i64 = kevent(g_kq_fd, 0, 0, out_ev, 16, timeout_ptr);
+fn poll_once(blocking: i64) -> void {
+    let n: i64 = pal_async_poll_once(blocking, g_poll_out, 32);
     var i: i64 = 0;
     while i < n {
-        let ev: i64 = out_ev + i * 32;
-        let pid: i64 = load_u64(ev + 24);
-        if g_pending_timers > 0 {
-            g_pending_timers = g_pending_timers - 1;
+        let pid: i64 = load_u64(g_poll_out + i * 8);
+        if g_pending_events > 0 {
+            g_pending_events = g_pending_events - 1;
         }
         resolve_promise_id(pid, 0);
         i = i + 1;
@@ -187,8 +162,8 @@ fn run_one_step() -> void {
         g_cur_task = -1;
         return;
     }
-    if g_pending_timers > 0 {
-        poll_kqueue_once(1);
+    if g_pending_events > 0 {
+        poll_once(1);
     }
 }
 
@@ -249,7 +224,7 @@ export class Promise {
 }
 
 // =============================================================================
-// EventLoop 类 (kqueue 事件循环 + 协程调度 + await_promise)
+// EventLoop 类 (跨平台事件循环 + 协程调度 + await_promise)
 // =============================================================================
 
 export class EventLoop {
@@ -278,25 +253,19 @@ export class EventLoop {
     static fn sleep_ms(ms: i64) -> Promise {
         ensure_init();
         let p: Promise = Promise.pending();
-        let chg: i64 = g_kev_buf;
-        fill_kevent(chg, p.id + 10000, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, ms, p.id);
-        let rc: i64 = kevent(g_kq_fd, chg, 1, 0, 0, 0);
+        let rc: i64 = pal_async_add_timer(ms, p.id);
         if rc < 0 {
-            reject_promise_id(p.id, -rc, "kevent timer failed".ptr as i64, 19);
+            reject_promise_id(p.id, -rc, "async timer failed".ptr as i64, 18);
             return p;
         }
-        g_pending_timers = g_pending_timers + 1;
+        g_pending_events = g_pending_events + 1;
         return p;
     }
 
     static fn set_nonblocking(fd: i64) -> Error {
-        let flags: i64 = fcntl(fd, F_GETFL, 0);
-        if flags < 0 {
-            return Error.from_errno(flags, "fcntl(F_GETFL) failed");
-        }
-        let rc: i64 = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        let rc: i64 = pal_async_set_nonblocking(fd);
         if rc < 0 {
-            return Error.from_errno(rc, "fcntl(F_SETFL) failed");
+            return Error.from_errno(rc, "set_nonblocking failed");
         }
         return Error.ok();
     }
@@ -304,14 +273,12 @@ export class EventLoop {
     static fn wait_readable(fd: i64) -> Promise {
         ensure_init();
         let p: Promise = Promise.pending();
-        let chg: i64 = g_kev_buf;
-        fill_kevent(chg, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, p.id);
-        let rc: i64 = kevent(g_kq_fd, chg, 1, 0, 0, 0);
+        let rc: i64 = pal_async_add_read(fd, p.id);
         if rc < 0 {
-            reject_promise_id(p.id, -rc, "kevent read failed".ptr as i64, 18);
+            reject_promise_id(p.id, -rc, "async read watch failed".ptr as i64, 23);
             return p;
         }
-        g_pending_timers = g_pending_timers + 1;
+        g_pending_events = g_pending_events + 1;
         return p;
     }
 
@@ -332,7 +299,6 @@ export class EventLoop {
         let pb: i64 = prom_base(p.id);
 
         if g_cur_task >= 0 {
-            // 在协程内部：如果未就绪则挂起并切回调度器
             while load_u64(pb + 0) == PROMISE_PENDING {
                 let tid: i64 = g_cur_task;
                 store_u64(pb + 40, tid);
@@ -341,7 +307,6 @@ export class EventLoop {
                 coro_switch(my_ctx, g_sched_ctx);
             }
         } else {
-            // 在主线程顶层：驱动事件循环直到目标 Promise 就绪
             while load_u64(pb + 0) == PROMISE_PENDING {
                 run_one_step();
             }
@@ -352,14 +317,12 @@ export class EventLoop {
             let ecode: i64 = load_u64(pb + 16);
             let eptr: i64 = load_u64(pb + 24);
             let elen: i64 = load_u64(pb + 32);
-            // 构造返回 Error（保留精确 err_code 与 msg 切片）
             return (0, make_error_from_raw(ecode, eptr, elen));
         }
         return (load_u64(pb + 8), Error.ok());
     }
 }
 
-// 辅助：用原始 (ptr, len) 构造 Error（零拷贝，asm/llvm 双后端通用）
 fn make_error_from_raw(code: i64, ptr: i64, len: i64) -> Error {
     var e: Error = Error { code: code, msg: "" };
     e.set_raw_msg(ptr, len);

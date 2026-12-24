@@ -1,6 +1,6 @@
 // std/rt.mirs
 // 跨平台运行时入口与进程控制外观层 (Target PAL Facade)
-// 底层 _start / mirelia_rt_init / exit / panic 由当前目标的 targets/<triple>/rt.mirs 提供
+// 底层 _start / mirelia_rt_init / exit / panic / getenv 由当前目标的 targets/<triple>/rt.mirs 提供
 
 import * as tgt_rt from "target/rt";
 
@@ -10,6 +10,18 @@ export fn argc() -> i64 {
 
 export fn argv() -> i64 {
     return tgt_rt.argv();
+}
+
+export fn host_target() -> []u8 {
+    return tgt_rt.host_target();
+}
+
+export fn is_windows() -> bool {
+    return tgt_rt.is_windows();
+}
+
+export fn getenv_cstr(name_ptr: i64, name_len: i64) -> i64 {
+    return tgt_rt.getenv_cstr(name_ptr, name_len);
 }
 
 export fn exit(code: i64) -> never {

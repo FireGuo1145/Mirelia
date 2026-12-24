@@ -13,3 +13,5 @@ EXPORTS
   setsockopt
   shutdown
   closesocket
+  WSAPoll
+  ioctlsocket

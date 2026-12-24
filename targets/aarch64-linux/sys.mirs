@@ -3,6 +3,10 @@
 
 export const AT_FDCWD: i64 = -100;
 
+export const SYS_EPOLL_CREATE1: i64 = 20;
+export const SYS_EPOLL_CTL: i64 = 21;
+export const SYS_EPOLL_PWAIT: i64 = 22;
+export const SYS_FCNTL: i64 = 25;
 export const SYS_UNLINKAT: i64 = 35;
 export const SYS_FACCESSAT: i64 = 48;
 export const SYS_OPENAT: i64 = 56;
@@ -52,6 +56,13 @@ export const SOCK_DGRAM: i64 = 2;
 export const SOL_SOCKET: i64 = 1;
 export const SO_REUSEADDR: i64 = 2;
 export const SHUT_WR: i64 = 1;
+
+export const F_GETFL: i64 = 3;
+export const F_SETFL: i64 = 4;
+export const O_NONBLOCK: i64 = 2048;
+export const EPOLLIN: i64 = 1;
+export const EPOLL_CTL_ADD: i64 = 1;
+export const EPOLL_CTL_DEL: i64 = 2;
 
 export fn syscall1(num: i64, a0: i64) -> i64 {
     var ret: i64 = 0;
@@ -143,6 +154,11 @@ export fn sendto(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, alen: i64) 
 export fn recvfrom(fd: i64, buf: i64, len: i64, flags: i64, addr: i64, alen_ptr: i64) -> i64 { return syscall6(SYS_RECVFROM, fd, buf, len, flags, addr, alen_ptr); }
 export fn setsockopt(fd: i64, level: i64, optname: i64, optval: i64, optlen: i64) -> i64 { return syscall5(SYS_SETSOCKOPT, fd, level, optname, optval, optlen); }
 export fn shutdown(fd: i64, how: i64) -> i64 { return syscall2(SYS_SHUTDOWN, fd, how); }
+
+export fn fcntl(fd: i64, cmd: i64, arg: i64) -> i64 { return syscall3(SYS_FCNTL, fd, cmd, arg); }
+export fn epoll_create1(flags: i64) -> i64 { return syscall1(SYS_EPOLL_CREATE1, flags); }
+export fn epoll_ctl(epfd: i64, op: i64, fd: i64, event_ptr: i64) -> i64 { return syscall4(SYS_EPOLL_CTL, epfd, op, fd, event_ptr); }
+export fn epoll_pwait(epfd: i64, events_ptr: i64, maxevents: i64, timeout_ms: i64) -> i64 { return syscall6(SYS_EPOLL_PWAIT, epfd, events_ptr, maxevents, timeout_ms, 0, 0); }
 
 export fn exit(code: i64) -> never {
     asm volatile {

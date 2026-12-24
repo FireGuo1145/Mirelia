@@ -1,22 +1,88 @@
-// targets/x86_64-windows/rt.mirs
-// Windows 运行时入口点与进程控制 (Target PAL，零 libc，直接调用 kernel32.dll)
+// targets/aarch64-windows/rt.mirs
+// Windows ARM64 运行时入口点、命令行解析与环境变量 (Target PAL，零 libc，直接调用 kernel32.dll)
 
-import { ExitProcess, GetStdHandle, WriteFile, STD_ERROR_HANDLE } from "./sys";
+import {
+    ExitProcess, GetStdHandle, WriteFile,
+    GetCommandLineA, GetEnvironmentVariableA,
+    STD_ERROR_HANDLE
+} from "./sys";
+import { load_u8, store_u8, store_u64 } from "./cpu";
+import { pal_alloc_pages, PAGE_SIZE } from "./pal_mem";
 
 var g_argc: i64 = 0;
 var g_argv: i64 = 0;
+var g_env_buf: i64 = 0;
 var g_rt_magic: i64 = 1;
 
-export(link_name = "mirelia_rt_init")
-fn rt_init(argc_val: i64, argv_val: i64) -> void {
-    g_argc = argc_val;
-    g_argv = argv_val;
+export(link_name = "mirelia_rt_init_win")
+fn rt_init_win() -> void {
     g_rt_magic = g_rt_magic + 1;
+    let cmd: i64 = GetCommandLineA();
+    if cmd == 0 { return; }
+
+    let mem: i64 = pal_alloc_pages(PAGE_SIZE * 4);
+    let argv_arr: i64 = mem;
+    let str_buf: i64 = mem + 2048;
+    let str_cap: i64 = 14000;
+
+    var count: i64 = 0;
+    var sp: i64 = 0;
+    var i: i64 = 0;
+    while count < 250 {
+        while load_u8(cmd + i) == ' ' || load_u8(cmd + i) == '\t' { i = i + 1; }
+        let c0: i64 = load_u8(cmd + i);
+        if c0 == 0 { break; }
+
+        store_u64(argv_arr + count * 8, str_buf + sp);
+        count = count + 1;
+
+        var in_quote: i64 = 0;
+        while sp + 1 < str_cap {
+            let c: i64 = load_u8(cmd + i);
+            if c == 0 { break; }
+            if c == '"' {
+                in_quote = 1 - in_quote;
+                i = i + 1;
+                continue;
+            }
+            if in_quote == 0 && (c == ' ' || c == '\t') {
+                break;
+            }
+            store_u8(str_buf + sp, c);
+            sp = sp + 1;
+            i = i + 1;
+        }
+        store_u8(str_buf + sp, 0);
+        sp = sp + 1;
+    }
+    store_u64(argv_arr + count * 8, 0);
+    g_argc = count;
+    g_argv = argv_arr;
 }
 
 export fn argc() -> i64 { return g_argc; }
 export fn argv() -> i64 { return g_argv; }
 export fn rt_abi_version() -> i64 { return g_rt_magic; }
+export fn host_target() -> []u8 { return "aarch64-windows"; }
+export fn is_windows() -> bool { return true; }
+
+export fn getenv_cstr(name_ptr: i64, name_len: i64) -> i64 {
+    if name_len <= 0 || name_len > 250 { return 0; }
+    if g_env_buf == 0 {
+        g_env_buf = pal_alloc_pages(PAGE_SIZE * 2);
+    }
+    let key_buf: i64 = g_env_buf;
+    let val_buf: i64 = g_env_buf + 512;
+    var i: i64 = 0;
+    while i < name_len {
+        store_u8(key_buf + i, load_u8(name_ptr + i));
+        i = i + 1;
+    }
+    store_u8(key_buf + name_len, 0);
+    let n: i64 = GetEnvironmentVariableA(key_buf, val_buf, 7000) & 0xFFFFFFFF;
+    if n == 0 || n >= 7000 { return 0; }
+    return val_buf;
+}
 
 export(link_name = "__chkstk")
 naked fn __chkstk() -> void {
@@ -28,6 +94,7 @@ naked fn __chkstk() -> void {
 export(link_name = "_start")
 naked fn _start() -> never {
     asm volatile {
+        "bl mirelia_rt_init_win"
         "bl mirelia_main"
         "bl ExitProcess"
     }

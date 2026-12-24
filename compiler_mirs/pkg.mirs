@@ -2,6 +2,7 @@
 // Mirelia 去中心化包管理器 (Go Module 风格全局共享缓存 + JSON 清单 mirelia.json / mirelia.lock)
 // 支持自定义入口点 ("entry") 与源码根目录 ("root")，支持 `init` / `add` / `remove` / `install` / `list`
 
+import * as rt from "std/rt";
 import { File } from "std/io";
 import { Args, Env } from "std/env";
 import { Fs, ReadResult } from "std/fs";
@@ -230,6 +231,28 @@ export fn cache_root_dir() -> StringBuilder {
             sb.append("/.mirelia/pkg/mod");
             return sb;
         }
+    }
+    if rt.is_windows() {
+        let up: i64 = Env.get_cstr("USERPROFILE");
+        if up != 0 {
+            let upl: i64 = cstr_len(up);
+            if upl > 0 {
+                sb.append_raw(up, upl);
+                sb.append("/.mirelia/pkg/mod");
+                return sb;
+            }
+        }
+        let tmp: i64 = Env.get_cstr("TEMP");
+        if tmp != 0 {
+            let tl: i64 = cstr_len(tmp);
+            if tl > 0 {
+                sb.append_raw(tmp, tl);
+                sb.append("/.mirelia/pkg/mod");
+                return sb;
+            }
+        }
+        sb.append(".mirelia/pkg/mod");
+        return sb;
     }
     sb.append("/tmp/.mirelia/pkg/mod");
     return sb;
@@ -491,10 +514,15 @@ fn run_shell_cmd(cmd_cstr: i64) -> i64 {
     defer argv.destroy();
     var sh_sb: StringBuilder = StringBuilder.create();
     defer sh_sb.destroy();
-    sh_sb.append("/bin/sh");
     var c_sb: StringBuilder = StringBuilder.create();
     defer c_sb.destroy();
-    c_sb.append("-c");
+    if rt.is_windows() {
+        sh_sb.append("cmd.exe");
+        c_sb.append("/C");
+    } else {
+        sh_sb.append("/bin/sh");
+        c_sb.append("-c");
+    }
     argv.push(sh_sb.to_cstr());
     argv.push(c_sb.to_cstr());
     argv.push(cmd_cstr);

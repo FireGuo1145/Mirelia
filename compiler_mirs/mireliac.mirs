@@ -5970,6 +5970,9 @@ fn try_tool_path(dir_ptr: i64, dir_len: i64, sub: []u8, name: []u8) -> i64 {
     sb.append_raw(dir_ptr, dir_len);
     sb.append(sub);
     sb.append(name);
+    if rt.is_windows() {
+        sb.append(".exe");
+    }
     let cp: i64 = sb.to_cstr();
     if Fs.exists_cstr(cp) {
         let res: i64 = alloc_str_copy(cp, sb.len);
@@ -5997,7 +6000,8 @@ fn resolve_tool(exe_cstr: i64, name: []u8) -> i64 {
         var last_sl: i64 = -1;
         var k: i64 = 0;
         while k < exl {
-            if load_u8(exe_cstr + k) == '/' { last_sl = k; }
+            let ch: i64 = load_u8(exe_cstr + k);
+            if ch == '/' || ch == '\\' { last_sl = k; }
             k += 1;
         }
         if last_sl > 0 {
@@ -6012,7 +6016,12 @@ fn resolve_tool(exe_cstr: i64, name: []u8) -> i64 {
     let p_rel: i64 = try_tool_path("toolchain".ptr as i64, 9, "/bin/", name);
     if p_rel != 0 { return p_rel; }
 
-    // 4. Standard Homebrew / system paths
+    // 4. Standard system paths (POSIX / Windows)
+    if rt.is_windows() {
+        let p_wllvm: i64 = try_tool_path("C:/Program Files/LLVM".ptr as i64, 21, "/bin/", name);
+        if p_wllvm != 0 { return p_wllvm; }
+        return 0;
+    }
     let p_hb_lld: i64 = try_tool_path("/opt/homebrew/opt/lld".ptr as i64, 21, "/bin/", name);
     if p_hb_lld != 0 { return p_hb_lld; }
     let p_hb_llvm: i64 = try_tool_path("/opt/homebrew/opt/llvm".ptr as i64, 22, "/bin/", name);
@@ -6030,9 +6039,14 @@ fn resolve_tool(exe_cstr: i64, name: []u8) -> i64 {
 
 fn run_shell_cmd(cmd_cstr: i64) -> i64 {
     var argv: Vec = Vec.create(8);
-    let sh_path: i64 = make_cstr("/bin/sh");
+    var sh_path: i64 = make_cstr("/bin/sh");
+    var sh_flag: i64 = make_cstr("-c");
+    if rt.is_windows() {
+        sh_path = make_cstr("cmd.exe");
+        sh_flag = make_cstr("/C");
+    }
     argv.push(sh_path);
-    argv.push(make_cstr("-c"));
+    argv.push(sh_flag);
     argv.push(cmd_cstr);
     argv.push(0);
     let (rc, perr): (i64, Error) = Process.run_argv(sh_path, argv.data);
@@ -6139,11 +6153,23 @@ fn main() -> i64 {
     let default_tdir: []u8 = "targets";
     g_targets_dir_ptr = default_tdir.ptr as i64;
     g_targets_dir_len = default_tdir.len as i64;
-    let default_tgt: []u8 = "aarch64-macos";
+    let default_tgt: []u8 = rt.host_target();
     g_target_name_ptr = default_tgt.ptr as i64;
     g_target_name_len = default_tgt.len as i64;
     g_backend_llvm = 0;
     g_target_id = 0;
+    if raw_eq(g_target_name_ptr, g_target_name_len, "x86_64-linux".ptr as i64, 12) {
+        g_target_id = 1;
+    } else if raw_eq(g_target_name_ptr, g_target_name_len, "aarch64-linux".ptr as i64, 13) {
+        g_target_id = 2;
+        g_backend_llvm = 1;
+    } else if raw_eq(g_target_name_ptr, g_target_name_len, "x86_64-windows".ptr as i64, 14) {
+        g_target_id = 3;
+        g_backend_llvm = 1;
+    } else if raw_eq(g_target_name_ptr, g_target_name_len, "aarch64-windows".ptr as i64, 15) {
+        g_target_id = 4;
+        g_backend_llvm = 1;
+    }
 
     if args.count() >= 2 && (args.eq(1, "init") || args.eq(1, "add") || args.eq(1, "remove") || args.eq(1, "install") || args.eq(1, "list")) {
         return pkg.handle_pkg_subcmd(args);

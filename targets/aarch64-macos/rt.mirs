@@ -2,6 +2,7 @@
 // macOS ARM64 运行时入口点与进程控制 (Target PAL)
 
 import { exit as sys_exit, write } from "./sys";
+import { load_u8, load_u64 } from "./cpu";
 
 var g_argc: i64 = 0;
 var g_argv: i64 = 0;
@@ -14,6 +15,33 @@ fn rt_init(argc_val: i64, argv_val: i64) -> void {
 
 export fn argc() -> i64 { return g_argc; }
 export fn argv() -> i64 { return g_argv; }
+export fn host_target() -> []u8 { return "aarch64-macos"; }
+export fn is_windows() -> bool { return false; }
+
+export fn getenv_cstr(name_ptr: i64, name_len: i64) -> i64 {
+    if g_argv == 0 || name_len <= 0 { return 0; }
+    let envp: i64 = g_argv + (g_argc + 1) * 8;
+    var i: i64 = 0;
+    while true {
+        let entry: i64 = load_u64(envp + i * 8);
+        if entry == 0 { break; }
+        var j: i64 = 0;
+        var matched: i64 = 1;
+        while j < name_len {
+            let c: i64 = load_u8(entry + j);
+            if c == 0 || c != load_u8(name_ptr + j) {
+                matched = 0;
+                break;
+            }
+            j = j + 1;
+        }
+        if matched == 1 && load_u8(entry + name_len) == '=' {
+            return entry + name_len + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 
 export(link_name = "_start")
 naked fn _start() -> never {

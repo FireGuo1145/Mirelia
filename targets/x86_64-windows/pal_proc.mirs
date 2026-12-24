@@ -1,6 +1,97 @@
 // targets/x86_64-windows/pal_proc.mirs
-// Windows 子进程平台原语
+// Windows x86_64 子进程平台原语 (kernel32.dll CreateProcessA + WaitForSingleObject + GetExitCodeProcess)
+
+import {
+    CreateProcessA, WaitForSingleObject, GetExitCodeProcess, CloseHandle,
+    INFINITE
+} from "./sys";
+import { load_u8, load_u64, store_u8 } from "./cpu";
+import { pal_alloc_pages, pal_free_pages, PAGE_SIZE } from "./pal_mem";
+
+fn append_win_arg(buf: i64, pos: i64, cap: i64, arg: i64) -> i64 {
+    var p: i64 = pos;
+    var needs_quote: i64 = 0;
+    var i: i64 = 0;
+    let first: i64 = load_u8(arg);
+    if first == 0 { needs_quote = 1; }
+    while true {
+        let c: i64 = load_u8(arg + i);
+        if c == 0 { break; }
+        if c == ' ' || c == '\t' || c == '"' { needs_quote = 1; }
+        i = i + 1;
+    }
+    if needs_quote == 1 && p + 1 < cap {
+        store_u8(buf + p, '"');
+        p = p + 1;
+    }
+    i = 0;
+    while p + 2 < cap {
+        let c: i64 = load_u8(arg + i);
+        if c == 0 { break; }
+        if c == '"' {
+            store_u8(buf + p, '\\');
+            p = p + 1;
+        }
+        store_u8(buf + p, c);
+        p = p + 1;
+        i = i + 1;
+    }
+    if needs_quote == 1 && p + 1 < cap {
+        store_u8(buf + p, '"');
+        p = p + 1;
+    }
+    return p;
+}
 
 export fn pal_spawn_wait(path_cstr: i64, argv_ptr: i64) -> i64 {
-    return -1;
+    let mem_sz: i64 = PAGE_SIZE * 4;
+    let mem: i64 = pal_alloc_pages(mem_sz);
+    let cmd_buf: i64 = mem;
+    let cmd_cap: i64 = 12000;
+    let si: i64 = mem + 12288; // STARTUPINFOA (104 bytes on x64)
+    let pi: i64 = mem + 12544; // PROCESS_INFORMATION (24 bytes on x64)
+    let ec_ptr: i64 = mem + 12608;
+
+    var pos: i64 = 0;
+    if argv_ptr != 0 && load_u64(argv_ptr) != 0 {
+        var idx: i64 = 0;
+        while true {
+            let arg: i64 = load_u64(argv_ptr + idx * 8);
+            if arg == 0 { break; }
+            if idx > 0 && pos + 1 < cmd_cap {
+                store_u8(cmd_buf + pos, ' ');
+                pos = pos + 1;
+            }
+            pos = append_win_arg(cmd_buf, pos, cmd_cap, arg);
+            idx = idx + 1;
+        }
+    } else if path_cstr != 0 {
+        pos = append_win_arg(cmd_buf, pos, cmd_cap, path_cstr);
+    }
+    store_u8(cmd_buf + pos, 0);
+
+    // Zero STARTUPINFOA (104 bytes) and set cb = 104
+    var z: i64 = 0;
+    while z < 128 { store_u8(si + z, 0); z = z + 1; }
+    store_u8(si + 0, 104);
+    z = 0;
+    while z < 32 { store_u8(pi + z, 0); z = z + 1; }
+    z = 0;
+    while z < 8 { store_u8(ec_ptr + z, 0); z = z + 1; }
+
+    let ok: i64 = CreateProcessA(0, cmd_buf, 0, 0, 1, 0, 0, 0, si, pi);
+    if ok == 0 {
+        pal_free_pages(mem, mem_sz);
+        return -1;
+    }
+
+    let h_proc: i64 = load_u64(pi + 0);
+    let h_thread: i64 = load_u64(pi + 8);
+    WaitForSingleObject(h_proc, INFINITE);
+    GetExitCodeProcess(h_proc, ec_ptr);
+    let code: i64 = load_u64(ec_ptr) & 0xFFFFFFFF;
+    CloseHandle(h_proc);
+    CloseHandle(h_thread);
+    pal_free_pages(mem, mem_sz);
+    return code;
 }

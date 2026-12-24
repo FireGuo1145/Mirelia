@@ -17,3 +17,4 @@ EXPORTS
   GetExitCodeProcess
   GetCommandLineA
   GetEnvironmentVariableA
+  Sleep

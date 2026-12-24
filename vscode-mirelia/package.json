@@ -4,6 +4,11 @@
   "description": "Syntax highlighting and built-in Language Server (mireliac lsp) support for the Mirelia systems programming language (.mirs).",
   "version": "0.1.0",
   "publisher": "mirelia",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FireGuo1145/Mirelia.git"
+  },
   "engines": {
     "vscode": "^1.80.0"
   },
@@ -64,6 +69,7 @@
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./"
   },

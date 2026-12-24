@@ -4,6 +4,10 @@
 import { load_u8 } from "std/cpu";
 import { StringBuilder } from "std/str";
 
+fn is_sep(c: i64) -> bool {
+    return c == '/' || c == '\\';
+}
+
 export class Path {
     /**
      * 拼接两段路径，自动处理中间的 '/' 分隔符。
@@ -19,7 +23,7 @@ export class Path {
         if al > 0 && bl > 0 {
             let last_a: i64 = load_u8((a.ptr as i64) + al - 1);
             let first_b: i64 = load_u8(b.ptr as i64);
-            if last_a != '/' && first_b != '/' {
+            if !is_sep(last_a) && !is_sep(first_b) {
                 sb.append_byte('/');
             }
         }
@@ -36,7 +40,7 @@ export class Path {
         var sb: StringBuilder = StringBuilder.create();
         let ptr: i64 = p.ptr as i64;
         var i: i64 = (p.len as i64) - 1;
-        while i >= 0 && load_u8(ptr + i) != '/' {
+        while i >= 0 && !is_sep(load_u8(ptr + i)) {
             i -= 1;
         }
         if i < 0 {
@@ -59,7 +63,7 @@ export class Path {
         let ptr: i64 = p.ptr as i64;
         let plen: i64 = p.len as i64;
         var i: i64 = plen - 1;
-        while i >= 0 && load_u8(ptr + i) != '/' {
+        while i >= 0 && !is_sep(load_u8(ptr + i)) {
             i -= 1;
         }
         sb.append_raw(ptr + i + 1, plen - (i + 1));
@@ -78,7 +82,7 @@ export class Path {
         var i: i64 = plen - 1;
         while i >= 0 {
             let c: i64 = load_u8(ptr + i);
-            if c == '/' { break; }
+            if is_sep(c) { break; }
             if c == '.' {
                 sb.append_raw(ptr + i, plen - i);
                 break;
@@ -121,7 +125,7 @@ export class Path {
         var found: i64 = -1;
         while dot >= 0 {
             let c: i64 = load_u8(ptr + dot);
-            if c == '/' { break; }
+            if is_sep(c) { break; }
             if c == '.' { found = dot; break; }
             dot -= 1;
         }
@@ -136,7 +140,7 @@ export class Path {
     static fn normalize(p: []u8) -> StringBuilder {
         let ptr: i64 = p.ptr as i64;
         let plen: i64 = p.len as i64;
-        let abs: bool = plen > 0 && load_u8(ptr) == '/';
+        let abs: bool = plen > 0 && is_sep(load_u8(ptr));
         var seg_p: StringBuilder = StringBuilder.create();
         // 用 '/' 拼接栈式结果
         var out: StringBuilder = StringBuilder.create();
@@ -144,9 +148,9 @@ export class Path {
 
         var i: i64 = 0;
         while i < plen {
-            while i < plen && load_u8(ptr + i) == '/' { i += 1; }
+            while i < plen && is_sep(load_u8(ptr + i)) { i += 1; }
             let s: i64 = i;
-            while i < plen && load_u8(ptr + i) != '/' { i += 1; }
+            while i < plen && !is_sep(load_u8(ptr + i)) { i += 1; }
             let sl: i64 = i - s;
             if sl == 0 { break; }
             if sl == 1 && load_u8(ptr + s) == '.' { continue; }

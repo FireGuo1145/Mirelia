@@ -1,5 +1,5 @@
-// targets/aarch64-macos/coro.mirs
-// macOS ARM64 有栈协程硬件上下文切换 (Target PAL)
+// targets/aarch64-linux/coro.mirs
+// Linux ARM64 有栈协程硬件上下文切换 (Target PAL, ELF64)
 
 import { store_u64, store_u8 } from "./cpu";
 
@@ -40,8 +40,8 @@ naked fn coro_trampoline() -> never {
 export fn trampoline_addr() -> i64 {
     var addr: i64 = 0;
     asm {
-        "adrp x0, _mirelia_coro_trampoline@PAGE"
-        "add x0, x0, _mirelia_coro_trampoline@PAGEOFF"
+        "adrp x0, mirelia_coro_trampoline"
+        "add x0, x0, :lo12:mirelia_coro_trampoline"
         : out("x0") addr
     }
     return addr;
