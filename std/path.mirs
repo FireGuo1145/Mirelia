@@ -87,4 +87,86 @@ export class Path {
         }
         return sb;
     }
+
+    static fn is_abs(p: []u8) -> bool {
+        let plen: i64 = p.len as i64;
+        if plen <= 0 { return false; }
+        let c0: i64 = load_u8(p.ptr as i64);
+        if c0 == '/' || c0 == '\\' { return true; }
+        if plen >= 3 && load_u8((p.ptr as i64) + 1) == ':' { return true; }
+        return false;
+    }
+
+    // 返回不含扩展名的文件名主干（例如 "src/main.mirs" -> "main"）
+    static fn stem(p: []u8) -> StringBuilder {
+        var base: StringBuilder = Path.basename(p);
+        let bl: i64 = base.len;
+        var dot: i64 = bl - 1;
+        while dot > 0 && load_u8(base.buf + dot) != '.' { dot -= 1; }
+        var sb: StringBuilder = StringBuilder.create();
+        if dot > 0 && load_u8(base.buf + dot) == '.' {
+            sb.append_raw(base.buf, dot);
+        } else {
+            sb.append_raw(base.buf, bl);
+        }
+        base.destroy();
+        return sb;
+    }
+
+    // 替换路径扩展名（例如 "src/main.mirs", ".o" -> "src/main.o"）
+    static fn with_ext(p: []u8, new_ext: []u8) -> StringBuilder {
+        let ptr: i64 = p.ptr as i64;
+        let plen: i64 = p.len as i64;
+        var dot: i64 = plen - 1;
+        var found: i64 = -1;
+        while dot >= 0 {
+            let c: i64 = load_u8(ptr + dot);
+            if c == '/' { break; }
+            if c == '.' { found = dot; break; }
+            dot -= 1;
+        }
+        var sb: StringBuilder = StringBuilder.create();
+        if found >= 0 { sb.append_raw(ptr, found); }
+        else { sb.append_raw(ptr, plen); }
+        sb.append(new_ext);
+        return sb;
+    }
+
+    // 规范化路径（折叠重复 '/'、去除 './' 并消解 '..'）
+    static fn normalize(p: []u8) -> StringBuilder {
+        let ptr: i64 = p.ptr as i64;
+        let plen: i64 = p.len as i64;
+        let abs: bool = plen > 0 && load_u8(ptr) == '/';
+        var seg_p: StringBuilder = StringBuilder.create();
+        // 用 '/' 拼接栈式结果
+        var out: StringBuilder = StringBuilder.create();
+        if abs { out.append_byte('/'); }
+
+        var i: i64 = 0;
+        while i < plen {
+            while i < plen && load_u8(ptr + i) == '/' { i += 1; }
+            let s: i64 = i;
+            while i < plen && load_u8(ptr + i) != '/' { i += 1; }
+            let sl: i64 = i - s;
+            if sl == 0 { break; }
+            if sl == 1 && load_u8(ptr + s) == '.' { continue; }
+            if sl == 2 && load_u8(ptr + s) == '.' && load_u8(ptr + s + 1) == '.' {
+                // 弹出上一段
+                var k: i64 = out.len;
+                if k > 0 && load_u8(out.buf + k - 1) == '/' { k -= 1; }
+                while k > 0 && load_u8(out.buf + k - 1) != '/' { k -= 1; }
+                if abs && k == 0 { k = 1; }
+                out.len = k;
+                continue;
+            }
+            if out.len > 0 && load_u8(out.buf + out.len - 1) != '/' {
+                out.append_byte('/');
+            }
+            out.append_raw(ptr + s, sl);
+        }
+        seg_p.destroy();
+        if out.len == 0 { out.append("."); }
+        else if out.len > 1 && load_u8(out.buf + out.len - 1) == '/' { out.len -= 1; }
+        return out;
+    }
 }

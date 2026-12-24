@@ -37,26 +37,56 @@ export class StrMap {
         return StrMap { table: ptr, cap: bytes / 32, byte_cap: bytes, size: 0 };
     }
 
+    fn rehash(self) -> void {
+        let old_tbl: i64 = self.table;
+        let old_cap: i64 = self.cap;
+        let old_bytes: i64 = self.byte_cap;
+        let new_bytes: i64 = old_bytes * 2;
+        let new_tbl: i64 = alloc_pages(new_bytes);
+        memset(new_tbl, 0, new_bytes);
+        self.table = new_tbl;
+        self.cap = new_bytes / 32;
+        self.byte_cap = new_bytes;
+        self.size = 0;
+        var i: i64 = 0;
+        while i < old_cap {
+            let base: i64 = old_tbl + i * 32;
+            if load_u64(base) == 1 {
+                self.put(load_u64(base + 8), load_u64(base + 16), load_u64(base + 24));
+            }
+            i += 1;
+        }
+        free_pages(old_tbl, old_bytes);
+    }
+
     fn put(self, key_ptr: i64, key_len: i64, val: i64) -> void {
+        if (self.size + 1) * 10 >= self.cap * 7 { self.rehash(); }
         let h: i64 = hash_bytes(key_ptr, key_len);
         var idx: i64 = h % self.cap;
+        var first_tomb: i64 = -1;
         var probes: i64 = 0;
         while probes < self.cap {
             let base: i64 = self.table + idx * 32;
             let used: i64 = load_u64(base);
             if used == 0 {
-                store_u64(base, 1);
-                store_u64(base + 8, key_ptr);
-                store_u64(base + 16, key_len);
-                store_u64(base + 24, val);
+                let dst: i64 = first_tomb >= 0 ? first_tomb : idx;
+                let dbase: i64 = self.table + dst * 32;
+                store_u64(dbase, 1);
+                store_u64(dbase + 8, key_ptr);
+                store_u64(dbase + 16, key_len);
+                store_u64(dbase + 24, val);
                 self.size = self.size + 1;
                 return;
             }
-            let kp: i64 = load_u64(base + 8);
-            let kl: i64 = load_u64(base + 16);
-            if raw_eq(kp, kl, key_ptr, key_len) {
-                store_u64(base + 24, val);
-                return;
+            if used == 1 {
+                let kp: i64 = load_u64(base + 8);
+                let kl: i64 = load_u64(base + 16);
+                if raw_eq(kp, kl, key_ptr, key_len) {
+                    store_u64(base + 24, val);
+                    return;
+                }
+            } else if used == 2 && first_tomb < 0 {
+                first_tomb = idx;
             }
             idx = (idx + 1) % self.cap;
             probes = probes + 1;
@@ -73,10 +103,12 @@ export class StrMap {
             if used == 0 {
                 return false;
             }
-            let kp: i64 = load_u64(base + 8);
-            let kl: i64 = load_u64(base + 16);
-            if raw_eq(kp, kl, key_ptr, key_len) {
-                return true;
+            if used == 1 {
+                let kp: i64 = load_u64(base + 8);
+                let kl: i64 = load_u64(base + 16);
+                if raw_eq(kp, kl, key_ptr, key_len) {
+                    return true;
+                }
             }
             idx = (idx + 1) % self.cap;
             probes = probes + 1;
@@ -94,16 +126,49 @@ export class StrMap {
             if used == 0 {
                 return -1;
             }
-            let kp: i64 = load_u64(base + 8);
-            let kl: i64 = load_u64(base + 16);
-            if raw_eq(kp, kl, key_ptr, key_len) {
-                return load_u64(base + 24);
+            if used == 1 {
+                let kp: i64 = load_u64(base + 8);
+                let kl: i64 = load_u64(base + 16);
+                if raw_eq(kp, kl, key_ptr, key_len) {
+                    return load_u64(base + 24);
+                }
             }
             idx = (idx + 1) % self.cap;
             probes = probes + 1;
         }
         return -1;
     }
+
+    fn remove(self, key_ptr: i64, key_len: i64) -> bool {
+        let h: i64 = hash_bytes(key_ptr, key_len);
+        var idx: i64 = h % self.cap;
+        var probes: i64 = 0;
+        while probes < self.cap {
+            let base: i64 = self.table + idx * 32;
+            let used: i64 = load_u64(base);
+            if used == 0 { return false; }
+            if used == 1 && raw_eq(load_u64(base + 8), load_u64(base + 16), key_ptr, key_len) {
+                store_u64(base, 2);
+                self.size -= 1;
+                return true;
+            }
+            idx = (idx + 1) % self.cap;
+            probes += 1;
+        }
+        return false;
+    }
+
+    fn remove_str(self, key: []u8) -> bool {
+        return self.remove(key.ptr as i64, key.len as i64);
+    }
+
+    fn get_or(self, key: []u8, fallback: i64) -> i64 {
+        if !self.has(key.ptr as i64, key.len as i64) { return fallback; }
+        return self.get(key.ptr as i64, key.len as i64);
+    }
+
+    fn len(self) -> i64 { return self.size; }
+    fn is_empty(self) -> bool { return self.size == 0; }
 
     fn put_str(self, key: []u8, val: i64) -> void {
         self.put(key.ptr as i64, key.len as i64, val);

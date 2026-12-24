@@ -54,6 +54,112 @@ export class Vec {
         store_u64(self.data + idx * 8, val);
     }
 
+    fn is_empty(self) -> bool { return self.len == 0; }
+
+    fn first(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        return load_u64(self.data);
+    }
+
+    fn last(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        return load_u64(self.data + (self.len - 1) * 8);
+    }
+
+    fn index_of(self, val: i64) -> i64 {
+        var i: i64 = 0;
+        while i < self.len {
+            if load_u64(self.data + i * 8) == val { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn contains(self, val: i64) -> bool {
+        return self.index_of(val) >= 0;
+    }
+
+    fn swap(self, i: i64, j: i64) -> void {
+        let a: i64 = load_u64(self.data + i * 8);
+        let b: i64 = load_u64(self.data + j * 8);
+        store_u64(self.data + i * 8, b);
+        store_u64(self.data + j * 8, a);
+    }
+
+    fn insert(self, idx: i64, val: i64) -> void {
+        if self.len >= self.cap { self.grow(); }
+        var pos: i64 = idx;
+        if pos < 0 { pos = 0; }
+        if pos > self.len { pos = self.len; }
+        var i: i64 = self.len;
+        while i > pos {
+            store_u64(self.data + i * 8, load_u64(self.data + (i - 1) * 8));
+            i -= 1;
+        }
+        store_u64(self.data + pos * 8, val);
+        self.len += 1;
+    }
+
+    fn remove_at(self, idx: i64) -> i64 {
+        if idx < 0 || idx >= self.len { return 0; }
+        let removed: i64 = load_u64(self.data + idx * 8);
+        var i: i64 = idx;
+        while i + 1 < self.len {
+            store_u64(self.data + i * 8, load_u64(self.data + (i + 1) * 8));
+            i += 1;
+        }
+        self.len -= 1;
+        return removed;
+    }
+
+    fn extend(self, other: Vec) -> void {
+        var i: i64 = 0;
+        while i < other.len {
+            self.push(other.get(i));
+            i += 1;
+        }
+    }
+
+    fn clone(self) -> Vec {
+        var copy: Vec = Vec.create(self.len + 1);
+        if self.len > 0 {
+            memcpy(copy.data, self.data, self.len * 8);
+            copy.len = self.len;
+        }
+        return copy;
+    }
+
+    fn sum(self) -> i64 {
+        var s: i64 = 0;
+        var i: i64 = 0;
+        while i < self.len { s += load_u64(self.data + i * 8); i += 1; }
+        return s;
+    }
+
+    fn min_val(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        var m: i64 = load_u64(self.data);
+        var i: i64 = 1;
+        while i < self.len {
+            let v: i64 = load_u64(self.data + i * 8);
+            if v < m { m = v; }
+            i += 1;
+        }
+        return m;
+    }
+
+    fn max_val(self) -> i64 {
+        if self.len <= 0 { return 0; }
+        var m: i64 = load_u64(self.data);
+        var i: i64 = 1;
+        while i < self.len {
+            let v: i64 = load_u64(self.data + i * 8);
+            if v > m { m = v; }
+            i += 1;
+        }
+        return m;
+    }
+
     fn clear(self) -> void {
         self.len = 0;
     }

@@ -1,0 +1,147 @@
+// examples/stdlib_enrich_demo.mirs
+// 现有标准库模块封装补强验证：
+//   1. std/vec   — insert, remove_at, swap, contains, index_of, first, last, clone, extend, sum, min_val, max_val
+//   2. std/map   — remove_str, get_or, len, is_empty, 自动 rehash
+//   3. std/math  — Vec2.sub/scale/manhattan_dist, Vec3.cross/dot, lcm, isqrt, is_pow2, next_pow2, log2_floor, factorial
+//   4. std/float — pi, abs, min, max, clamp, floor, ceil, round, lerp, approx_eq
+//   5. std/path  — is_abs, stem, with_ext, normalize
+//   6. std/fs    — ReadResult.as_slice/destroy, Fs.append_file, Fs.copy_file, Fs.file_size
+//   7. std/time  — Time.now_sec, Duration, Instant.elapsed_us/elapsed/reset
+//   8. std/cli & std/log — Cli.get_or/get_i64, Log.set_level/debug/info_kv/info_i64
+
+import * as rt from "std/rt";
+import * as math from "std/math";
+import * as flt from "std/float";
+import { File } from "std/io";
+import { Str } from "std/str";
+import { Vec } from "std/vec";
+import { StrMap } from "std/map";
+import { Path } from "std/path";
+import { Fs } from "std/fs";
+import { Time, Instant, Duration } from "std/time";
+import { Cli } from "std/cli";
+import { Log, LOG_WARN } from "std/log";
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    let out = File.stdout();
+    var passed = 0;
+
+    // 1. std/vec enrichments
+    var v = Vec.create(8);
+    v.push(10); v.push(30); v.push(40);
+    v.insert(1, 20);           // [10, 20, 30, 40]
+    v.swap(0, 3);              // [40, 20, 30, 10]
+    let rem = v.remove_at(1);  // removes 20 -> [40, 30, 10]
+    var v2 = v.clone();
+    v.extend(v2);              // [40, 30, 10, 40, 30, 10]
+    if rem == 20 && v.first() == 40 && v.last() == 10 && v.contains(30) &&
+       v.index_of(10) == 2 && v.sum() == 160 && v.min_val() == 10 && v.max_val() == 40 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/vec");
+        return 1;
+    }
+    v.destroy(); v2.destroy();
+
+    // 2. std/map enrichments (remove_str, get_or, len, rehash)
+    var m = StrMap.create(64);
+    m.put_str("alpha", 10);
+    m.put_str("beta", 20);
+    let r_ok = m.remove_str("alpha");
+    let got_a = m.get_or("alpha", -99);
+    let got_b = m.get_or("beta", -99);
+    if r_ok && !m.has_str("alpha") && got_a == -99 && got_b == 20 && m.len() == 1 && !m.is_empty() {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/map");
+        return 1;
+    }
+    m.destroy();
+
+    // 3. std/math enrichments
+    let p1 = math.Vec2 { x: 1, y: 2 };
+    let p2 = math.Vec2 { x: 4, y: 6 };
+    let v3a = math.Vec3 { x: 1, y: 0, z: 0 };
+    let v3b = math.Vec3 { x: 0, y: 1, z: 0 };
+    let v3c = v3a.cross(v3b);
+    if p1.manhattan_dist(p2) == 7 && v3c.z == 1 && math.lcm(12, 18) == 36 &&
+       math.isqrt(144) == 12 && math.is_pow2(64) && !math.is_pow2(63) &&
+       math.next_pow2(33) == 64 && math.log2_floor(100) == 6 && math.factorial(6) == 720 {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/math");
+        return 1;
+    }
+
+    // 4. std/float enrichments
+    let neg_v: f64 = flt.neg(3.7);
+    let fl_v: f64 = flt.floor(neg_v); // -4.0
+    let cl_v: f64 = flt.ceil(3.2);    // 4.0
+    let rd_v: f64 = flt.round(3.6);   // 4.0
+    let lp_v: f64 = flt.lerp(10.0, 20.0, 0.25); // 12.5
+    if flt.to_i64(fl_v) == -4 && flt.to_i64(cl_v) == 4 && flt.to_i64(rd_v) == 4 &&
+       flt.approx_eq(lp_v, 12.5, 0.001) && flt.gt(flt.pi(), 3.14) {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/float");
+        return 1;
+    }
+
+    // 5. std/path enrichments
+    var st = Path.stem("src/compiler/main.mirs");
+    var we = Path.with_ext("src/main.mirs", ".o");
+    var norm = Path.normalize("/usr/local/../bin//./mireliac");
+    if Path.is_abs("/usr/bin") && !Path.is_abs("src/main.mirs") &&
+       Str.eq(st.as_slice(), "main") && Str.eq(we.as_slice(), "src/main.o") &&
+       Str.eq(norm.as_slice(), "/usr/bin/mireliac") {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/path");
+        return 1;
+    }
+    st.destroy(); we.destroy(); norm.destroy();
+
+    // 6. std/fs enrichments (append_file, copy_file, file_size, ReadResult.as_slice/destroy)
+    let p_a = "/tmp/mirelia_enrich_a.txt";
+    let p_b = "/tmp/mirelia_enrich_b.txt";
+    let (_, ew1) = Fs.write_file(p_a, "Hello");
+    let (_, ew2) = Fs.append_file(p_a, ", Mirelia!");
+    let (_, ec) = Fs.copy_file(p_a, p_b);
+    let (sz, esz) = Fs.file_size(p_b);
+    let (rr, er) = Fs.read_file(p_b);
+    let fs_ok = !ew1.is_err() && !ew2.is_err() && !ec.is_err() && !esz.is_err() && !er.is_err() &&
+                sz == 15 && Str.eq(rr.as_slice(), "Hello, Mirelia!");
+    rr.destroy();
+    let (_, _) = Fs.remove(p_a);
+    let (_, _) = Fs.remove(p_b);
+    if fs_ok {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/fs");
+        return 1;
+    }
+
+    // 7. std/time, std/cli, std/log enrichments
+    let t_sec = Time.now_sec();
+    let d1 = Duration.from_ms(1500);
+    let d2 = Duration.from_sec(2);
+    let d3 = d1.add(d2);
+    let inst = Instant.now();
+    let el_us = inst.elapsed_us();
+    let def_mode = Cli.get_or("--mode", "prod");
+    let def_port = Cli.get_i64("--port", 8080);
+    Log.set_level(LOG_WARN);
+    Log.debug("filtered out");
+    if t_sec > 1700000000 && d3.as_ms() == 3500 && el_us >= 0 &&
+       Str.eq(def_mode, "prod") && def_port == 8080 && Log.get_level() == LOG_WARN {
+        passed += 1;
+    } else {
+        out.writeln("[FAIL] std/time + cli + log");
+        return 1;
+    }
+
+    out.writeln(`=== Stdlib Enrich Demo: ${passed}/7 PASSED ===`);
+    if passed == 7 { return 0; }
+    return 1;
+}

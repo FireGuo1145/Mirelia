@@ -7,13 +7,26 @@ import {
     pal_read, pal_write, pal_close, pal_exists, pal_remove
 } from "target/pal_fs";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
-import { StringBuilder } from "std/str";
+import { StringBuilder, make_slice } from "std/str";
 import { Error, ERR_IO } from "std/err";
 
 export struct ReadResult {
     buf: i64,
     len: i64,
     cap: i64,
+
+    fn as_slice(self) -> []u8 {
+        return make_slice(self.buf, self.len);
+    }
+
+    fn destroy(self) -> void {
+        if self.buf != 0 && self.cap > 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.len = 0;
+            self.cap = 0;
+        }
+    }
 }
 
 export class Fs {
@@ -113,5 +126,38 @@ export class Fs {
         defer sb.destroy();
         sb.append(path);
         return Fs.write_all_cstr(sb.to_cstr(), data.ptr as i64, data.len as i64);
+    }
+
+    static fn append_file(path: []u8, data: []u8) -> (i64, Error) {
+        var merged: StringBuilder = StringBuilder.create();
+        defer merged.destroy();
+        if Fs.exists(path) {
+            let (old, rerr): (ReadResult, Error) = Fs.read_file(path);
+            if rerr.is_err() { return (0, rerr); }
+            merged.append_raw(old.buf, old.len);
+            Fs.free_read_result(old);
+        }
+        merged.append(data);
+        return Fs.write_file(path, merged.as_slice());
+    }
+
+    static fn copy_file(src: []u8, dst: []u8) -> (i64, Error) {
+        let (r, rerr): (ReadResult, Error) = Fs.read_file(src);
+        if rerr.is_err() { return (0, rerr); }
+        let (n, werr): (i64, Error) = Fs.write_file(dst, r.as_slice());
+        Fs.free_read_result(r);
+        return (n, werr);
+    }
+
+    static fn file_size(path: []u8) -> (i64, Error) {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append(path);
+        let fd: i64 = pal_open_read(sb.to_cstr());
+        if fd < 0 { return (0, Error.from_errno(fd, "Fs.file_size failed")); }
+        let sz: i64 = pal_file_size(fd);
+        pal_close(fd);
+        if sz < 0 { return (0, Error.from_errno(sz, "Fs.file_size seek failed")); }
+        return (sz, Error.ok());
     }
 }

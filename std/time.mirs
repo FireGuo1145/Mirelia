@@ -12,16 +12,45 @@ export class Time {
     static fn now_ms() -> i64 {
         return pal_now_ms();
     }
+
+    static fn now_sec() -> i64 {
+        return pal_now_us() / 1000000;
+    }
+}
+
+export struct Duration {
+    us: i64,
+
+    static fn from_us(v: i64) -> Duration { return Duration { us: v }; }
+    static fn from_ms(v: i64) -> Duration { return Duration { us: v * 1000 }; }
+    static fn from_sec(v: i64) -> Duration { return Duration { us: v * 1000000 }; }
+
+    fn as_us(self) -> i64 { return self.us; }
+    fn as_ms(self) -> i64 { return self.us / 1000; }
+    fn as_sec(self) -> i64 { return self.us / 1000000; }
+    fn add(self, o: Duration) -> Duration { return Duration { us: self.us + o.us }; }
 }
 
 export class Instant {
-    start_ms: i64,
+    start_us: i64,
 
     static fn now() -> Instant {
-        return Instant { start_ms: Time.now_ms() };
+        return Instant { start_us: Time.now_us() };
+    }
+
+    fn elapsed_us(self) -> i64 {
+        return Time.now_us() - self.start_us;
     }
 
     fn elapsed_ms(self) -> i64 {
-        return Time.now_ms() - self.start_ms;
+        return (Time.now_us() - self.start_us) / 1000;
+    }
+
+    fn elapsed(self) -> Duration {
+        return Duration { us: Time.now_us() - self.start_us };
+    }
+
+    fn reset(self) -> void {
+        self.start_us = Time.now_us();
     }
 }

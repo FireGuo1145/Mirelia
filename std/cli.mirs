@@ -2,6 +2,7 @@
 // 声明式命令行参数查询工具类 (基于 std/env Args)
 
 import { Args } from "std/env";
+import { Str, make_slice } from "std/str";
 
 export class Cli {
     static fn has(flag: []u8) -> bool {
@@ -26,5 +27,31 @@ export class Cli {
             i += 1;
         }
         return 0;
+    }
+
+    static fn get(flag: []u8) -> ([]u8, bool) {
+        let args: Args = Args.load();
+        var i: i64 = 1;
+        while i + 1 < args.count() {
+            if args.eq(i, flag) {
+                return (make_slice(args.get_cstr(i + 1), args.get_len(i + 1)), true);
+            }
+            i += 1;
+        }
+        return ("", false);
+    }
+
+    static fn get_or(flag: []u8, fallback: []u8) -> []u8 {
+        let (v, ok): ([]u8, bool) = Cli.get(flag);
+        if ok { return v; }
+        return fallback;
+    }
+
+    static fn get_i64(flag: []u8, fallback: i64) -> i64 {
+        let (v, ok): ([]u8, bool) = Cli.get(flag);
+        if !ok { return fallback; }
+        let (n, err) = Str.parse_i64(v);
+        if err.is_err() { return fallback; }
+        return n;
     }
 }

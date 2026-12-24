@@ -3,14 +3,38 @@
 
 import { File } from "std/io";
 
+export const LOG_DEBUG: i64 = 0;
+export const LOG_INFO: i64 = 1;
+export const LOG_WARN: i64 = 2;
+export const LOG_ERR: i64 = 3;
+
+var g_log_level: i64 = 1;
+
 export class Log {
+    static fn set_level(lvl: i64) -> void {
+        g_log_level = lvl;
+    }
+
+    static fn get_level() -> i64 {
+        return g_log_level;
+    }
+
+    static fn debug(msg: []u8) -> void {
+        if g_log_level > LOG_DEBUG { return; }
+        let e: File = File.stderr();
+        e.write("[DBG ] ");
+        e.writeln(msg);
+    }
+
     static fn info(msg: []u8) -> void {
+        if g_log_level > LOG_INFO { return; }
         let e: File = File.stderr();
         e.write("[INFO] ");
         e.writeln(msg);
     }
 
     static fn warn(msg: []u8) -> void {
+        if g_log_level > LOG_WARN { return; }
         let e: File = File.stderr();
         e.write("[WARN] ");
         e.writeln(msg);
@@ -20,5 +44,17 @@ export class Log {
         let e: File = File.stderr();
         e.write("[ERR ] ");
         e.writeln(msg);
+    }
+
+    static fn info_kv(key: []u8, val: []u8) -> void {
+        if g_log_level > LOG_INFO { return; }
+        let e: File = File.stderr();
+        e.write("[INFO] "); e.write(key); e.write("="); e.writeln(val);
+    }
+
+    static fn info_i64(key: []u8, val: i64) -> void {
+        if g_log_level > LOG_INFO { return; }
+        let e: File = File.stderr();
+        e.write("[INFO] "); e.write(key); e.write("="); e.write_i64(val); e.writeln("");
     }
 }
