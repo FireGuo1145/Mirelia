@@ -1,0 +1,107 @@
+// examples/stdlib_go_parity3_demo.mirs
+// 端到端验证第三批 Go 标准库对标模块：
+// std/bytes, std/template (text/html), std/filepath (Glob/Clean), std/mime (Multipart), std/jwt (HS256)
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { Bytes, BytesBuffer } from "std/bytes";
+import { Html, Template } from "std/template";
+import { Filepath } from "std/filepath";
+import { Mime, MultipartWriter } from "std/mime";
+import { Base64Url, Jwt } from "std/jwt";
+import { Str, StringBuilder } from "std/str";
+import { Error, ERR_EOF } from "std/err";
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. std/bytes (Bytes + BytesBuffer)
+    if Bytes.compare("abc", "abd") >= 0 { return fail("Bytes.compare <"); }
+    if Bytes.compare("xyz", "xyz") != 0 { return fail("Bytes.compare =="); }
+    if Bytes.index_byte("mirelia", 'r') != 2 { return fail("Bytes.index_byte"); }
+    if Bytes.last_index_byte("banana", 'a') != 5 { return fail("Bytes.last_index_byte"); }
+
+    var bb: BytesBuffer = BytesBuffer.from_slice("line1\r\nline2\n");
+    let (b0, eb0): (i64, Error) = bb.peek_byte();
+    if eb0.is_err() || b0 != 'l' { return fail("BytesBuffer.peek_byte"); }
+    let (ln1, el1): (StringBuilder, Error) = bb.read_line();
+    let (ln2, el2): (StringBuilder, Error) = bb.read_line();
+    let (ln3, el3): (StringBuilder, Error) = bb.read_line();
+    if el1.is_err() || !Str.eq(ln1.as_slice(), "line1") { return fail("BytesBuffer line 1"); }
+    if el2.is_err() || !Str.eq(ln2.as_slice(), "line2") { return fail("BytesBuffer line 2"); }
+    if el3.code != ERR_EOF { return fail("BytesBuffer EOF"); }
+    ln1.destroy(); ln2.destroy(); ln3.destroy(); bb.destroy();
+    println("[1/5] std/bytes OK");
+
+    // 2. std/template (Html.escape/unescape + Template text/html)
+    var esc: StringBuilder = Html.escape("<script>alert(\"x&y\")</script>");
+    if !Str.eq(esc.as_slice(), "&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;") {
+        return fail("Html.escape");
+    }
+    var unesc: StringBuilder = Html.unescape(esc.as_slice());
+    if !Str.eq(unesc.as_slice(), "<script>alert(\"x&y\")</script>") {
+        return fail("Html.unescape");
+    }
+    esc.destroy(); unesc.destroy();
+
+    var tpl: Template = Template.create();
+    tpl.set("user", "<b>Alice</b>");
+    tpl.set("admin", "true");
+    tpl.set("guest", "false");
+    var r_txt: StringBuilder = tpl.render("Hi {{ user }}{{#if admin}} [ADMIN]{{/if}}{{#if guest}} [GUEST]{{/if}}!");
+    if !Str.eq(r_txt.as_slice(), "Hi <b>Alice</b> [ADMIN]!") { return fail("Template.render"); }
+    var r_html: StringBuilder = tpl.render_html("<p>{{ user }}</p>");
+    if !Str.eq(r_html.as_slice(), "<p>&lt;b&gt;Alice&lt;/b&gt;</p>") { return fail("Template.render_html"); }
+    r_txt.destroy(); r_html.destroy(); tpl.destroy();
+    println("[2/5] std/template (text + html) OK");
+
+    // 3. std/filepath (Glob Match + Clean + IsAbs + Ext)
+    if !Filepath.match("src/*.mirs", "src/main.mirs") { return fail("Filepath.match *.mirs"); }
+    if Filepath.match("src/*.mirs", "src/sub/main.mirs") { return fail("Filepath.match * no slash"); }
+    if !Filepath.match("v[0-9].?.txt", "v2.a.txt") { return fail("Filepath.match class & ?"); }
+    if !Filepath.is_abs("/usr/bin") || !Filepath.is_abs("C:\\Windows") || Filepath.is_abs("rel/path") {
+        return fail("Filepath.is_abs");
+    }
+    var cl: StringBuilder = Filepath.clean("/a/b/../c//./d/");
+    if !Str.eq(cl.as_slice(), "/a/c/d") { return fail("Filepath.clean abs"); }
+    cl.destroy();
+    var cl2: StringBuilder = Filepath.clean("a/b/../../..");
+    if !Str.eq(cl2.as_slice(), "..") { return fail("Filepath.clean rel"); }
+    cl2.destroy();
+    if !Str.eq(Filepath.ext("archive.tar.gz"), ".gz") { return fail("Filepath.ext"); }
+    println("[3/5] std/filepath (Glob + Clean) OK");
+
+    // 4. std/mime (Mime.type_by_ext + MultipartWriter)
+    if !Str.eq(Mime.type_by_ext("app.wasm"), "application/wasm") { return fail("Mime wasm"); }
+    if !Str.eq(Mime.type_by_ext(".JSON"), "application/json") { return fail("Mime json case"); }
+    var mp: MultipartWriter = MultipartWriter.create("BOUND123");
+    mp.write_field("title", "hello");
+    mp.write_file("file", "a.txt", "text/plain", "payload");
+    mp.close();
+    var ct: StringBuilder = mp.content_type();
+    if !Str.eq(ct.as_slice(), "multipart/form-data; boundary=BOUND123") { return fail("Multipart ct"); }
+    if !Str.contains(mp.as_slice(), "filename=\"a.txt\"") || !Str.contains(mp.as_slice(), "--BOUND123--") {
+        return fail("Multipart body");
+    }
+    ct.destroy(); mp.destroy();
+    println("[4/5] std/mime (MIME + Multipart) OK");
+
+    // 5. std/jwt (Base64Url + HS256 sign & verify)
+    let payload: []u8 = "{\"sub\":\"1234567890\",\"name\":\"Mirelia\"}";
+    let secret: []u8 = "super-secret-key";
+    var tok: StringBuilder = Jwt.sign_hs256(payload, secret);
+    let (decoded, verr): (StringBuilder, Error) = Jwt.verify_hs256(tok.as_slice(), secret);
+    if verr.is_err() || !Str.eq(decoded.as_slice(), payload) { return fail("Jwt.verify_hs256 valid"); }
+    let (bad_dec, bad_err): (StringBuilder, Error) = Jwt.verify_hs256(tok.as_slice(), "wrong-secret");
+    if bad_err.is_ok() { return fail("Jwt.verify_hs256 reject wrong secret"); }
+    decoded.destroy(); bad_dec.destroy(); tok.destroy();
+    println("[5/5] std/jwt (HS256 + Base64Url) OK");
+
+    println("=== All 5 Go-parity Part 3 stdlib modules PASSED! ===");
+    return 0;
+}

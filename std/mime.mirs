@@ -1,0 +1,122 @@
+// std/mime.mirs
+// 对标 Go mime + mime/multipart：常见 MIME 类型映射与 RFC 2046 multipart/form-data 构建器（零 libc）
+
+import { StringBuilder, Str } from "std/str";
+import { Filepath } from "std/filepath";
+
+export class Mime {
+    // 根据扩展名或文件路径推断 Content-Type
+    static fn type_by_ext(ext_or_path: []u8) -> []u8 {
+        var ext: []u8 = ext_or_path;
+        if !Str.starts_with(ext, ".") {
+            ext = Filepath.ext(ext_or_path);
+        }
+        if Str.equal_fold(ext, ".html") || Str.equal_fold(ext, ".htm") { return "text/html; charset=utf-8"; }
+        if Str.equal_fold(ext, ".css") { return "text/css; charset=utf-8"; }
+        if Str.equal_fold(ext, ".js") || Str.equal_fold(ext, ".mjs") { return "application/javascript; charset=utf-8"; }
+        if Str.equal_fold(ext, ".json") { return "application/json"; }
+        if Str.equal_fold(ext, ".txt") || Str.equal_fold(ext, ".log") { return "text/plain; charset=utf-8"; }
+        if Str.equal_fold(ext, ".md") { return "text/markdown; charset=utf-8"; }
+        if Str.equal_fold(ext, ".csv") { return "text/csv; charset=utf-8"; }
+        if Str.equal_fold(ext, ".xml") { return "application/xml"; }
+        if Str.equal_fold(ext, ".svg") { return "image/svg+xml"; }
+        if Str.equal_fold(ext, ".png") { return "image/png"; }
+        if Str.equal_fold(ext, ".jpg") || Str.equal_fold(ext, ".jpeg") { return "image/jpeg"; }
+        if Str.equal_fold(ext, ".gif") { return "image/gif"; }
+        if Str.equal_fold(ext, ".webp") { return "image/webp"; }
+        if Str.equal_fold(ext, ".ico") { return "image/x-icon"; }
+        if Str.equal_fold(ext, ".wasm") { return "application/wasm"; }
+        if Str.equal_fold(ext, ".pdf") { return "application/pdf"; }
+        if Str.equal_fold(ext, ".zip") { return "application/zip"; }
+        if Str.equal_fold(ext, ".gz") { return "application/gzip"; }
+        if Str.equal_fold(ext, ".mp4") { return "video/mp4"; }
+        if Str.equal_fold(ext, ".mp3") { return "audio/mpeg"; }
+        return "application/octet-stream";
+    }
+}
+
+// 对标 Go mime/multipart.Writer：构建 HTTP multipart/form-data 请求体
+export class MultipartWriter {
+    buf: i64,
+    len: i64,
+    cap: i64,
+    b_ptr: i64,
+    b_len: i64,
+    closed: bool,
+
+    static fn create(boundary: []u8) -> MultipartWriter {
+        let sb: StringBuilder = StringBuilder.create_with_cap(256);
+        return MultipartWriter {
+            buf: sb.buf,
+            len: sb.len,
+            cap: sb.cap,
+            b_ptr: boundary.ptr as i64,
+            b_len: boundary.len as i64,
+            closed: false
+        };
+    }
+
+    fn write_field(self, name: []u8, value: []u8) -> void {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        sb.append("--");
+        sb.append_raw(self.b_ptr, self.b_len);
+        sb.append("\r\nContent-Disposition: form-data; name=\"");
+        sb.append(name);
+        sb.append("\"\r\n\r\n");
+        sb.append(value);
+        sb.append("\r\n");
+        self.buf = sb.buf;
+        self.len = sb.len;
+        self.cap = sb.cap;
+    }
+
+    fn write_file(self, field_name: []u8, filename: []u8, content_type: []u8, data: []u8) -> void {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        sb.append("--");
+        sb.append_raw(self.b_ptr, self.b_len);
+        sb.append("\r\nContent-Disposition: form-data; name=\"");
+        sb.append(field_name);
+        sb.append("\"; filename=\"");
+        sb.append(filename);
+        sb.append("\"\r\nContent-Type: ");
+        sb.append(content_type);
+        sb.append("\r\n\r\n");
+        sb.append(data);
+        sb.append("\r\n");
+        self.buf = sb.buf;
+        self.len = sb.len;
+        self.cap = sb.cap;
+    }
+
+    fn close(self) -> void {
+        if self.closed { return; }
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        sb.append("--");
+        sb.append_raw(self.b_ptr, self.b_len);
+        sb.append("--\r\n");
+        self.buf = sb.buf;
+        self.len = sb.len;
+        self.cap = sb.cap;
+        self.closed = true;
+    }
+
+    fn content_type(self) -> StringBuilder {
+        var ct: StringBuilder = StringBuilder.create_with_cap(64 + self.b_len);
+        ct.append("multipart/form-data; boundary=");
+        ct.append_raw(self.b_ptr, self.b_len);
+        return ct;
+    }
+
+    fn as_slice(self) -> []u8 {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        return sb.as_slice();
+    }
+
+    fn destroy(self) -> void {
+        var sb: StringBuilder = StringBuilder { buf: self.buf, len: self.len, cap: self.cap };
+        sb.destroy();
+        self.buf = 0;
+        self.len = 0;
+        self.cap = 0;
+    }
+}

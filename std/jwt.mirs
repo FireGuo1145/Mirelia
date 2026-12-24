@@ -1,0 +1,111 @@
+// std/jwt.mirs
+// RFC 7519 JWT (HS256) 与 RFC 4648 Base64URL（无填充）编解码（纯 Mirelia，零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder, make_slice } from "std/str";
+import { Base64 } from "std/encoding";
+import { Crypto } from "std/crypto";
+import { Error, ERR_INVALID } from "std/err";
+
+export class Base64Url {
+    // RFC 4648 URL-safe Base64 编码（'+' -> '-', '/' -> '_', 去除末尾 '='）
+    static fn encode(data: []u8) -> StringBuilder {
+        var b64: StringBuilder = Base64.encode(data);
+        var out: StringBuilder = StringBuilder.create_with_cap(b64.len + 1);
+        var i: i64 = 0;
+        while i < b64.len {
+            let c: i64 = load_u8(b64.buf + i);
+            if c == '+' { out.append_byte('-'); }
+            else if c == '/' { out.append_byte('_'); }
+            else if c == '=' { break; }
+            else { out.append_byte(c); }
+            i += 1;
+        }
+        b64.destroy();
+        return out;
+    }
+
+    // RFC 4648 URL-safe Base64 解码（自动补齐 '=' 填充）
+    static fn decode(s: []u8) -> (StringBuilder, Error) {
+        let sp: i64 = s.ptr as i64;
+        let sl: i64 = s.len as i64;
+        var std_b64: StringBuilder = StringBuilder.create_with_cap(sl + 4);
+        var i: i64 = 0;
+        while i < sl {
+            let c: i64 = load_u8(sp + i);
+            if c == '-' { std_b64.append_byte('+'); }
+            else if c == '_' { std_b64.append_byte('/'); }
+            else { std_b64.append_byte(c); }
+            i += 1;
+        }
+        let rem: i64 = std_b64.len % 4;
+        if rem == 2 { std_b64.append("=="); }
+        else if rem == 3 { std_b64.append_byte('='); }
+        let (out, err): (StringBuilder, Error) = Base64.decode(std_b64.as_slice());
+        std_b64.destroy();
+        return (out, err);
+    }
+}
+
+export class Jwt {
+    // 使用 HS256 (HMAC-SHA256) 签发标准 JWT Token
+    static fn sign_hs256(payload_json: []u8, secret: []u8) -> StringBuilder {
+        // Header: {"alg":"HS256","typ":"JWT"} -> eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+        let hdr_b64: []u8 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        var pay_b64: StringBuilder = Base64Url.encode(payload_json);
+
+        var signing_input: StringBuilder = StringBuilder.create_with_cap((hdr_b64.len as i64) + 1 + pay_b64.len + 64);
+        signing_input.append(hdr_b64);
+        signing_input.append_byte('.');
+        signing_input.append(pay_b64.as_slice());
+        pay_b64.destroy();
+
+        var mac: StringBuilder = Crypto.hmac_sha256(secret, signing_input.as_slice());
+        var sig_b64: StringBuilder = Base64Url.encode(mac.as_slice());
+        mac.destroy();
+
+        signing_input.append_byte('.');
+        signing_input.append(sig_b64.as_slice());
+        sig_b64.destroy();
+        return signing_input;
+    }
+
+    // 验签 HS256 JWT（常时间比较签名），成功返回解码后的 payload JSON
+    static fn verify_hs256(token: []u8, secret: []u8) -> (StringBuilder, Error) {
+        let tp: i64 = token.ptr as i64;
+        let tl: i64 = token.len as i64;
+        var empty: StringBuilder = StringBuilder.create_with_cap(1);
+
+        // 找到两个 '.' 分隔符
+        var dot1: i64 = -1;
+        var dot2: i64 = -1;
+        var i: i64 = 0;
+        while i < tl {
+            if load_u8(tp + i) == '.' {
+                if dot1 < 0 { dot1 = i; }
+                else if dot2 < 0 { dot2 = i; }
+                else { return (empty, Error.new(ERR_INVALID, "jwt: too many segments")); }
+            }
+            i += 1;
+        }
+        if dot1 <= 0 || dot2 <= dot1 + 1 || dot2 + 1 >= tl {
+            return (empty, Error.new(ERR_INVALID, "jwt: malformed token"));
+        }
+
+        let signing_input: []u8 = make_slice(tp, dot2);
+        let payload_b64: []u8 = make_slice(tp + dot1 + 1, dot2 - dot1 - 1);
+        let given_sig: []u8 = make_slice(tp + dot2 + 1, tl - dot2 - 1);
+
+        var mac: StringBuilder = Crypto.hmac_sha256(secret, signing_input);
+        var expected_sig: StringBuilder = Base64Url.encode(mac.as_slice());
+        mac.destroy();
+
+        let valid: bool = Crypto.constant_time_eq(given_sig, expected_sig.as_slice());
+        expected_sig.destroy();
+        if !valid {
+            return (empty, Error.new(ERR_INVALID, "jwt: invalid signature"));
+        }
+        empty.destroy();
+        return Base64Url.decode(payload_b64);
+    }
+}

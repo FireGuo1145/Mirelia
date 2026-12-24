@@ -1,0 +1,219 @@
+// std/bytes.mirs
+// 对标 Go bytes：内存读写缓冲器 BytesBuffer 与字节切片算法工具 Bytes（零 libc）
+
+import { load_u8, store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, memcmp, PAGE_SIZE } from "std/mem";
+import { StringBuilder, make_slice } from "std/str";
+import { Error, ERR_EOF } from "std/err";
+
+export class Bytes {
+    static fn equal(a: []u8, b: []u8) -> bool {
+        let al: i64 = a.len as i64;
+        let bl: i64 = b.len as i64;
+        if al != bl { return false; }
+        if al == 0 { return true; }
+        return memcmp(a.ptr as i64, b.ptr as i64, al) == 0;
+    }
+
+    // 字典序比较：a < b 返回 -1，a == b 返回 0，a > b 返回 1
+    static fn compare(a: []u8, b: []u8) -> i64 {
+        let ap: i64 = a.ptr as i64;
+        let bp: i64 = b.ptr as i64;
+        let al: i64 = a.len as i64;
+        let bl: i64 = b.len as i64;
+        var n: i64 = al;
+        if bl < n { n = bl; }
+        var i: i64 = 0;
+        while i < n {
+            let ca: i64 = load_u8(ap + i);
+            let cb: i64 = load_u8(bp + i);
+            if ca < cb { return -1; }
+            if ca > cb { return 1; }
+            i += 1;
+        }
+        if al < bl { return -1; }
+        if al > bl { return 1; }
+        return 0;
+    }
+
+    static fn index_byte(b: []u8, c: i64) -> i64 {
+        let p: i64 = b.ptr as i64;
+        let n: i64 = b.len as i64;
+        let target: i64 = c & 255;
+        var i: i64 = 0;
+        while i < n {
+            if load_u8(p + i) == target { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    static fn last_index_byte(b: []u8, c: i64) -> i64 {
+        let p: i64 = b.ptr as i64;
+        let target: i64 = c & 255;
+        var i: i64 = (b.len as i64) - 1;
+        while i >= 0 {
+            if load_u8(p + i) == target { return i; }
+            i -= 1;
+        }
+        return -1;
+    }
+
+    static fn has_prefix(b: []u8, prefix: []u8) -> bool {
+        let bl: i64 = b.len as i64;
+        let pl: i64 = prefix.len as i64;
+        if pl > bl { return false; }
+        if pl == 0 { return true; }
+        return memcmp(b.ptr as i64, prefix.ptr as i64, pl) == 0;
+    }
+
+    static fn has_suffix(b: []u8, suffix: []u8) -> bool {
+        let bl: i64 = b.len as i64;
+        let sl: i64 = suffix.len as i64;
+        if sl > bl { return false; }
+        if sl == 0 { return true; }
+        return memcmp((b.ptr as i64) + bl - sl, suffix.ptr as i64, sl) == 0;
+    }
+}
+
+// 对标 Go bytes.Buffer：带读写游标的可变内存字节缓冲区
+export class BytesBuffer {
+    buf: i64,
+    cap: i64,
+    rpos: i64,
+    wpos: i64,
+
+    static fn create() -> BytesBuffer {
+        return BytesBuffer.create_with_cap(PAGE_SIZE);
+    }
+
+    static fn create_with_cap(cap_in: i64) -> BytesBuffer {
+        var c: i64 = cap_in;
+        if c < PAGE_SIZE { c = PAGE_SIZE; }
+        let alloc_sz: i64 = ((c + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let p: i64 = alloc_pages(alloc_sz);
+        return BytesBuffer { buf: p, cap: alloc_sz, rpos: 0, wpos: 0 };
+    }
+
+    static fn from_slice(data: []u8) -> BytesBuffer {
+        var bb: BytesBuffer = BytesBuffer.create_with_cap((data.len as i64) + 64);
+        bb.write(data);
+        return bb;
+    }
+
+    fn remaining(self) -> i64 {
+        return self.wpos - self.rpos;
+    }
+
+    fn ensure(self, extra: i64) -> void {
+        if self.wpos + extra <= self.cap { return; }
+        // 若头部有大量已读空间，先紧缩
+        let unread: i64 = self.wpos - self.rpos;
+        if self.rpos > 0 && unread + extra <= self.cap {
+            if unread > 0 { memcpy(self.buf, self.buf + self.rpos, unread); }
+            self.rpos = 0;
+            self.wpos = unread;
+            return;
+        }
+        var nc: i64 = self.cap * 2;
+        while nc < unread + extra { nc = nc * 2; }
+        let alloc_sz: i64 = ((nc + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let np: i64 = alloc_pages(alloc_sz);
+        if unread > 0 { memcpy(np, self.buf + self.rpos, unread); }
+        free_pages(self.buf, self.cap);
+        self.buf = np;
+        self.cap = alloc_sz;
+        self.rpos = 0;
+        self.wpos = unread;
+    }
+
+    fn write_byte(self, b: i64) -> void {
+        self.ensure(1);
+        store_u8(self.buf + self.wpos, b & 255);
+        self.wpos += 1;
+    }
+
+    fn write(self, data: []u8) -> i64 {
+        let dl: i64 = data.len as i64;
+        if dl <= 0 { return 0; }
+        self.ensure(dl);
+        memcpy(self.buf + self.wpos, data.ptr as i64, dl);
+        self.wpos += dl;
+        return dl;
+    }
+
+    fn peek_byte(self) -> (i64, Error) {
+        if self.rpos >= self.wpos {
+            return (-1, Error.new(ERR_EOF, "EOF"));
+        }
+        return (load_u8(self.buf + self.rpos), Error.ok());
+    }
+
+    fn read_byte(self) -> (i64, Error) {
+        if self.rpos >= self.wpos {
+            return (-1, Error.new(ERR_EOF, "EOF"));
+        }
+        let b: i64 = load_u8(self.buf + self.rpos);
+        self.rpos += 1;
+        return (b, Error.ok());
+    }
+
+    fn unread_byte(self) -> bool {
+        if self.rpos <= 0 { return false; }
+        self.rpos -= 1;
+        return true;
+    }
+
+    fn read_n(self, n: i64) -> []u8 {
+        var take: i64 = n;
+        let avail: i64 = self.wpos - self.rpos;
+        if take > avail { take = avail; }
+        if take <= 0 { return ""; }
+        let s: []u8 = make_slice(self.buf + self.rpos, take);
+        self.rpos += take;
+        return s;
+    }
+
+    fn read_line(self) -> (StringBuilder, Error) {
+        var sb: StringBuilder = StringBuilder.create_with_cap(64);
+        if self.rpos >= self.wpos {
+            return (sb, Error.new(ERR_EOF, "EOF"));
+        }
+        var scan: i64 = self.rpos;
+        while scan < self.wpos && load_u8(self.buf + scan) != '\n' {
+            scan += 1;
+        }
+        var line_end: i64 = scan;
+        if line_end > self.rpos && load_u8(self.buf + line_end - 1) == '\r' {
+            line_end -= 1;
+        }
+        if line_end > self.rpos {
+            sb.append_raw(self.buf + self.rpos, line_end - self.rpos);
+        }
+        if scan < self.wpos {
+            self.rpos = scan + 1;
+        } else {
+            self.rpos = self.wpos;
+        }
+        return (sb, Error.ok());
+    }
+
+    fn as_slice(self) -> []u8 {
+        return make_slice(self.buf + self.rpos, self.wpos - self.rpos);
+    }
+
+    fn reset(self) -> void {
+        self.rpos = 0;
+        self.wpos = 0;
+    }
+
+    fn destroy(self) -> void {
+        if self.buf != 0 && self.cap > 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.cap = 0;
+            self.rpos = 0;
+            self.wpos = 0;
+        }
+    }
+}
