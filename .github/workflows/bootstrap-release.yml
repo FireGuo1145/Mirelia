@@ -77,7 +77,7 @@ jobs:
           if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
             echo "=== Stage 1: previous (${{ steps.prev.outputs.tag }}) -> stage1 ==="
             ./build/mireliac_prev compiler_mirs/mireliac.mirs \
-              --target aarch64-macos -o build/stage1.o --build build/mireliac_stage1
+              --target aarch64-macos -o build/stage1.s --build build/mireliac_stage1
 
             echo "=== Stage 2: stage1 -> stage2 (self-host) ==="
             ./build/mireliac_stage1 compiler_mirs/mireliac.mirs \
