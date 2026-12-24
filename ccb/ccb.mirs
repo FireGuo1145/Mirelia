@@ -12,6 +12,7 @@ import { StringBuilder, raw_eq, cstr_len } from "std/str";
 import { load_u8 } from "std/cpu";
 import { Error } from "std/err";
 import { Time } from "std/time";
+import { EventLoop } from "std/async";
 import * as mf from "./manifest.mirs";
 
 // =============================================================================
@@ -1016,6 +1017,32 @@ fn cmd_target(args: Args) -> i64 {
     return rc;
 }
 
+fn cmd_easter_egg() -> i64 {
+    let out: File = File.stdout();
+    var frame: i64 = 0;
+    while true {
+        var sb: StringBuilder = StringBuilder.create();
+        sb.append_byte(13); // '\r'
+        if use_color() { sb.append_byte(27); sb.append("[1;33m"); }
+        if (frame & 1) == 0 {
+            sb.append("¥   <--");
+        } else {
+            sb.append("¥<--   ");
+        }
+        if use_color() {
+            sb.append_byte(27);
+            sb.append("[0m");
+            sb.append_byte(27);
+            sb.append("[K");
+        }
+        out.write_raw(sb.buf, sb.len);
+        sb.destroy();
+        let (_, _): (i64, Error) = await EventLoop.sleep_ms(500);
+        frame = frame + 1;
+    }
+    return 0;
+}
+
 fn print_help(out: File) -> void {
     out.writeln("CCB — Cross-platform Code Builder for Mirelia v0.1.0");
     out.writeln("");
@@ -1072,6 +1099,7 @@ fn main() -> i64 {
     if args.eq(1, "test") { return cmd_test(args); }
     if args.eq(1, "clean") { return cmd_clean(); }
     if args.eq(1, "target") { return cmd_target(args); }
+    if args.eq(1, "ccb") { return cmd_easter_egg(); }
 
     err.write("[ccb] Unknown command: ");
     err.write_raw(args.get_cstr(1), args.get_len(1));
