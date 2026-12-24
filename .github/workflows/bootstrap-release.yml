@@ -1,0 +1,249 @@
+name: Self-Hosting Bootstrap & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Serialize runs so each commit's release is published before the next commit
+# downloads it as the "previous version" bootstrap compiler.
+concurrency:
+  group: mirelia-bootstrap-release
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Bootstrap (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-macos
+            os: macos-latest
+          - target: x86_64-linux
+            os: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify host toolchain
+        run: |
+          mkdir -p build dist
+          clang --version
+          if [ "${{ matrix.target }}" = "x86_64-linux" ]; then
+            ld --version | head -n 1
+          fi
+
+      - name: Download previous release compiler
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            CURRENT_TAG="${{ github.ref_name }}"
+          else
+            CURRENT_TAG="${GITHUB_SHA::7}"
+          fi
+          ASSET_NAME="mireliac-${{ matrix.target }}"
+
+          PREV_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name != \"${CURRENT_TAG}\" and any(.assets[]; .name == \"${ASSET_NAME}\"))] | .[0].tag_name // empty")
+
+          if [ -z "${PREV_TAG}" ]; then
+            echo "::error::No previous release found containing '${ASSET_NAME}'. Publish an initial seed release first."
+            exit 1
+          fi
+
+          echo "Using previous compiler from release: ${PREV_TAG}"
+          gh release download "${PREV_TAG}" \
+            --repo "${{ github.repository }}" \
+            --pattern "${ASSET_NAME}" \
+            --output build/mireliac_prev
+          chmod +x build/mireliac_prev
+          ./build/mireliac_prev target list
+          echo "tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "${PREV_TAG}" > "dist/prev_tag-${{ matrix.target }}.txt"
+
+      - name: Stage 1 (Previous -> New) & Stage 2 (New -> New) Bootstrap
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
+            echo "=== Stage 1: previous (${{ steps.prev.outputs.tag }}) -> stage1 ==="
+            ./build/mireliac_prev compiler_mirs/mireliac.mirs \
+              --target aarch64-macos -o build/stage1.o --build build/mireliac_stage1
+
+            echo "=== Stage 2: stage1 -> stage2 (self-host) ==="
+            ./build/mireliac_stage1 compiler_mirs/mireliac.mirs \
+              --target aarch64-macos -o build/stage2.o --build build/mireliac_stage2
+
+            echo "=== Stage 3: fixed-point verification (stage2 == stage3) ==="
+            ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
+              --target aarch64-macos -o build/stage3.o
+            diff -q build/stage2.o build/stage3.o
+            echo "Fixed-point Mach-O .o check passed!"
+          else
+            echo "=== Stage 1: previous (${{ steps.prev.outputs.tag }}) -> stage1 ==="
+            ./build/mireliac_prev compiler_mirs/mireliac.mirs \
+              --target x86_64-linux --backend llvm -o build/stage1.ll
+            clang -O2 -fno-builtin -Wno-override-module -c build/stage1.ll -o build/stage1.o
+            ld -static -e _start build/stage1.o -o build/mireliac_stage1
+            chmod +x build/mireliac_stage1
+
+            echo "=== Stage 2: stage1 -> stage2 (self-host) ==="
+            ./build/mireliac_stage1 compiler_mirs/mireliac.mirs \
+              --target x86_64-linux --backend llvm -o build/stage2.ll
+            clang -O2 -fno-builtin -Wno-override-module -c build/stage2.ll -o build/stage2.o
+            ld -static -e _start build/stage2.o -o build/mireliac_stage2
+            chmod +x build/mireliac_stage2
+
+            echo "=== Stage 3: fixed-point verification (stage2 == stage3) ==="
+            ./build/mireliac_stage2 compiler_mirs/mireliac.mirs \
+              --target x86_64-linux --backend llvm -o build/stage3.ll
+            diff -q build/stage2.ll build/stage3.ll
+            echo "Fixed-point LLVM IR check passed!"
+          fi
+
+      - name: Verify zero-libc and run smoke tests
+        run: |
+          UNDEF=$(nm -u build/mireliac_stage2 || true)
+          if [ -n "${UNDEF}" ]; then
+            echo "::error::Expected zero undefined symbols (zero libc), found:"
+            echo "${UNDEF}"
+            exit 1
+          fi
+          echo "Zero-libc check passed (nm -u is empty)."
+
+          ./build/mireliac_stage2 target list
+
+          if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
+            ./build/mireliac_stage2 examples/full_verify.mirs \
+              --target aarch64-macos -o build/full_verify.o --build build/full_verify
+            ./build/full_verify
+
+            ./build/mireliac_stage2 examples/closures_generics_demo.mirs \
+              --target aarch64-macos -o build/closures_demo.o --build build/closures_demo
+            ./build/closures_demo
+          else
+            ./build/mireliac_stage2 examples/full_verify.mirs \
+              --target x86_64-linux --backend llvm -o build/full_verify.ll
+            clang -O2 -fno-builtin -Wno-override-module -c build/full_verify.ll -o build/full_verify.o
+            ld -static -e _start build/full_verify.o -o build/full_verify
+            ./build/full_verify
+
+            ./build/mireliac_stage2 examples/closures_generics_demo.mirs \
+              --target x86_64-linux --backend llvm -o build/closures_demo.ll
+            clang -O2 -fno-builtin -Wno-override-module -c build/closures_demo.ll -o build/closures_demo.o
+            ld -static -e _start build/closures_demo.o -o build/closures_demo
+            ./build/closures_demo
+          fi
+
+      - name: Package release artifacts
+        run: |
+          TARGET="${{ matrix.target }}"
+          cp build/mireliac_stage2 "dist/mireliac-${TARGET}"
+          chmod +x "dist/mireliac-${TARGET}"
+
+          STAGE_DIR="build/pkg-${TARGET}"
+          mkdir -p "${STAGE_DIR}"
+          cp build/mireliac_stage2 "${STAGE_DIR}/mireliac"
+          cp -R std targets "${STAGE_DIR}/"
+          tar -czf "dist/mireliac-${TARGET}.tar.gz" -C "${STAGE_DIR}" .
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "mireliac-${TARGET}" "mireliac-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+            else
+              shasum -a 256 "mireliac-${TARGET}" "mireliac-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+            fi
+          )
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mireliac-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [bootstrap]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Release / Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release-assets
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          PREV_MACOS=$(cat prev_tag-aarch64-macos.txt 2>/dev/null || echo "unknown")
+          PREV_LINUX=$(cat prev_tag-x86_64-linux.txt 2>/dev/null || echo "unknown")
+          rm -f SHA256SUMS-*.txt prev_tag-*.txt
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+            RELEASE_TITLE="Mirelia ${RELEASE_TAG}"
+            PRERELEASE_FLAG=""
+            KIND="Release"
+          else
+            RELEASE_TAG="${SHORT_SHA}"
+            RELEASE_TITLE="Mirelia ${SHORT_SHA}"
+            PRERELEASE_FLAG="--prerelease"
+            KIND="Pre-release"
+          fi
+
+          cat > /tmp/release-notes.md <<EOF
+          ## ${RELEASE_TITLE} (${KIND})
+
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Bootstrap chain**:
+            - \`aarch64-macos\`: \`${PREV_MACOS}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
+            - \`x86_64-linux\`: \`${PREV_LINUX}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
+
+          ### Assets
+          - \`mireliac-aarch64-macos\` / \`mireliac-aarch64-macos.tar.gz\`
+          - \`mireliac-x86_64-linux\` / \`mireliac-x86_64-linux.tar.gz\`
+          - \`SHA256SUMS.txt\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              --repo "${{ github.repository }}" \
+              --clobber \
+              mireliac-aarch64-macos \
+              mireliac-aarch64-macos.tar.gz \
+              mireliac-x86_64-linux \
+              mireliac-x86_64-linux.tar.gz \
+              SHA256SUMS.txt
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${{ github.repository }}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file /tmp/release-notes.md
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${{ github.repository }}" \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file /tmp/release-notes.md \
+              ${PRERELEASE_FLAG} \
+              mireliac-aarch64-macos \
+              mireliac-aarch64-macos.tar.gz \
+              mireliac-x86_64-linux \
+              mireliac-x86_64-linux.tar.gz \
+              SHA256SUMS.txt
+          fi
