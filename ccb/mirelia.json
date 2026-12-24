@@ -1,0 +1,8 @@
+{
+  "name": "ccb",
+  "version": "0.1.0",
+  "entry": "ccb.mirs",
+  "root": ".",
+  "opt": "O2",
+  "dependencies": {}
+}

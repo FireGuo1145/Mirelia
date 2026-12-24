@@ -105,9 +105,11 @@ fn resolve_mireliac(exe_argv0: i64, override_cstr: i64) -> i64 {
         let p_hm: i64 = try_exe_path(home_e, cstr_len(home_e), "/.mirelia/bin/", "mireliac");
         if p_hm != 0 { return p_hm; }
     }
-    // 3. Local ./build/mireliac or ./mireliac
+    // 3. Local ./build/mireliac, ../build/mireliac, or ./mireliac
     let p2: i64 = try_exe_path("build".ptr as i64, 5, "/", "mireliac");
     if p2 != 0 { return p2; }
+    let p2b: i64 = try_exe_path("../build".ptr as i64, 8, "/", "mireliac");
+    if p2b != 0 { return p2b; }
     let p3: i64 = try_exe_path(".".ptr as i64, 1, "/", "mireliac");
     if p3 != 0 { return p3; }
     // 3. System PATH locations

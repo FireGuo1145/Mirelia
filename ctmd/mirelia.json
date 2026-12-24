@@ -1,0 +1,11 @@
+{
+  "name": "ctmd",
+  "version": "0.1.0",
+  "entry": "ctmd.mirs",
+  "root": ".",
+  "opt": "O2",
+  "dependencies": {},
+  "replace": {
+    "ccb": "../ccb"
+  }
+}
