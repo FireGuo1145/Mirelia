@@ -84,3 +84,46 @@ export fn bitrev64(x: i64) -> i64 {
     }
     return res;
 }
+
+// 间接函数指针调用原语 (用于一等函数类型与闭包分发)
+export fn call_i64_1(fn_addr: i64, a0: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "mov x9, x10"
+        "blr x9"
+        : out("x0") ret
+        : in("x10") fn_addr,
+          in("x0") a0
+        : clobber("x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_2(fn_addr: i64, a0: i64, a1: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "mov x9, x10"
+        "blr x9"
+        : out("x0") ret
+        : in("x10") fn_addr,
+          in("x0") a0,
+          in("x1") a1
+        : clobber("x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_3(fn_addr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "mov x9, x10"
+        "blr x9"
+        : out("x0") ret
+        : in("x10") fn_addr,
+          in("x0") a0,
+          in("x1") a1,
+          in("x2") a2
+        : clobber("x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc")
+    }
+    return ret;
+}

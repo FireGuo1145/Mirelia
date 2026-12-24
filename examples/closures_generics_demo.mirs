@@ -1,0 +1,93 @@
+// examples/closures_generics_demo.mirs
+// TypeScript 风格泛型类型参数 (<T, U>) 与箭头闭包 (=>) 综合演示与测试
+// 零 libc、零内置函数，macOS ARM64 & Linux x86_64 全后端通用
+
+import * as rt from "std/rt";
+import { Str } from "std/str";
+import { Test } from "std/test";
+
+// =============================================================================
+// 1. TypeScript 风格泛型函数、泛型类、多类型参数泛型结构体
+// =============================================================================
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+class Box<T> {
+    value: T,
+
+    static fn create(v: T) -> Box<T> {
+        return Box<T> { value: v };
+    }
+
+    fn get(self) -> T {
+        return self.value;
+    }
+
+    fn set(self, v: T) -> void {
+        self.value = v;
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+// =============================================================================
+// 2. 高阶函数：接收一等函数/闭包参数 fn(i64) -> i64
+// =============================================================================
+
+fn apply1(x: i64, f: fn(i64) -> i64) -> i64 {
+    return f(x);
+}
+
+fn apply2(a: i64, b: i64, f: fn(i64, i64) -> i64) -> i64 {
+    return f(a, b);
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. 泛型函数 identity<T>
+    let n: i64 = identity<i64>(42);
+    let s: []u8 = identity<[]u8>("Mirelia");
+    Test.assert(n == 42 && Str.eq(s, "Mirelia"), "1. generic fn identity<i64> & identity<[]u8>");
+
+    // 2. 泛型类 Box<T>
+    var bi: Box<i64> = Box<i64>.create(10);
+    bi.set(99);
+    var bs: Box<[]u8> = Box<[]u8>.create("hello");
+    Test.assert(bi.get() == 99 && Str.eq(bs.get(), "hello"), "2. generic class Box<i64> & Box<[]u8>");
+
+    // 3. 多参数泛型结构体 Pair<A, B>
+    let p: Pair<i64, []u8> = Pair<i64, []u8> { first: 2026, second: "Yumeri" };
+    Test.assert(p.first == 2026 && Str.eq(p.second, "Yumeri"), "3. generic struct Pair<i64, []u8>");
+
+    // 4. 简洁单行箭头闭包 & 块体箭头闭包
+    let dbl: fn(i64) -> i64 = (x: i64) => x * 2;
+    let sum2: fn(i64, i64) -> i64 = (a: i64, b: i64) => {
+        let tmp: i64 = a + b;
+        return tmp * 10;
+    };
+    Test.eq(dbl(21), 42, "4a. concise arrow closure (x: i64) => x * 2");
+    Test.eq(sum2(3, 4), 70, "4b. block arrow closure (a, b) => { ... }");
+
+    // 5. 捕获外层变量的闭包（1 个 & 2 个捕获变量）
+    let factor: i64 = 10;
+    let scale: fn(i64) -> i64 = (x: i64) => x * factor;
+    Test.eq(scale(6), 60, "5a. closure capturing 1 outer local (factor=10)");
+
+    let k: i64 = 3;
+    let bias: i64 = 5;
+    let linear: fn(i64) -> i64 = (x: i64) => x * k + bias;
+    Test.eq(linear(7), 26, "5b. closure capturing 2 outer locals (k=3, bias=5)");
+
+    // 6. 将闭包直接作为参数传递给高阶函数
+    let r1: i64 = apply1(5, (v: i64) => v + 1);
+    let r2: i64 = apply1(5, (v: i64) => v * factor + bias);
+    let r3: i64 = apply2(8, 9, (a: i64, b: i64) => a * b);
+    Test.assert(r1 == 6 && r2 == 55 && r3 == 72, "6. passing non-capturing & capturing closures to higher-order fns");
+
+    return Test.summary();
+}

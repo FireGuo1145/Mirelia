@@ -16,6 +16,7 @@ import * as tk from "./token.mirs";
 import * as asm_arm64 from "./asm_arm64.mirs";
 import * as lsp from "./lsp.mirs";
 import * as pkg from "./pkg.mirs";
+import * as sugar from "./sugar.mirs";
 
 // =============================================================================
 // 1. 全局表与辅助函数（基于 mmap 按需分页，零隐式堆分配）
@@ -1119,7 +1120,8 @@ fn load_module(path_cstr: i64) -> i64 {
         rt.exit(1);
     }
 
-    let toks: Vec = tk.lex_source(rr.buf, rr.len);
+    let lowered: StringBuilder = sugar.lower_source(rr.buf, rr.len);
+    let toks: Vec = tk.lex_source(lowered.buf, lowered.len);
     let mod_id: i64 = g_mod_count;
     g_mod_count = g_mod_count + 1;
 

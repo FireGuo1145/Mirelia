@@ -117,8 +117,11 @@ fn main() -> i64 {
     // 路径前缀作用域中间件
     app.use_prefix("/admin", admin_auth_mw as i64);
 
-    // 基础路由与通配符路由
+    // 基础路由、通配符路由与 Express 风格内联箭头闭包路由
     app.get("/", handle_home as i64);
+    app.get("/ping", (mut req: Req, mut res: Res) => {
+        res.json("{\"pong\":true,\"framework\":\"Yumeri\"}");
+    });
     app.get("/redirect", handle_redirect as i64);
     app.get("/files/*", handle_wildcard as i64);
     app.get("/admin/dashboard", handle_admin_dash as i64);

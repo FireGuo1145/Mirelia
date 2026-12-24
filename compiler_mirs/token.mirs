@@ -91,6 +91,7 @@ export const TK_PERCENTEQ: i64 = 86;
 export const TK_AMPEQ: i64 = 87;
 export const TK_PIPEEQ: i64 = 88;
 export const TK_CARETEQ: i64 = 89;
+export const TK_FATARROW: i64 = 90;
 
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -331,6 +332,9 @@ export fn lex_source(src: i64, slen: i64) -> Vec {
         }
         if c == '=' && next_c == '=' {
             toks.push(TK_EQEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
+        }
+        if c == '=' && next_c == '>' {
+            toks.push(TK_FATARROW); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;
         }
         if c == '!' && next_c == '=' {
             toks.push(TK_NEQ); toks.push(src + i); toks.push(2); toks.push(0); toks.push(line); i = i + 2; continue;

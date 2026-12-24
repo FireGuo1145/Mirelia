@@ -1,0 +1,896 @@
+// compiler_mirs/sugar.mirs
+// Mirelia 源码级语法降糖器 (Source-to-Source Lowering Pass)
+// 在词法分析前运行，使 ARM64 / LLVM / x86_64 三后端零重复获得：
+//   1. TypeScript 风格泛型类型参数：fn f<T, U>(...)、struct/class Box<T> { ... }（编译期单态化）
+//   2. TypeScript 风格箭头闭包：(x: i64) => x * 2、(x: i64) => { ... }、外层变量捕获、
+//      一等函数类型 fn(i64) -> i64，以及 Yumeri 路由直传 (mut req: Req, mut res: Res) => { ... }
+
+import { load_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+
+const MAX_GEN: i64 = 64;
+const MAX_MONO: i64 = 128;
+
+var g_s_inited: i64 = 0;
+
+// Generic template table
+var g_gt_kind: i64 = 0;   // 1=fn, 2=struct, 3=class
+var g_gt_exp: i64 = 0;    // 0 or 1
+var g_gt_np: i64 = 0;
+var g_gt_nl: i64 = 0;
+var g_gt_tp_p: i64 = 0;   // raw "T, U" slice
+var g_gt_tp_l: i64 = 0;
+var g_gt_body_p: i64 = 0; // raw "(...) -> ... { ... }" or "{ ... }"
+var g_gt_body_l: i64 = 0;
+var g_gt_n: i64 = 0;
+
+// Monomorphized instantiation deduplication table (mangled names)
+var g_mo_p: i64 = 0;
+var g_mo_l: i64 = 0;
+var g_mo_n: i64 = 0;
+
+// Per-function closure variable names & outer local names
+var g_cv_p: i64 = 0;
+var g_cv_l: i64 = 0;
+var g_cv_n: i64 = 0;
+
+var g_ol_p: i64 = 0;
+var g_ol_l: i64 = 0;
+var g_ol_n: i64 = 0;
+
+var g_lam_seq: i64 = 0;
+
+fn s_get(b: i64, i: i64) -> i64 { return load_u64(b + i * 8); }
+fn s_set(b: i64, i: i64, v: i64) -> void { store_u64(b + i * 8, v); }
+
+fn s_alloc(n: i64) -> i64 {
+    let bytes: i64 = ((n * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(bytes);
+    memset(p, 0, bytes);
+    return p;
+}
+
+fn s_init() -> void {
+    if g_s_inited == 1 { return; }
+    g_s_inited = 1;
+    g_gt_kind = s_alloc(MAX_GEN);
+    g_gt_exp = s_alloc(MAX_GEN);
+    g_gt_np = s_alloc(MAX_GEN);
+    g_gt_nl = s_alloc(MAX_GEN);
+    g_gt_tp_p = s_alloc(MAX_GEN);
+    g_gt_tp_l = s_alloc(MAX_GEN);
+    g_gt_body_p = s_alloc(MAX_GEN);
+    g_gt_body_l = s_alloc(MAX_GEN);
+
+    g_mo_p = s_alloc(MAX_MONO);
+    g_mo_l = s_alloc(MAX_MONO);
+
+    g_cv_p = s_alloc(128);
+    g_cv_l = s_alloc(128);
+    g_ol_p = s_alloc(128);
+    g_ol_l = s_alloc(128);
+}
+
+fn is_ws(c: i64) -> bool { return c == 32 || c == 9 || c == 10 || c == 13; }
+fn is_id_start(c: i64) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+fn is_id_char(c: i64) -> bool { return is_id_start(c) || (c >= '0' && c <= '9'); }
+
+fn skip_ws_cmt(src: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if is_ws(c) { i += 1; continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != 10 { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len {
+                if load_u8(src + i) == '*' && load_u8(src + i + 1) == '/' { i += 2; break; }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+// 跳过配对括号 open_c/close_c，返回闭合括号之后的偏移
+fn skip_balanced(src: i64, len: i64, pos: i64, open_c: i64, close_c: i64) -> i64 {
+    if pos >= len || load_u8(src + pos) != open_c { return pos; }
+    var i: i64 = pos + 1;
+    var depth: i64 = 1;
+    while i < len && depth > 0 {
+        let c: i64 = load_u8(src + i);
+        if c == '"' {
+            i += 1;
+            while i < len {
+                let cs: i64 = load_u8(src + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            while i < len {
+                let ch: i64 = load_u8(src + i);
+                if ch == '\\' { i += 2; continue; }
+                if ch == '\'' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != 10 { i += 1; }
+            continue;
+        }
+        if c == open_c { depth += 1; }
+        else if c == close_c { depth -= 1; }
+        i += 1;
+    }
+    return i;
+}
+
+// 将类型名编码为合法标识符后缀（如 "[]u8" -> "slice_u8", "i64" -> "i64"）
+fn append_mangled_type(mut sb: StringBuilder, tp: i64, tl: i64) -> void {
+    var s: i64 = 0;
+    var e: i64 = tl;
+    while s < e && is_ws(load_u8(tp + s)) { s += 1; }
+    while e > s && is_ws(load_u8(tp + e - 1)) { e -= 1; }
+    if e - s >= 2 && load_u8(tp + s) == '[' && load_u8(tp + s + 1) == ']' {
+        sb.append("slice_");
+        s += 2;
+    }
+    var i: i64 = s;
+    while i < e {
+        let c: i64 = load_u8(tp + i);
+        if is_id_char(c) { sb.append_byte(c); }
+        else if c == '<' || c == ',' { sb.append("__"); }
+        i += 1;
+    }
+}
+
+fn find_generic_tpl(np: i64, nl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_gt_n {
+        if raw_eq(s_get(g_gt_np, i), s_get(g_gt_nl, i), np, nl) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn is_mono_done(mp: i64, ml: i64) -> bool {
+    var i: i64 = 0;
+    while i < g_mo_n {
+        if raw_eq(s_get(g_mo_p, i), s_get(g_mo_l, i), mp, ml) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// 切分逗号分隔的类型参数列表（最多 4 个）
+struct TypeList {
+    p0: i64, l0: i64,
+    p1: i64, l1: i64,
+    p2: i64, l2: i64,
+    p3: i64, l3: i64,
+    count: i64,
+}
+
+fn split_type_list(ptr: i64, len: i64) -> TypeList {
+    var tl: TypeList = TypeList { p0: 0, l0: 0, p1: 0, l1: 0, p2: 0, l2: 0, p3: 0, l3: 0, count: 0 };
+    var i: i64 = 0;
+    while i < len && tl.count < 4 {
+        while i < len && is_ws(load_u8(ptr + i)) { i += 1; }
+        let s: i64 = i;
+        var depth: i64 = 0;
+        while i < len {
+            let c: i64 = load_u8(ptr + i);
+            if c == '<' || c == '(' || c == '[' { depth += 1; }
+            else if c == '>' || c == ')' || c == ']' { if depth > 0 { depth -= 1; } }
+            else if c == ',' && depth == 0 { break; }
+            i += 1;
+        }
+        var e: i64 = i;
+        while e > s && is_ws(load_u8(ptr + e - 1)) { e -= 1; }
+        if e > s {
+            if tl.count == 0 { tl.p0 = ptr + s; tl.l0 = e - s; }
+            else if tl.count == 1 { tl.p1 = ptr + s; tl.l1 = e - s; }
+            else if tl.count == 2 { tl.p2 = ptr + s; tl.l2 = e - s; }
+            else { tl.p3 = ptr + s; tl.l3 = e - s; }
+            tl.count += 1;
+        }
+        if i < len && load_u8(ptr + i) == ',' { i += 1; }
+    }
+    return tl;
+}
+
+fn build_mangled_name(np: i64, nl: i64, args: TypeList) -> StringBuilder {
+    var sb: StringBuilder = StringBuilder.create();
+    sb.append_raw(np, nl);
+    if args.count >= 1 { sb.append("__"); append_mangled_type(sb, args.p0, args.l0); }
+    if args.count >= 2 { sb.append("__"); append_mangled_type(sb, args.p1, args.l1); }
+    if args.count >= 3 { sb.append("__"); append_mangled_type(sb, args.p2, args.l2); }
+    if args.count >= 4 { sb.append("__"); append_mangled_type(sb, args.p3, args.l3); }
+    return sb;
+}
+
+// 实例化一个泛型模板并追加到 mono_out 中
+fn instantiate_generic(gi: i64, args_p: i64, args_l: i64, mut mono_out: StringBuilder) -> StringBuilder {
+    let np: i64 = s_get(g_gt_np, gi);
+    let nl: i64 = s_get(g_gt_nl, gi);
+    let tparams: TypeList = split_type_list(s_get(g_gt_tp_p, gi), s_get(g_gt_tp_l, gi));
+    let targs: TypeList = split_type_list(args_p, args_l);
+    var mangled: StringBuilder = build_mangled_name(np, nl, targs);
+
+    if is_mono_done(mangled.buf, mangled.len) {
+        return mangled;
+    }
+
+    // Emit concrete declaration header
+    mono_out.append("\n");
+    if s_get(g_gt_exp, gi) == 1 { mono_out.append("export "); }
+    let kind: i64 = s_get(g_gt_kind, gi);
+    if kind == 1 { mono_out.append("fn "); }
+    else if kind == 2 { mono_out.append("struct "); }
+    else { mono_out.append("class "); }
+    mono_out.append_raw(mangled.buf, mangled.len);
+    mono_out.append(" ");
+
+    // Substitute T -> ConcreteType and SelfName<T, ...> -> mangled inside template body
+    let bp: i64 = s_get(g_gt_body_p, gi);
+    let bl: i64 = s_get(g_gt_body_l, gi);
+    var i: i64 = 0;
+    while i < bl {
+        let c: i64 = load_u8(bp + i);
+        // Preserve strings & comments verbatim
+        if c == '"' {
+            let ss: i64 = i;
+            i += 1;
+            while i < bl {
+                let cs: i64 = load_u8(bp + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            mono_out.append_raw(bp + ss, i - ss);
+            continue;
+        }
+        if c == '/' && i + 1 < bl && load_u8(bp + i + 1) == '/' {
+            let cs2: i64 = i;
+            while i < bl && load_u8(bp + i) != 10 { i += 1; }
+            mono_out.append_raw(bp + cs2, i - cs2);
+            continue;
+        }
+        if is_id_start(c) {
+            let is_s: i64 = i;
+            while i < bl && is_id_char(load_u8(bp + i)) { i += 1; }
+            let id_l: i64 = i - is_s;
+            // Self-generic reference: Box<T> -> Box__i64
+            if raw_eq(bp + is_s, id_l, np, nl) && i < bl && load_u8(bp + i) == '<' {
+                let end_ang: i64 = skip_balanced(bp, bl, i, '<', '>');
+                mono_out.append_raw(mangled.buf, mangled.len);
+                i = end_ang;
+                continue;
+            }
+            // Substitute type parameter
+            if tparams.count >= 1 && raw_eq(bp + is_s, id_l, tparams.p0, tparams.l0) {
+                mono_out.append_raw(targs.p0, targs.l0);
+                continue;
+            }
+            if tparams.count >= 2 && raw_eq(bp + is_s, id_l, tparams.p1, tparams.l1) {
+                mono_out.append_raw(targs.p1, targs.l1);
+                continue;
+            }
+            if tparams.count >= 3 && raw_eq(bp + is_s, id_l, tparams.p2, tparams.l2) {
+                mono_out.append_raw(targs.p2, targs.l2);
+                continue;
+            }
+            if tparams.count >= 4 && raw_eq(bp + is_s, id_l, tparams.p3, tparams.l3) {
+                mono_out.append_raw(targs.p3, targs.l3);
+                continue;
+            }
+            mono_out.append_raw(bp + is_s, id_l);
+            continue;
+        }
+        mono_out.append_byte(c);
+        i += 1;
+    }
+    mono_out.append("\n");
+
+    // Store dedup entry using a fresh StringBuilder's buffer
+    if g_mo_n < MAX_MONO {
+        var keep: StringBuilder = StringBuilder.create();
+        keep.append_raw(mangled.buf, mangled.len);
+        s_set(g_mo_p, g_mo_n, keep.buf);
+        s_set(g_mo_l, g_mo_n, keep.len);
+        g_mo_n += 1;
+    }
+    return mangled;
+}
+
+fn lower_generics(src: i64, len: i64) -> StringBuilder {
+    g_gt_n = 0;
+    g_mo_n = 0;
+
+    // Pass 1: Collect generic fn / struct / class templates and strip them from body_sb
+    var body_sb: StringBuilder = StringBuilder.create();
+    var i: i64 = 0;
+    var brace_depth: i64 = 0;
+
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' {
+            let ss: i64 = i;
+            i += 1;
+            while i < len {
+                let cs: i64 = load_u8(src + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + ss, i - ss);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs2: i64 = i;
+            while i < len && load_u8(src + i) != 10 { i += 1; }
+            body_sb.append_raw(src + cs2, i - cs2);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs3: i64 = i;
+            i += 2;
+            while i + 1 < len {
+                if load_u8(src + i) == '*' && load_u8(src + i + 1) == '/' { i += 2; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + cs3, i - cs3);
+            continue;
+        }
+        if c == '{' { brace_depth += 1; body_sb.append_byte(c); i += 1; continue; }
+        if c == '}' { if brace_depth > 0 { brace_depth -= 1; } body_sb.append_byte(c); i += 1; continue; }
+
+        if brace_depth == 0 && is_id_start(c) {
+            let decl_start: i64 = i;
+            var cur: i64 = i;
+            var is_exp: i64 = 0;
+            // Check optional "export"
+            var w_end: i64 = cur;
+            while w_end < len && is_id_char(load_u8(src + w_end)) { w_end += 1; }
+            if raw_eq(src + cur, w_end - cur, "export".ptr as i64, 6) {
+                is_exp = 1;
+                cur = skip_ws_cmt(src, len, w_end);
+                w_end = cur;
+                while w_end < len && is_id_char(load_u8(src + w_end)) { w_end += 1; }
+            }
+            var gkind: i64 = 0;
+            if raw_eq(src + cur, w_end - cur, "fn".ptr as i64, 2) { gkind = 1; }
+            else if raw_eq(src + cur, w_end - cur, "struct".ptr as i64, 6) { gkind = 2; }
+            else if raw_eq(src + cur, w_end - cur, "class".ptr as i64, 5) { gkind = 3; }
+
+            if gkind > 0 {
+                let name_s: i64 = skip_ws_cmt(src, len, w_end);
+                var name_e: i64 = name_s;
+                while name_e < len && is_id_char(load_u8(src + name_e)) { name_e += 1; }
+                let after_name: i64 = skip_ws_cmt(src, len, name_e);
+                if name_e > name_s && after_name < len && load_u8(src + after_name) == '<' {
+                    let ang_end: i64 = skip_balanced(src, len, after_name, '<', '>');
+                    // Find body '{ ... }'
+                    var bpos: i64 = ang_end;
+                    while bpos < len && load_u8(src + bpos) != '{' { bpos += 1; }
+                    let bend: i64 = skip_balanced(src, len, bpos, '{', '}');
+                    if g_gt_n < MAX_GEN {
+                        s_set(g_gt_kind, g_gt_n, gkind);
+                        s_set(g_gt_exp, g_gt_n, is_exp);
+                        s_set(g_gt_np, g_gt_n, src + name_s);
+                        s_set(g_gt_nl, g_gt_n, name_e - name_s);
+                        s_set(g_gt_tp_p, g_gt_n, src + after_name + 1);
+                        s_set(g_gt_tp_l, g_gt_n, ang_end - after_name - 2);
+                        s_set(g_gt_body_p, g_gt_n, src + ang_end);
+                        s_set(g_gt_body_l, g_gt_n, bend - ang_end);
+                        g_gt_n += 1;
+                    }
+                    i = bend;
+                    continue;
+                }
+            }
+            // Not a generic template: copy word normally
+            var w2: i64 = decl_start;
+            while w2 < len && is_id_char(load_u8(src + w2)) { w2 += 1; }
+            body_sb.append_raw(src + decl_start, w2 - decl_start);
+            i = w2;
+            continue;
+        }
+        body_sb.append_byte(c);
+        i += 1;
+    }
+
+    if g_gt_n == 0 {
+        return body_sb;
+    }
+
+    // Pass 2: Rewrite all Name<TypeArgs> usages and emit concrete monomorphizations
+    var final_sb: StringBuilder = StringBuilder.create();
+    var mono_decls: StringBuilder = StringBuilder.create();
+    defer mono_decls.destroy();
+
+    let bp: i64 = body_sb.buf;
+    let bl: i64 = body_sb.len;
+    var j: i64 = 0;
+    while j < bl {
+        let c: i64 = load_u8(bp + j);
+        if c == '"' {
+            let ss: i64 = j;
+            j += 1;
+            while j < bl {
+                let cs: i64 = load_u8(bp + j);
+                if cs == '\\' { j += 2; continue; }
+                if cs == '"' { j += 1; break; }
+                j += 1;
+            }
+            final_sb.append_raw(bp + ss, j - ss);
+            continue;
+        }
+        if c == '/' && j + 1 < bl && load_u8(bp + j + 1) == '/' {
+            let cs2: i64 = j;
+            while j < bl && load_u8(bp + j) != 10 { j += 1; }
+            final_sb.append_raw(bp + cs2, j - cs2);
+            continue;
+        }
+        if is_id_start(c) {
+            let is_s: i64 = j;
+            while j < bl && is_id_char(load_u8(bp + j)) { j += 1; }
+            let id_l: i64 = j - is_s;
+            let gi: i64 = find_generic_tpl(bp + is_s, id_l);
+            if gi >= 0 && j < bl && load_u8(bp + j) == '<' {
+                let ang_end: i64 = skip_balanced(bp, bl, j, '<', '>');
+                var mangled: StringBuilder = instantiate_generic(gi, bp + j + 1, ang_end - j - 2, mono_decls);
+                final_sb.append_raw(mangled.buf, mangled.len);
+                mangled.destroy();
+                j = ang_end;
+                continue;
+            }
+            final_sb.append_raw(bp + is_s, id_l);
+            continue;
+        }
+        final_sb.append_byte(c);
+        j += 1;
+    }
+
+    body_sb.destroy();
+
+    // Insert monomorphized declarations right after import statements
+    var out_sb: StringBuilder = StringBuilder.create();
+    let fp: i64 = final_sb.buf;
+    let fl: i64 = final_sb.len;
+    var imp_end: i64 = 0;
+    var k: i64 = 0;
+    while k < fl {
+        k = skip_ws_cmt(fp, fl, k);
+        if k + 6 < fl && raw_eq(fp + k, 6, "import".ptr as i64, 6) && !is_id_char(load_u8(fp + k + 6)) {
+            while k < fl && load_u8(fp + k) != ';' { k += 1; }
+            if k < fl { k += 1; }
+            imp_end = k;
+        } else {
+            break;
+        }
+    }
+    out_sb.append_raw(fp, imp_end);
+    out_sb.append("\n");
+    out_sb.append_raw(mono_decls.buf, mono_decls.len);
+    out_sb.append("\n");
+    out_sb.append_raw(fp + imp_end, fl - imp_end);
+    final_sb.destroy();
+    return out_sb;
+}
+
+// =============================================================================
+// 2. 箭头闭包 (params) => expr / { ... } 与一等函数类型 fn(...) -> ... 降糖
+// =============================================================================
+
+fn has_closure_syntax(src: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i + 1 < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' {
+            i += 1;
+            while i < len {
+                let cs: i64 = load_u8(src + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != 10 { i += 1; }
+            continue;
+        }
+        if c == '=' && load_u8(src + i + 1) == '>' { return true; }
+        if c == 'f' && i + 2 < len && load_u8(src + i + 1) == 'n' && load_u8(src + i + 2) == '(' { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_cl_var(p: i64, l: i64) -> bool {
+    var i: i64 = 0;
+    while i < g_cv_n {
+        if raw_eq(s_get(g_cv_p, i), s_get(g_cv_l, i), p, l) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn is_outer_local(p: i64, l: i64) -> bool {
+    var i: i64 = 0;
+    while i < g_ol_n {
+        if raw_eq(s_get(g_ol_p, i), s_get(g_ol_l, i), p, l) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn param_list_has_ident(pp: i64, pl: i64, np: i64, nl: i64) -> bool {
+    var i: i64 = 0;
+    while i < pl {
+        if is_id_start(load_u8(pp + i)) {
+            let s: i64 = i;
+            while i < pl && is_id_char(load_u8(pp + i)) { i += 1; }
+            if raw_eq(pp + s, i - s, np, nl) { return true; }
+        } else {
+            i += 1;
+        }
+    }
+    return false;
+}
+
+fn param_list_has_mut(pp: i64, pl: i64) -> bool {
+    return param_list_has_ident(pp, pl, "mut".ptr as i64, 3);
+}
+
+// 扫描箭头函数体中引用到的外层局部变量（最多 2 个）
+struct CapList {
+    p0: i64, l0: i64,
+    p1: i64, l1: i64,
+    count: i64,
+}
+
+fn find_captures(pp: i64, pl: i64, bp: i64, bl: i64) -> CapList {
+    var caps: CapList = CapList { p0: 0, l0: 0, p1: 0, l1: 0, count: 0 };
+    var i: i64 = 0;
+    while i < bl {
+        let c: i64 = load_u8(bp + i);
+        if c == '"' {
+            i += 1;
+            while i < bl {
+                let cs: i64 = load_u8(bp + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if is_id_start(c) {
+            let s: i64 = i;
+            while i < bl && is_id_char(load_u8(bp + i)) { i += 1; }
+            let id_l: i64 = i - s;
+            if is_outer_local(bp + s, id_l) && !param_list_has_ident(pp, pl, bp + s, id_l) {
+                var dup: bool = false;
+                if caps.count >= 1 && raw_eq(caps.p0, caps.l0, bp + s, id_l) { dup = true; }
+                if caps.count >= 2 && raw_eq(caps.p1, caps.l1, bp + s, id_l) { dup = true; }
+                if !dup && caps.count < 2 {
+                    if caps.count == 0 { caps.p0 = bp + s; caps.l0 = id_l; }
+                    else { caps.p1 = bp + s; caps.l1 = id_l; }
+                    caps.count += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return caps;
+}
+
+fn lower_closures(src: i64, len: i64) -> StringBuilder {
+    if !has_closure_syntax(src, len) {
+        var passthrough: StringBuilder = StringBuilder.create();
+        passthrough.append_raw(src, len);
+        return passthrough;
+    }
+
+    var body_sb: StringBuilder = StringBuilder.create();
+    var lam_decls: StringBuilder = StringBuilder.create();
+    defer lam_decls.destroy();
+
+    g_cv_n = 0;
+    g_ol_n = 0;
+    var brace_depth: i64 = 0;
+    var used_fat_closure: i64 = 0;
+
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        // Strings & comments verbatim
+        if c == '"' {
+            let ss: i64 = i;
+            i += 1;
+            while i < len {
+                let cs: i64 = load_u8(src + i);
+                if cs == '\\' { i += 2; continue; }
+                if cs == '"' { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + ss, i - ss);
+            continue;
+        }
+        if c == '\'' {
+            let ss2: i64 = i;
+            i += 1;
+            while i < len {
+                let ch: i64 = load_u8(src + i);
+                if ch == '\\' { i += 2; continue; }
+                if ch == '\'' { i += 1; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + ss2, i - ss2);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs2: i64 = i;
+            while i < len && load_u8(src + i) != 10 { i += 1; }
+            body_sb.append_raw(src + cs2, i - cs2);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs3: i64 = i;
+            i += 2;
+            while i + 1 < len {
+                if load_u8(src + i) == '*' && load_u8(src + i + 1) == '/' { i += 2; break; }
+                i += 1;
+            }
+            body_sb.append_raw(src + cs3, i - cs3);
+            continue;
+        }
+
+        if c == '{' { brace_depth += 1; body_sb.append_byte(c); i += 1; continue; }
+        if c == '}' {
+            if brace_depth > 0 { brace_depth -= 1; }
+            if brace_depth == 0 {
+                g_cv_n = 0;
+                g_ol_n = 0;
+            }
+            body_sb.append_byte(c);
+            i += 1;
+            continue;
+        }
+
+        // Detect arrow function: ( ... ) => { ... } OR ( ... ) => expr
+        if c == '(' && brace_depth > 0 {
+            let pend: i64 = skip_balanced(src, len, i, '(', ')');
+            let after_p: i64 = skip_ws_cmt(src, len, pend);
+            if after_p + 1 < len && load_u8(src + after_p) == '=' && load_u8(src + after_p + 1) == '>' {
+                let params_p: i64 = src + i + 1;
+                let params_l: i64 = pend - i - 2;
+                let bstart: i64 = skip_ws_cmt(src, len, after_p + 2);
+                var bend: i64 = bstart;
+                var is_block: i64 = 0;
+                if bstart < len && load_u8(src + bstart) == '{' {
+                    is_block = 1;
+                    bend = skip_balanced(src, len, bstart, '{', '}');
+                } else {
+                    var pd: i64 = 0;
+                    var bd: i64 = 0;
+                    while bend < len {
+                        let cb: i64 = load_u8(src + bend);
+                        if cb == '(' { pd += 1; }
+                        else if cb == ')' { if pd == 0 { break; } pd -= 1; }
+                        else if cb == '{' { bd += 1; }
+                        else if cb == '}' { if bd == 0 { break; } bd -= 1; }
+                        else if (cb == ';' || cb == ',') && pd == 0 && bd == 0 { break; }
+                        bend += 1;
+                    }
+                }
+
+                let lam_id: i64 = g_lam_seq;
+                g_lam_seq += 1;
+
+                // Direct mut-handler arrow (e.g. Yumeri `(mut req: Req, mut res: Res) => { ... }`)
+                if param_list_has_mut(params_p, params_l) {
+                    lam_decls.append("\nfn __mir_lam_"); lam_decls.append_i64(lam_id);
+                    lam_decls.append("("); lam_decls.append_raw(params_p, params_l);
+                    lam_decls.append(") -> void ");
+                    if is_block == 1 {
+                        lam_decls.append_raw(src + bstart, bend - bstart);
+                    } else {
+                        lam_decls.append("{ "); lam_decls.append_raw(src + bstart, bend - bstart); lam_decls.append("; }");
+                    }
+                    lam_decls.append("\n");
+
+                    body_sb.append("__mir_lam_"); body_sb.append_i64(lam_id); body_sb.append(" as i64");
+                    i = bend;
+                    continue;
+                }
+
+                // First-class closure (supports 0..2 captured outer i64 locals!)
+                used_fat_closure = 1;
+                let caps: CapList = find_captures(params_p, params_l, src + bstart, bend - bstart);
+
+                lam_decls.append("\nfn __mir_lam_"); lam_decls.append_i64(lam_id);
+                lam_decls.append("(__env: i64");
+                if params_l > 0 {
+                    // Check if params_p has non-ws
+                    var pw: i64 = 0;
+                    while pw < params_l && is_ws(load_u8(params_p + pw)) { pw += 1; }
+                    if pw < params_l {
+                        lam_decls.append(", ");
+                        lam_decls.append_raw(params_p, params_l);
+                    }
+                }
+                lam_decls.append(") -> i64 {\n");
+                if caps.count >= 1 {
+                    lam_decls.append("    let "); lam_decls.append_raw(caps.p0, caps.l0);
+                    lam_decls.append(": i64 = __mir_ld64(__env + 8);\n");
+                }
+                if caps.count >= 2 {
+                    lam_decls.append("    let "); lam_decls.append_raw(caps.p1, caps.l1);
+                    lam_decls.append(": i64 = __mir_ld64(__env + 16);\n");
+                }
+                if is_block == 1 {
+                    lam_decls.append_raw(src + bstart + 1, bend - bstart - 2);
+                } else {
+                    lam_decls.append("    return "); lam_decls.append_raw(src + bstart, bend - bstart); lam_decls.append(";\n");
+                }
+                lam_decls.append("}\n");
+
+                if caps.count == 0 {
+                    body_sb.append("__mir_mk_cl0(__mir_lam_"); body_sb.append_i64(lam_id); body_sb.append(" as i64)");
+                } else if caps.count == 1 {
+                    body_sb.append("__mir_mk_cl1(__mir_lam_"); body_sb.append_i64(lam_id); body_sb.append(" as i64, ");
+                    body_sb.append_raw(caps.p0, caps.l0); body_sb.append(")");
+                } else {
+                    body_sb.append("__mir_mk_cl2(__mir_lam_"); body_sb.append_i64(lam_id); body_sb.append(" as i64, ");
+                    body_sb.append_raw(caps.p0, caps.l0); body_sb.append(", ");
+                    body_sb.append_raw(caps.p1, caps.l1); body_sb.append(")");
+                }
+                i = bend;
+                continue;
+            }
+        }
+
+        // Track outer scalar locals (let/var name: i64) and closure variables (name: fn(...) -> ...)
+        if is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+
+            // `let x: ...` or `var x: ...` inside a function
+            if brace_depth > 0 && (raw_eq(src + ws, wl, "let".ptr as i64, 3) || raw_eq(src + ws, wl, "var".ptr as i64, 3)) {
+                let ns: i64 = skip_ws_cmt(src, len, i);
+                var ne: i64 = ns;
+                while ne < len && is_id_char(load_u8(src + ne)) { ne += 1; }
+                let after_n: i64 = skip_ws_cmt(src, len, ne);
+                if ne > ns && after_n < len && load_u8(src + after_n) == ':' {
+                    let ts: i64 = skip_ws_cmt(src, len, after_n + 1);
+                    if ts + 3 <= len && raw_eq(src + ts, 3, "i64".ptr as i64, 3) && (ts + 3 == len || !is_id_char(load_u8(src + ts + 3))) {
+                        if g_ol_n < 128 { s_set(g_ol_p, g_ol_n, src + ns); s_set(g_ol_l, g_ol_n, ne - ns); g_ol_n += 1; }
+                    }
+                    if ts + 2 < len && raw_eq(src + ts, 2, "fn".ptr as i64, 2) && load_u8(src + ts + 2) == '(' {
+                        if g_cv_n < 128 { s_set(g_cv_p, g_cv_n, src + ns); s_set(g_cv_l, g_cv_n, ne - ns); g_cv_n += 1; }
+                    }
+                }
+                body_sb.append_raw(src + ws, wl);
+                continue;
+            }
+
+            // Parameter `name: fn(...) -> ...` -> rewrite type to `__MirClosure` and record `name` in g_cv
+            let after_w: i64 = skip_ws_cmt(src, len, i);
+            if after_w < len && load_u8(src + after_w) == ':' {
+                let ts2: i64 = skip_ws_cmt(src, len, after_w + 1);
+                if ts2 + 2 < len && raw_eq(src + ts2, 2, "fn".ptr as i64, 2) && load_u8(src + ts2 + 2) == '(' {
+                    used_fat_closure = 1;
+                    if g_cv_n < 128 { s_set(g_cv_p, g_cv_n, src + ws); s_set(g_cv_l, g_cv_n, wl); g_cv_n += 1; }
+                    let p_end: i64 = skip_balanced(src, len, ts2 + 2, '(', ')');
+                    var ret_end: i64 = skip_ws_cmt(src, len, p_end);
+                    if ret_end + 1 < len && load_u8(src + ret_end) == '-' && load_u8(src + ret_end + 1) == '>' {
+                        ret_end = skip_ws_cmt(src, len, ret_end + 2);
+                        while ret_end < len && is_id_char(load_u8(src + ret_end)) { ret_end += 1; }
+                    }
+                    body_sb.append_raw(src + ws, wl);
+                    body_sb.append(": i64");
+                    i = ret_end;
+                    continue;
+                }
+            }
+
+            // Direct invocation of closure variable `f(a, b)` -> `__mir_c2(f.fn_ptr, f.env, a)`
+            if brace_depth > 0 && is_cl_var(src + ws, wl) && i < len && load_u8(src + i) == '(' {
+                let call_end: i64 = skip_balanced(src, len, i, '(', ')');
+                let ap: i64 = src + i + 1;
+                let al: i64 = call_end - i - 2;
+                // Count top-level arguments
+                var argc: i64 = 0;
+                var pw2: i64 = 0;
+                while pw2 < al && is_ws(load_u8(ap + pw2)) { pw2 += 1; }
+                if pw2 < al {
+                    argc = 1;
+                    var pd2: i64 = 0;
+                    var ai: i64 = pw2;
+                    while ai < al {
+                        let ca: i64 = load_u8(ap + ai);
+                        if ca == '(' || ca == '[' { pd2 += 1; }
+                        else if ca == ')' || ca == ']' { if pd2 > 0 { pd2 -= 1; } }
+                        else if ca == ',' && pd2 == 0 { argc += 1; }
+                        ai += 1;
+                    }
+                }
+                if argc == 0 {
+                    body_sb.append("__mir_c1(__mir_ld64("); body_sb.append_raw(src + ws, wl);
+                    body_sb.append("), "); body_sb.append_raw(src + ws, wl); body_sb.append(")");
+                } else if argc == 1 {
+                    body_sb.append("__mir_c2(__mir_ld64("); body_sb.append_raw(src + ws, wl);
+                    body_sb.append("), "); body_sb.append_raw(src + ws, wl); body_sb.append(", ");
+                    body_sb.append_raw(ap, al); body_sb.append(")");
+                } else {
+                    body_sb.append("__mir_c3(__mir_ld64("); body_sb.append_raw(src + ws, wl);
+                    body_sb.append("), "); body_sb.append_raw(src + ws, wl); body_sb.append(", ");
+                    body_sb.append_raw(ap, al); body_sb.append(")");
+                }
+                i = call_end;
+                continue;
+            }
+
+            body_sb.append_raw(src + ws, wl);
+            continue;
+        }
+
+        body_sb.append_byte(c);
+        i += 1;
+    }
+
+    // Splice closure runtime helpers (only if fat closures were used) + hoisted lambdas after imports
+    var out_sb: StringBuilder = StringBuilder.create();
+    let bp: i64 = body_sb.buf;
+    let bl: i64 = body_sb.len;
+    var imp_end: i64 = 0;
+    var k: i64 = 0;
+    while k < bl {
+        k = skip_ws_cmt(bp, bl, k);
+        if k + 6 < bl && raw_eq(bp + k, 6, "import".ptr as i64, 6) && !is_id_char(load_u8(bp + k + 6)) {
+            while k < bl && load_u8(bp + k) != ';' { k += 1; }
+            if k < bl { k += 1; }
+            imp_end = k;
+        } else {
+            break;
+        }
+    }
+    out_sb.append_raw(bp, imp_end);
+    if used_fat_closure == 1 {
+        out_sb.append("\nimport { load_u64 as __mir_ld64, store_u64 as __mir_st64, call_i64_1 as __mir_c1, call_i64_2 as __mir_c2, call_i64_3 as __mir_c3 } from \"std/cpu\";\n");
+        out_sb.append("import { alloc_pages as __mir_ap, PAGE_SIZE as __mir_ps } from \"std/mem\";\n");
+        out_sb.append("var __mir_cl_pool: i64 = 0;\nvar __mir_cl_off: i64 = 0;\n");
+        out_sb.append("fn __mir_cl_alloc() -> i64 { if __mir_cl_pool == 0 { __mir_cl_pool = __mir_ap(__mir_ps * 4); __mir_cl_off = 0; } let p: i64 = __mir_cl_pool + __mir_cl_off; __mir_cl_off += 32; return p; }\n");
+        out_sb.append("fn __mir_mk_cl0(fp: i64) -> i64 { let e: i64 = __mir_cl_alloc(); __mir_st64(e, fp); return e; }\n");
+        out_sb.append("fn __mir_mk_cl1(fp: i64, c0: i64) -> i64 { let e: i64 = __mir_cl_alloc(); __mir_st64(e, fp); __mir_st64(e + 8, c0); return e; }\n");
+        out_sb.append("fn __mir_mk_cl2(fp: i64, c0: i64, c1: i64) -> i64 { let e: i64 = __mir_cl_alloc(); __mir_st64(e, fp); __mir_st64(e + 8, c0); __mir_st64(e + 16, c1); return e; }\n");
+    }
+    out_sb.append_raw(lam_decls.buf, lam_decls.len);
+    out_sb.append("\n");
+    out_sb.append_raw(bp + imp_end, bl - imp_end);
+    body_sb.destroy();
+    return out_sb;
+}
+
+export fn lower_source(src: i64, len: i64) -> StringBuilder {
+    s_init();
+    var step1: StringBuilder = lower_generics(src, len);
+    var step2: StringBuilder = lower_closures(step1.buf, step1.len);
+    step1.destroy();
+    return step2;
+}

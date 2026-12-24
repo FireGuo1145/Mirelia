@@ -35,3 +35,15 @@ export fn clz64(x: i64) -> i64 {
 export fn bitrev64(x: i64) -> i64 {
     return tgt_cpu.bitrev64(x);
 }
+
+export fn call_i64_1(fn_addr: i64, a0: i64) -> i64 {
+    return tgt_cpu.call_i64_1(fn_addr, a0);
+}
+
+export fn call_i64_2(fn_addr: i64, a0: i64, a1: i64) -> i64 {
+    return tgt_cpu.call_i64_2(fn_addr, a0, a1);
+}
+
+export fn call_i64_3(fn_addr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    return tgt_cpu.call_i64_3(fn_addr, a0, a1, a2);
+}

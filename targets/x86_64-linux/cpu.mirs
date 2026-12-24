@@ -80,3 +80,43 @@ export fn bitrev64(x: i64) -> i64 {
     }
     return r;
 }
+
+// 间接函数指针调用原语 (x86_64 SysV ABI)
+export fn call_i64_1(fn_addr: i64, a0: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "call rax"
+        : out("rax") ret
+        : in("rax") fn_addr,
+          in("rdi") a0
+        : clobber("rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_2(fn_addr: i64, a0: i64, a1: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "call rax"
+        : out("rax") ret
+        : in("rax") fn_addr,
+          in("rdi") a0,
+          in("rsi") a1
+        : clobber("rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}
+
+export fn call_i64_3(fn_addr: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    var ret: i64 = 0;
+    asm volatile {
+        "call rax"
+        : out("rax") ret
+        : in("rax") fn_addr,
+          in("rdi") a0,
+          in("rsi") a1,
+          in("rdx") a2
+        : clobber("rcx", "r8", "r9", "r10", "r11", "memory", "cc")
+    }
+    return ret;
+}
