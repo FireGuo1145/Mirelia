@@ -366,6 +366,49 @@ export fn cache_pkg_dir(mod_p: i64, mod_l: i64, ver_p: i64, ver_l: i64) -> Strin
     return sb;
 }
 
+export fn active_toolchain_dir() -> StringBuilder {
+    var res: StringBuilder = StringBuilder.create();
+    var home_sb: StringBuilder = StringBuilder.create();
+    defer home_sb.destroy();
+
+    let ch: i64 = Env.get_cstr("CTMD_HOME");
+    if ch != 0 && cstr_len(ch) > 0 {
+        home_sb.append_raw(ch, cstr_len(ch));
+    } else {
+        let hm: i64 = Env.get_cstr("HOME");
+        if hm != 0 && cstr_len(hm) > 0 {
+            home_sb.append_raw(hm, cstr_len(hm));
+            home_sb.append("/.mirelia");
+        } else if rt.is_windows() {
+            let up: i64 = Env.get_cstr("USERPROFILE");
+            if up != 0 && cstr_len(up) > 0 {
+                home_sb.append_raw(up, cstr_len(up));
+                home_sb.append("/.mirelia");
+            }
+        }
+    }
+    if home_sb.len == 0 { return res; }
+
+    var sp: StringBuilder = StringBuilder.create();
+    defer sp.destroy();
+    sp.append_raw(home_sb.buf, home_sb.len);
+    sp.append("/settings.json");
+
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(sp.to_cstr());
+    if rerr.is_err() || rd.buf == 0 { return res; }
+    let pos: i64 = find_obj_key(rd.buf, 0, rd.len, "default_toolchain");
+    if pos >= 0 {
+        let s: JsonSpan = read_json_str(rd.buf, rd.len, pos);
+        if s.ptr != 0 && s.len > 0 {
+            res.append_raw(home_sb.buf, home_sb.len);
+            res.append("/toolchains/");
+            res.append_raw(s.ptr, s.len);
+        }
+    }
+    Fs.free_read_result(rd);
+    return res;
+}
+
 // =============================================================================
 // 读写 mirelia.json 与 mirelia.lock
 // =============================================================================

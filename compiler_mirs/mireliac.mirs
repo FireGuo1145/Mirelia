@@ -6147,6 +6147,16 @@ fn resolve_tool(exe_cstr: i64, name: []u8) -> i64 {
         }
     }
 
+    // 2.5 Active ctmd toolchain: <ctmd_home>/toolchains/<default>/toolchain/bin/<name>
+    var tc_dir: StringBuilder = pkg.active_toolchain_dir();
+    if tc_dir.len > 0 {
+        let p_tc: i64 = try_tool_path(tc_dir.buf, tc_dir.len, "/toolchain/bin/", name);
+        tc_dir.destroy();
+        if p_tc != 0 { return p_tc; }
+    } else {
+        tc_dir.destroy();
+    }
+
     // 3. Relative ./toolchain/bin/<name>
     let p_rel: i64 = try_tool_path("toolchain".ptr as i64, 9, "/bin/", name);
     if p_rel != 0 { return p_rel; }
@@ -6336,6 +6346,26 @@ fn main() -> i64 {
                 }
                 chk1.destroy();
             }
+        }
+        // Check active ctmd toolchain (<ctmd_home>/toolchains/<default>/std/rt.mirs)
+        if raw_eq(g_std_dir_ptr, g_std_dir_len, "std".ptr as i64, 3) {
+            var tc_dir2: StringBuilder = pkg.active_toolchain_dir();
+            if tc_dir2.len > 0 {
+                var chk_tc: StringBuilder = StringBuilder.create();
+                chk_tc.append_raw(tc_dir2.buf, tc_dir2.len); chk_tc.append("/std/rt.mirs");
+                if Fs.exists_cstr(chk_tc.to_cstr()) {
+                    var sd_tc: StringBuilder = StringBuilder.create();
+                    sd_tc.append_raw(tc_dir2.buf, tc_dir2.len); sd_tc.append("/std");
+                    g_std_dir_ptr = alloc_str_copy(sd_tc.buf, sd_tc.len); g_std_dir_len = sd_tc.len;
+                    sd_tc.destroy();
+                    var td_tc: StringBuilder = StringBuilder.create();
+                    td_tc.append_raw(tc_dir2.buf, tc_dir2.len); td_tc.append("/targets");
+                    g_targets_dir_ptr = alloc_str_copy(td_tc.buf, td_tc.len); g_targets_dir_len = td_tc.len;
+                    td_tc.destroy();
+                }
+                chk_tc.destroy();
+            }
+            tc_dir2.destroy();
         }
         let mhome: i64 = Env.get_cstr("MIRELIA_HOME");
         if mhome != 0 && !Fs.exists_cstr(make_cstr("std/rt.mirs")) && raw_eq(g_std_dir_ptr, g_std_dir_len, "std".ptr as i64, 3) {

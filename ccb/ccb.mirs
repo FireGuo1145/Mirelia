@@ -193,7 +193,16 @@ fn resolve_mireliac(exe_argv0: i64, override_cstr: i64) -> i64 {
     if env_c != 0 && Fs.exists_cstr(env_c) {
         return env_c;
     }
-    // 1. Sibling of ccb binary: <ccb_dir>/mireliac
+    // 1. Active ctmd toolchain real path: <ctmd_home>/toolchains/<default>/mireliac
+    var tc_dir: StringBuilder = mf.active_toolchain_dir();
+    if tc_dir.len > 0 {
+        let p_tc: i64 = try_exe_path(tc_dir.buf, tc_dir.len, "/", "mireliac");
+        tc_dir.destroy();
+        if p_tc != 0 { return p_tc; }
+    } else {
+        tc_dir.destroy();
+    }
+    // 2. Sibling of ccb binary: <ccb_dir>/mireliac
     if exe_argv0 != 0 {
         let el: i64 = cstr_len(exe_argv0);
         var last_sl: i64 = -1;
@@ -208,7 +217,7 @@ fn resolve_mireliac(exe_argv0: i64, override_cstr: i64) -> i64 {
             if p1 != 0 { return p1; }
         }
     }
-    // 2. Active ctmd toolchain (~/.mirelia/bin/mireliac or $CTMD_HOME/bin/mireliac)
+    // 3. Active ctmd bin fallback (~/.mirelia/bin/mireliac or $CTMD_HOME/bin/mireliac)
     let ctmd_h: i64 = Env.get_cstr("CTMD_HOME");
     if ctmd_h != 0 {
         let p_ch: i64 = try_exe_path(ctmd_h, cstr_len(ctmd_h), "/bin/", "mireliac");
