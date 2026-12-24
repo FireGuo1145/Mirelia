@@ -151,9 +151,11 @@ jobs:
           chmod +x "dist/mireliac-${TARGET}"
 
           STAGE_DIR="build/pkg-${TARGET}"
-          mkdir -p "${STAGE_DIR}"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/targets"
           cp build/mireliac_stage2 "${STAGE_DIR}/mireliac"
-          cp -R std targets "${STAGE_DIR}/"
+          cp -R std "${STAGE_DIR}/std"
+          cp -R "targets/${TARGET}" "${STAGE_DIR}/targets/${TARGET}"
           tar -czf "dist/mireliac-${TARGET}.tar.gz" -C "${STAGE_DIR}" .
 
           (
@@ -178,11 +180,25 @@ jobs:
     needs: [bootstrap]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Package per-target archives
+        run: |
+          for dir in targets/*/; do
+            [ -f "${dir}target.json" ] || continue
+            TNAME=$(basename "${dir}")
+            ARCHIVE="target-${TNAME}.tar.gz"
+            tar -czf "release-assets/${ARCHIVE}" -C targets "${TNAME}"
+            (cd release-assets && sha256sum "${ARCHIVE}" >> SHA256SUMS-targets.txt)
+          done
+          ls -lh release-assets/
 
       - name: Publish Release / Pre-release
         env:
@@ -193,6 +209,12 @@ jobs:
           PREV_MACOS=$(cat prev_tag-aarch64-macos.txt 2>/dev/null || echo "unknown")
           PREV_LINUX=$(cat prev_tag-x86_64-linux.txt 2>/dev/null || echo "unknown")
           rm -f SHA256SUMS-*.txt prev_tag-*.txt
+
+          TARGET_ARCHIVES=$(ls target-*.tar.gz 2>/dev/null || true)
+          TARGET_LIST=""
+          for f in ${TARGET_ARCHIVES}; do
+            TARGET_LIST="${TARGET_LIST}- \`${f}\`"$'\n'
+          done
 
           SHORT_SHA="${GITHUB_SHA::7}"
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -215,21 +237,30 @@ jobs:
             - \`aarch64-macos\`: \`${PREV_MACOS}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
             - \`x86_64-linux\`: \`${PREV_LINUX}\` -> Stage 1 -> Stage 2 -> Stage 3 fixed-point verified (zero libc)
 
-          ### Assets
-          - \`mireliac-aarch64-macos\` / \`mireliac-aarch64-macos.tar.gz\`
-          - \`mireliac-x86_64-linux\` / \`mireliac-x86_64-linux.tar.gz\`
+          ### Compiler + Standard Library Bundles
+          - \`mireliac-aarch64-macos.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/aarch64-macos/\`)
+          - \`mireliac-x86_64-linux.tar.gz\` (\`mireliac\` + \`std/\` + \`targets/x86_64-linux/\`)
+          - Standalone binaries: \`mireliac-aarch64-macos\`, \`mireliac-x86_64-linux\`
+
+          ### Standalone Target Packages (\`tar -xzf target-<triple>.tar.gz -C targets/\`)
+          ${TARGET_LIST}
           - \`SHA256SUMS.txt\`
           EOF
+
+          ASSETS=(
+            mireliac-aarch64-macos
+            mireliac-aarch64-macos.tar.gz
+            mireliac-x86_64-linux
+            mireliac-x86_64-linux.tar.gz
+            ${TARGET_ARCHIVES}
+            SHA256SUMS.txt
+          )
 
           if gh release view "${RELEASE_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
               --repo "${{ github.repository }}" \
               --clobber \
-              mireliac-aarch64-macos \
-              mireliac-aarch64-macos.tar.gz \
-              mireliac-x86_64-linux \
-              mireliac-x86_64-linux.tar.gz \
-              SHA256SUMS.txt
+              "${ASSETS[@]}"
             gh release edit "${RELEASE_TAG}" \
               --repo "${{ github.repository }}" \
               --title "${RELEASE_TITLE}" \
@@ -241,9 +272,5 @@ jobs:
               --title "${RELEASE_TITLE}" \
               --notes-file /tmp/release-notes.md \
               ${PRERELEASE_FLAG} \
-              mireliac-aarch64-macos \
-              mireliac-aarch64-macos.tar.gz \
-              mireliac-x86_64-linux \
-              mireliac-x86_64-linux.tar.gz \
-              SHA256SUMS.txt
+              "${ASSETS[@]}"
           fi
