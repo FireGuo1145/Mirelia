@@ -6447,8 +6447,12 @@ fn main() -> i64 {
                 k32_out.append("/out:"); k32_out.append(k32_lib.as_slice());
                 var da: Vec = Vec.create(8);
                 da.push(lld_link_p); da.push(k32_def.to_cstr()); da.push(make_cstr(mach_flag)); da.push(k32_out.to_cstr()); da.push(0);
-                Process.run_argv(lld_link_p, da.data);
+                let (drc1, derr1): (i64, Error) = Process.run_argv(lld_link_p, da.data);
                 da.destroy(); k32_def.destroy(); k32_out.destroy();
+                if derr1.is_err() || drc1 != 0 {
+                    err.writeln("[mireliac-mirs] Failed to generate kernel32.lib");
+                    return 1;
+                }
             }
 
             var ws2_lib: StringBuilder = StringBuilder.create();
@@ -6465,8 +6469,12 @@ fn main() -> i64 {
                 ws2_out.append("/out:"); ws2_out.append(ws2_lib.as_slice());
                 var da2: Vec = Vec.create(8);
                 da2.push(lld_link_p); da2.push(ws2_def.to_cstr()); da2.push(make_cstr(mach_flag)); da2.push(ws2_out.to_cstr()); da2.push(0);
-                Process.run_argv(lld_link_p, da2.data);
+                let (drc2, derr2): (i64, Error) = Process.run_argv(lld_link_p, da2.data);
                 da2.destroy(); ws2_def.destroy(); ws2_out.destroy();
+                if derr2.is_err() || drc2 != 0 {
+                    err.writeln("[mireliac-mirs] Failed to generate ws2_32.lib");
+                    return 1;
+                }
             }
 
             var out_flag: StringBuilder = StringBuilder.create();
