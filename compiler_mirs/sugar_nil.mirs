@@ -1,0 +1,1576 @@
+// compiler_mirs/sugar_nil.mirs
+// 第一公民 nil 与静态可空类型降糖器 (Optional Lowering Pass)：
+//   1. 可空类型语法：T? 与联合类型 T | nil（如 i64?、[]u8 | nil、User?）-> 自动单态化 struct __Opt_<T>
+//   2. nil 字面量与自动装箱：let x: i64? = nil / 42; x = nil; return nil / expr;
+//   3. 空值检查与流式类型收窄：x == nil / x != nil、if x != nil { ... } 自动收窄、if let v = x { ... }、x! 强制解包
+//   4. 可选链扩散 (?.)：user?.addr?.city（前面为 nil 则整体短路为 nil，零空指针风险）
+//   5. 空值合并 (??)：a ?? b ?? fallback（惰性求值，返回解包后的非空类型 T）
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+
+const MAX_OPTS: i64 = 128;
+const MAX_STRUCTS: i64 = 128;
+const MAX_FIELDS: i64 = 512;
+const MAX_FNS: i64 = 256;
+const MAX_LOCS: i64 = 256;
+
+var g_n_inited: i64 = 0;
+
+// Registered optional base types -> __Opt_<mangled>
+var g_opt_bp: i64 = 0;
+var g_opt_bl: i64 = 0;
+var g_opt_mp: i64 = 0;
+var g_opt_ml: i64 = 0;
+var g_opt_n: i64 = 0;
+
+// Struct/Class field table (scanned in Pass 1)
+var g_sf_sp: i64 = 0; // struct name ptr
+var g_sf_sl: i64 = 0; // struct name len
+var g_sf_fp: i64 = 0; // field name ptr
+var g_sf_fl: i64 = 0; // field name len
+var g_sf_tp: i64 = 0; // field base type ptr (unwrapped if optional)
+var g_sf_tl: i64 = 0; // field base type len
+var g_sf_opt: i64 = 0; // 1 if field itself is optional T? / T|nil
+var g_sf_n: i64 = 0;
+
+// Function return optional table
+var g_fn_np: i64 = 0;
+var g_fn_nl: i64 = 0;
+var g_fn_tp: i64 = 0;
+var g_fn_tl: i64 = 0;
+var g_fn_n: i64 = 0;
+
+// Local optional variable table (reset per function)
+var g_lv_np: i64 = 0;
+var g_lv_nl: i64 = 0;
+var g_lv_tp: i64 = 0;
+var g_lv_tl: i64 = 0;
+var g_lv_n: i64 = 0;
+
+// Active narrowed variables stack: (orig_name -> alias_name, brace_depth)
+var g_nw_op: i64 = 0;
+var g_nw_ol: i64 = 0;
+var g_nw_ap: i64 = 0;
+var g_nw_al: i64 = 0;
+var g_nw_dep: i64 = 0;
+var g_nw_n: i64 = 0;
+
+var g_nil_seq: i64 = 0;
+var g_pool_buf: i64 = 0;
+var g_pool_len: i64 = 0;
+var g_pool_cap: i64 = 0;
+
+fn n_get(b: i64, i: i64) -> i64 { return load_u64(b + i * 8); }
+fn n_set(b: i64, i: i64, v: i64) -> void { store_u64(b + i * 8, v); }
+
+fn n_alloc(cnt: i64) -> i64 {
+    let bytes: i64 = ((cnt * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(bytes);
+    memset(p, 0, bytes);
+    return p;
+}
+
+fn n_init() -> void {
+    if g_n_inited == 0 {
+        g_opt_bp = n_alloc(MAX_OPTS); g_opt_bl = n_alloc(MAX_OPTS);
+        g_opt_mp = n_alloc(MAX_OPTS); g_opt_ml = n_alloc(MAX_OPTS);
+        g_sf_sp = n_alloc(MAX_FIELDS); g_sf_sl = n_alloc(MAX_FIELDS);
+        g_sf_fp = n_alloc(MAX_FIELDS); g_sf_fl = n_alloc(MAX_FIELDS);
+        g_sf_tp = n_alloc(MAX_FIELDS); g_sf_tl = n_alloc(MAX_FIELDS);
+        g_sf_opt = n_alloc(MAX_FIELDS);
+        g_fn_np = n_alloc(MAX_FNS); g_fn_nl = n_alloc(MAX_FNS);
+        g_fn_tp = n_alloc(MAX_FNS); g_fn_tl = n_alloc(MAX_FNS);
+        g_lv_np = n_alloc(MAX_LOCS); g_lv_nl = n_alloc(MAX_LOCS);
+        g_lv_tp = n_alloc(MAX_LOCS); g_lv_tl = n_alloc(MAX_LOCS);
+        g_nw_op = n_alloc(64); g_nw_ol = n_alloc(64);
+        g_nw_ap = n_alloc(64); g_nw_al = n_alloc(64);
+        g_nw_dep = n_alloc(64);
+        g_pool_cap = PAGE_SIZE * 4;
+        g_pool_buf = alloc_pages(g_pool_cap);
+        g_n_inited = 1;
+    }
+    g_opt_n = 0;
+    g_sf_n = 0;
+    g_fn_n = 0;
+    g_lv_n = 0;
+    g_nw_n = 0;
+    g_nil_seq = 0;
+    g_pool_len = 0;
+}
+
+fn pool_copy(p: i64, l: i64) -> i64 {
+    if g_pool_len + l + 2 > g_pool_cap { return p; }
+    let dst: i64 = g_pool_buf + g_pool_len;
+    var i: i64 = 0;
+    while i < l {
+        store_u8(dst + i, load_u8(p + i));
+        i += 1;
+    }
+    store_u8(dst + l, 0);
+    g_pool_len += l + 1;
+    return dst;
+}
+
+fn n_is_ws(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn n_is_id_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+fn n_is_id_char(c: i64) -> bool {
+    return n_is_id_start(c) || (c >= '0' && c <= '9');
+}
+
+fn n_skip_str(src: i64, len: i64, pos: i64) -> i64 {
+    let q: i64 = load_u8(src + pos);
+    var i: i64 = pos + 1;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '\\' && i + 1 < len { i += 2; continue; }
+        if c == q { return i + 1; }
+        i += 1;
+    }
+    return len;
+}
+
+fn n_skip_ws_cmt(src: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if n_is_ws(c) { i += 1; continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            i += 2;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+fn n_eq_lit(p: i64, l: i64, lit: []u8) -> bool {
+    return raw_eq(p, l, lit.ptr as i64, lit.len as i64);
+}
+
+// Fast check: does source use nil, ?., ??, or optional type T?
+fn has_nil_syntax(src: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' { i = n_skip_str(src, len, i); continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        if c == '?' && i + 1 < len {
+            let nxt: i64 = load_u8(src + i + 1);
+            if nxt == '.' || nxt == '?' { return true; }
+        }
+        if n_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && n_is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+            if n_eq_lit(src + ws, wl, "nil") { return true; }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Register an optional base type T and return index in g_opt_*
+fn register_opt_type(bp: i64, bl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_opt_n {
+        if raw_eq(n_get(g_opt_bp, i), n_get(g_opt_bl, i), bp, bl) {
+            return i;
+        }
+        i += 1;
+    }
+    if g_opt_n >= MAX_OPTS { return 0; }
+    let idx: i64 = g_opt_n;
+    g_opt_n += 1;
+    let cp: i64 = pool_copy(bp, bl);
+    n_set(g_opt_bp, idx, cp);
+    n_set(g_opt_bl, idx, bl);
+
+    // Mangle: []u8 -> __Opt_slice_u8, T -> __Opt_T
+    var msb: StringBuilder = StringBuilder.create_with_cap(bl + 16);
+    msb.append("__Opt_");
+    if n_eq_lit(bp, bl, "[]u8") {
+        msb.append("slice_u8");
+    } else {
+        var k: i64 = 0;
+        while k < bl {
+            let ch: i64 = load_u8(bp + k);
+            if n_is_id_char(ch) { msb.append_byte(ch); }
+            else { msb.append_byte('_'); }
+            k += 1;
+        }
+    }
+    let mp: i64 = pool_copy(msb.buf, msb.len);
+    n_set(g_opt_mp, idx, mp);
+    n_set(g_opt_ml, idx, msb.len);
+    msb.destroy();
+    return idx;
+}
+
+fn emit_zero_val(mut out: StringBuilder, tp: i64, tl: i64) -> void {
+    if n_eq_lit(tp, tl, "i64") || n_eq_lit(tp, tl, "u8") || n_eq_lit(tp, tl, "i32") {
+        out.append_byte('0');
+        return;
+    }
+    if n_eq_lit(tp, tl, "bool") {
+        out.append("false");
+        return;
+    }
+    if n_eq_lit(tp, tl, "[]u8") {
+        out.append("\"\"");
+        return;
+    }
+    // Check if known struct/class in current module
+    var found: bool = false;
+    var i: i64 = 0;
+    while i < g_sf_n {
+        if raw_eq(n_get(g_sf_sp, i), n_get(g_sf_sl, i), tp, tl) {
+            found = true;
+            break;
+        }
+        i += 1;
+    }
+    if found {
+        out.append_raw(tp, tl);
+        out.append(" { ");
+        var first: bool = true;
+        i = 0;
+        while i < g_sf_n {
+            if raw_eq(n_get(g_sf_sp, i), n_get(g_sf_sl, i), tp, tl) {
+                if !first { out.append(", "); }
+                first = false;
+                out.append_raw(n_get(g_sf_fp, i), n_get(g_sf_fl, i));
+                out.append(": ");
+                let ftp: i64 = n_get(g_sf_tp, i);
+                let ftl: i64 = n_get(g_sf_tl, i);
+                if n_get(g_sf_opt, i) == 1 {
+                    let oidx: i64 = register_opt_type(ftp, ftl);
+                    out.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                    out.append(" { has_val: 0, val: ");
+                    emit_zero_val(out, ftp, ftl);
+                    out.append(" }");
+                } else {
+                    emit_zero_val(out, ftp, ftl);
+                }
+            }
+            i += 1;
+        }
+        out.append(" }");
+        return;
+    }
+    out.append_byte('0');
+}
+
+fn emit_opt_nil(mut out: StringBuilder, tp: i64, tl: i64) -> void {
+    let oidx: i64 = register_opt_type(tp, tl);
+    out.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+    out.append(" { has_val: 0, val: ");
+    emit_zero_val(out, tp, tl);
+    out.append(" }");
+}
+
+fn emit_opt_some(mut out: StringBuilder, tp: i64, tl: i64, vp: i64, vl: i64) -> void {
+    let oidx: i64 = register_opt_type(tp, tl);
+    out.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+    out.append(" { has_val: 1, val: ");
+    out.append_raw(vp, vl);
+    out.append(" }");
+}
+
+fn add_local_opt(np: i64, nl: i64, tp: i64, tl: i64) -> void {
+    var i: i64 = 0;
+    while i < g_lv_n {
+        if raw_eq(n_get(g_lv_np, i), n_get(g_lv_nl, i), np, nl) {
+            n_set(g_lv_tp, i, tp);
+            n_set(g_lv_tl, i, tl);
+            return;
+        }
+        i += 1;
+    }
+    if g_lv_n >= MAX_LOCS { return; }
+    let idx: i64 = g_lv_n;
+    g_lv_n += 1;
+    n_set(g_lv_np, idx, pool_copy(np, nl));
+    n_set(g_lv_nl, idx, nl);
+    n_set(g_lv_tp, idx, pool_copy(tp, tl));
+    n_set(g_lv_tl, idx, tl);
+}
+
+fn find_local_opt(np: i64, nl: i64) -> i64 {
+    var i: i64 = g_lv_n - 1;
+    while i >= 0 {
+        if raw_eq(n_get(g_lv_np, i), n_get(g_lv_nl, i), np, nl) { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn find_fn_opt(np: i64, nl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_n {
+        if raw_eq(n_get(g_fn_np, i), n_get(g_fn_nl, i), np, nl) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn find_struct_field(sp: i64, sl: i64, fp: i64, fl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_sf_n {
+        if raw_eq(n_get(g_sf_sp, i), n_get(g_sf_sl, i), sp, sl) &&
+           raw_eq(n_get(g_sf_fp, i), n_get(g_sf_fl, i), fp, fl) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn find_narrowed(np: i64, nl: i64) -> i64 {
+    var i: i64 = g_nw_n - 1;
+    while i >= 0 {
+        if raw_eq(n_get(g_nw_op, i), n_get(g_nw_ol, i), np, nl) { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+// Parse a type token starting at pos: returns (base_end, full_end, is_opt)
+// Supports: T, []u8, T?, []u8?, T | nil, nil | T
+fn parse_type_span(src: i64, len: i64, pos: i64) -> (i64, i64) {
+    // Returns (base_len_packed, full_end); use helper below
+    var p: i64 = n_skip_ws_cmt(src, len, pos);
+    let start: i64 = p;
+    if p + 3 < len && load_u8(src + p) == '[' && load_u8(src + p + 1) == ']' {
+        p += 2;
+        while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
+    } else {
+        while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
+    }
+    return (start, p);
+}
+
+// Check if type at `pos` is optional (T? or T | nil); returns (opt_flag, full_end)
+// Also writes base type span into out_bp/out_bl via pointers
+fn parse_opt_type(src: i64, len: i64, pos: i64, out_bp: i64, out_bl: i64) -> (i64, i64) {
+    let (bs, be): (i64, i64) = parse_type_span(src, len, pos);
+    let bl: i64 = be - bs;
+    if bl <= 0 {
+        store_u64(out_bp, 0);
+        store_u64(out_bl, 0);
+        return (0, pos);
+    }
+    // Case 1: T?
+    if be < len && load_u8(src + be) == '?' {
+        store_u64(out_bp, src + bs);
+        store_u64(out_bl, bl);
+        return (1, be + 1);
+    }
+    // Case 2: T | nil  OR  nil | T
+    let p1: i64 = n_skip_ws_cmt(src, len, be);
+    if p1 < len && load_u8(src + p1) == '|' && (p1 + 1 >= len || load_u8(src + p1 + 1) != '|') {
+        let (bs2, be2): (i64, i64) = parse_type_span(src, len, p1 + 1);
+        let bl2: i64 = be2 - bs2;
+        if n_eq_lit(src + bs2, bl2, "nil") {
+            store_u64(out_bp, src + bs);
+            store_u64(out_bl, bl);
+            return (1, be2);
+        }
+        if n_eq_lit(src + bs, bl, "nil") && bl2 > 0 {
+            store_u64(out_bp, src + bs2);
+            store_u64(out_bl, bl2);
+            return (1, be2);
+        }
+    }
+    store_u64(out_bp, src + bs);
+    store_u64(out_bl, bl);
+    return (0, be);
+}
+
+// Pass 1: collect all struct/class fields & optional-returning function signatures
+fn scan_decls(src: i64, len: i64) -> void {
+    var i: i64 = 0;
+    var bp_box: i64 = 0;
+    var bl_box: i64 = 0;
+    let bp_ptr: i64 = &bp_box as i64;
+    let bl_ptr: i64 = &bl_box as i64;
+
+    while i < len {
+        i = n_skip_ws_cmt(src, len, i);
+        if i >= len { break; }
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' { i = n_skip_str(src, len, i); continue; }
+        if !n_is_id_start(c) { i += 1; continue; }
+
+        let ws: i64 = i;
+        while i < len && n_is_id_char(load_u8(src + i)) { i += 1; }
+        let wl: i64 = i - ws;
+
+        // struct / class Name { field: Type, ... }
+        if n_eq_lit(src + ws, wl, "struct") || n_eq_lit(src + ws, wl, "class") {
+            let ns: i64 = n_skip_ws_cmt(src, len, i);
+            var ne: i64 = ns;
+            while ne < len && n_is_id_char(load_u8(src + ne)) { ne += 1; }
+            let nl: i64 = ne - ns;
+            let lb: i64 = n_skip_ws_cmt(src, len, ne);
+            if nl > 0 && lb < len && load_u8(src + lb) == '{' {
+                var p: i64 = lb + 1;
+                var depth: i64 = 1;
+                while p < len && depth > 0 {
+                    p = n_skip_ws_cmt(src, len, p);
+                    if p >= len { break; }
+                    let ch: i64 = load_u8(src + p);
+                    if ch == '"' || ch == '\'' { p = n_skip_str(src, len, p); continue; }
+                    if ch == '{' { depth += 1; p += 1; continue; }
+                    if ch == '}' { depth -= 1; p += 1; continue; }
+                    if depth == 1 && n_is_id_start(ch) {
+                        let fs: i64 = p;
+                        while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
+                        let fl: i64 = p - fs;
+                        if n_eq_lit(src + fs, fl, "fn") || n_eq_lit(src + fs, fl, "static") {
+                            continue;
+                        }
+                        let col: i64 = n_skip_ws_cmt(src, len, p);
+                        if col < len && load_u8(src + col) == ':' {
+                            let (is_opt, tend): (i64, i64) = parse_opt_type(src, len, col + 1, bp_ptr, bl_ptr);
+                            if g_sf_n < MAX_FIELDS && bl_box > 0 {
+                                let idx: i64 = g_sf_n;
+                                g_sf_n += 1;
+                                n_set(g_sf_sp, idx, src + ns);
+                                n_set(g_sf_sl, idx, nl);
+                                n_set(g_sf_fp, idx, src + fs);
+                                n_set(g_sf_fl, idx, fl);
+                                n_set(g_sf_tp, idx, bp_box);
+                                n_set(g_sf_tl, idx, bl_box);
+                                n_set(g_sf_opt, idx, is_opt);
+                                if is_opt == 1 { register_opt_type(bp_box, bl_box); }
+                            }
+                            p = tend;
+                            continue;
+                        }
+                    } else {
+                        p += 1;
+                    }
+                }
+                i = p;
+                continue;
+            }
+        }
+
+        // fn name(...) -> Type?
+        if n_eq_lit(src + ws, wl, "fn") {
+            let ns: i64 = n_skip_ws_cmt(src, len, i);
+            var ne: i64 = ns;
+            while ne < len && n_is_id_char(load_u8(src + ne)) { ne += 1; }
+            let nl: i64 = ne - ns;
+            var p: i64 = n_skip_ws_cmt(src, len, ne);
+            if nl > 0 && p < len && load_u8(src + p) == '(' {
+                var pd: i64 = 1;
+                p += 1;
+                while p < len && pd > 0 {
+                    let ch: i64 = load_u8(src + p);
+                    if ch == '(' { pd += 1; }
+                    else if ch == ')' { pd -= 1; }
+                    p += 1;
+                }
+                p = n_skip_ws_cmt(src, len, p);
+                if p + 1 < len && load_u8(src + p) == '-' && load_u8(src + p + 1) == '>' {
+                    let (is_opt, tend): (i64, i64) = parse_opt_type(src, len, p + 2, bp_ptr, bl_ptr);
+                    if is_opt == 1 && g_fn_n < MAX_FNS && bl_box > 0 {
+                        let idx: i64 = g_fn_n;
+                        g_fn_n += 1;
+                        n_set(g_fn_np, idx, src + ns);
+                        n_set(g_fn_nl, idx, nl);
+                        n_set(g_fn_tp, idx, bp_box);
+                        n_set(g_fn_tl, idx, bl_box);
+                        register_opt_type(bp_box, bl_box);
+                    }
+                    i = tend;
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+// Lower an expression slice, emitting any prefix statements into `pre` and the lowered expr into `expr_out`.
+// Also returns (res_is_opt, res_tp, res_tl) via out pointers.
+fn lower_expr_slice(ep: i64, el: i64, mut pre: StringBuilder, mut expr_out: StringBuilder,
+                    out_is_opt: i64, out_tp: i64, out_tl: i64) -> void {
+    // Trim outer whitespace
+    var s: i64 = 0;
+    var e: i64 = el;
+    while s < e && n_is_ws(load_u8(ep + s)) { s += 1; }
+    while e > s && n_is_ws(load_u8(ep + e - 1)) { e -= 1; }
+    let p: i64 = ep + s;
+    let l: i64 = e - s;
+
+    store_u64(out_is_opt, 0);
+    store_u64(out_tp, 0);
+    store_u64(out_tl, 0);
+
+    // 1. Check for top-level `??` (right-associative or left-to-right split)
+    var qq_pos: i64 = -1;
+    var pd: i64 = 0;
+    var bd: i64 = 0;
+    var i: i64 = 0;
+    while i + 1 < l {
+        let ch: i64 = load_u8(p + i);
+        if ch == '"' || ch == '\'' { i = n_skip_str(p, l, i); continue; }
+        if ch == '(' || ch == '[' { pd += 1; }
+        else if ch == ')' || ch == ']' { if pd > 0 { pd -= 1; } }
+        else if ch == '{' { bd += 1; }
+        else if ch == '}' { if bd > 0 { bd -= 1; } }
+        else if pd == 0 && bd == 0 && ch == '?' && load_u8(p + i + 1) == '?' {
+            qq_pos = i;
+            break;
+        }
+        i += 1;
+    }
+
+    if qq_pos > 0 {
+        var lhs_expr: StringBuilder = StringBuilder.create_with_cap(64);
+        var l_opt: i64 = 0;
+        var l_tp: i64 = 0;
+        var l_tl: i64 = 0;
+        lower_expr_slice(p, qq_pos, pre, lhs_expr, &l_opt as i64, &l_tp as i64, &l_tl as i64);
+
+        var rhs_pre: StringBuilder = StringBuilder.create_with_cap(64);
+        var rhs_expr: StringBuilder = StringBuilder.create_with_cap(64);
+        var r_opt: i64 = 0;
+        var r_tp: i64 = 0;
+        var r_tl: i64 = 0;
+        lower_expr_slice(p + qq_pos + 2, l - (qq_pos + 2), rhs_pre, rhs_expr, &r_opt as i64, &r_tp as i64, &r_tl as i64);
+
+        // Determine base type T (from lhs if known, else i64)
+        var bt_p: i64 = l_tp;
+        var bt_l: i64 = l_tl;
+        if bt_l <= 0 {
+            let def_t: []u8 = "i64";
+            bt_p = def_t.ptr as i64;
+            bt_l = 3;
+        }
+        let oidx: i64 = register_opt_type(bt_p, bt_l);
+        let seq: i64 = g_nil_seq;
+        g_nil_seq += 1;
+
+        // Evaluate LHS once into __nc_s_<seq>
+        pre.append("let __nc_s_"); pre.append_i64(seq); pre.append(": ");
+        pre.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+        pre.append(" = "); pre.append(lhs_expr.as_slice()); pre.append(";\n");
+
+        if r_opt == 1 {
+            // Chained optional: opt1 ?? opt2 -> produces __Opt_T
+            pre.append("var __nc_v_"); pre.append_i64(seq); pre.append(": ");
+            pre.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+            pre.append(" = __nc_s_"); pre.append_i64(seq); pre.append(";\n");
+            pre.append("if (__nc_s_"); pre.append_i64(seq); pre.append(".has_val == 0) {\n");
+            pre.append(rhs_pre.as_slice());
+            pre.append("__nc_v_"); pre.append_i64(seq); pre.append(" = ");
+            pre.append(rhs_expr.as_slice()); pre.append(";\n}\n");
+            store_u64(out_is_opt, 1);
+        } else {
+            // Unwrapped: opt ?? fallback -> produces T
+            pre.append("var __nc_v_"); pre.append_i64(seq); pre.append(": ");
+            pre.append_raw(bt_p, bt_l); pre.append(" = ");
+            emit_zero_val(pre, bt_p, bt_l); pre.append(";\n");
+            pre.append("if (__nc_s_"); pre.append_i64(seq); pre.append(".has_val != 0) {\n");
+            pre.append("__nc_v_"); pre.append_i64(seq); pre.append(" = __nc_s_"); pre.append_i64(seq); pre.append(".val;\n");
+            pre.append("} else {\n");
+            pre.append(rhs_pre.as_slice());
+            pre.append("__nc_v_"); pre.append_i64(seq); pre.append(" = ");
+            pre.append(rhs_expr.as_slice()); pre.append(";\n}\n");
+            store_u64(out_is_opt, 0);
+        }
+        store_u64(out_tp, bt_p);
+        store_u64(out_tl, bt_l);
+
+        expr_out.append("__nc_v_"); expr_out.append_i64(seq);
+        lhs_expr.destroy();
+        rhs_pre.destroy();
+        rhs_expr.destroy();
+        return;
+    }
+
+    // 2. Check for optional chaining `a?.b?.c`
+    var qd_pos: i64 = -1;
+    pd = 0; bd = 0; i = 0;
+    while i + 1 < l {
+        let ch: i64 = load_u8(p + i);
+        if ch == '"' || ch == '\'' { i = n_skip_str(p, l, i); continue; }
+        if ch == '(' || ch == '[' { pd += 1; }
+        else if ch == ')' || ch == ']' { if pd > 0 { pd -= 1; } }
+        else if ch == '{' { bd += 1; }
+        else if ch == '}' { if bd > 0 { bd -= 1; } }
+        else if pd == 0 && bd == 0 && ch == '?' && load_u8(p + i + 1) == '.' {
+            qd_pos = i;
+            break;
+        }
+        i += 1;
+    }
+
+    if qd_pos > 0 {
+        // Parse root identifier (before first `?.`)
+        var re: i64 = qd_pos;
+        while re > 0 && n_is_ws(load_u8(p + re - 1)) { re -= 1; }
+        let li: i64 = find_local_opt(p, re);
+        if li >= 0 {
+            var cur_var: StringBuilder = StringBuilder.create_with_cap(32);
+            cur_var.append_raw(p, re);
+            var cur_tp: i64 = n_get(g_lv_tp, li);
+            var cur_tl: i64 = n_get(g_lv_tl, li);
+            var pos: i64 = qd_pos;
+
+            while pos + 1 < l && load_u8(p + pos) == '?' && load_u8(p + pos + 1) == '.' {
+                pos += 2;
+                let fs: i64 = pos;
+                while pos < l && n_is_id_char(load_u8(p + pos)) { pos += 1; }
+                let fl: i64 = pos - fs;
+                let fi: i64 = find_struct_field(cur_tp, cur_tl, p + fs, fl);
+                var next_tp: i64 = 0;
+                var next_tl: i64 = 0;
+                var next_is_opt: i64 = 0;
+                if fi >= 0 {
+                    next_tp = n_get(g_sf_tp, fi);
+                    next_tl = n_get(g_sf_tl, fi);
+                    next_is_opt = n_get(g_sf_opt, fi);
+                } else {
+                    let def_t2: []u8 = "i64";
+                    next_tp = def_t2.ptr as i64;
+                    next_tl = 3;
+                }
+                let oidx: i64 = register_opt_type(next_tp, next_tl);
+                let seq: i64 = g_nil_seq;
+                g_nil_seq += 1;
+
+                pre.append("var __oc_"); pre.append_i64(seq); pre.append(": ");
+                pre.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                pre.append(" = ");
+                emit_opt_nil(pre, next_tp, next_tl);
+                pre.append(";\nif ("); pre.append(cur_var.as_slice()); pre.append(".has_val != 0) {\n");
+                pre.append("    let __ov_"); pre.append_i64(seq); pre.append(": ");
+                pre.append_raw(cur_tp, cur_tl); pre.append(" = ");
+                pre.append(cur_var.as_slice()); pre.append(".val;\n");
+                if next_is_opt == 1 {
+                    pre.append("    __oc_"); pre.append_i64(seq); pre.append(" = __ov_");
+                    pre.append_i64(seq); pre.append_byte('.'); pre.append_raw(p + fs, fl);
+                    pre.append(";\n}\n");
+                } else {
+                    pre.append("    __oc_"); pre.append_i64(seq); pre.append(" = ");
+                    pre.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                    pre.append(" { has_val: 1, val: __ov_"); pre.append_i64(seq);
+                    pre.append_byte('.'); pre.append_raw(p + fs, fl); pre.append(" };\n}\n");
+                }
+
+                cur_var.clear();
+                cur_var.append("__oc_");
+                cur_var.append_i64(seq);
+                cur_tp = next_tp;
+                cur_tl = next_tl;
+            }
+
+            store_u64(out_is_opt, 1);
+            store_u64(out_tp, cur_tp);
+            store_u64(out_tl, cur_tl);
+            expr_out.append(cur_var.as_slice());
+            cur_var.destroy();
+            return;
+        }
+    }
+
+    // 3. Check if expression is a bare optional variable or call to optional-returning function
+    var is_single_id: bool = l > 0 && n_is_id_start(load_u8(p));
+    if is_single_id {
+        var k: i64 = 1;
+        while k < l {
+            if !n_is_id_char(load_u8(p + k)) { is_single_id = false; break; }
+            k += 1;
+        }
+    }
+    if is_single_id {
+        let nw: i64 = find_narrowed(p, l);
+        if nw >= 0 {
+            expr_out.append_raw(n_get(g_nw_ap, nw), n_get(g_nw_al, nw));
+            return;
+        }
+        let li: i64 = find_local_opt(p, l);
+        if li >= 0 {
+            store_u64(out_is_opt, 1);
+            store_u64(out_tp, n_get(g_lv_tp, li));
+            store_u64(out_tl, n_get(g_lv_tl, li));
+            expr_out.append_raw(p, l);
+            return;
+        }
+    }
+
+    // Check if expression is `fn_name(...)` where fn_name returns T?
+    if l > 2 && n_is_id_start(load_u8(p)) {
+        var k: i64 = 0;
+        while k < l && n_is_id_char(load_u8(p + k)) { k += 1; }
+        let lp_idx: i64 = n_skip_ws_cmt(p, l, k);
+        if lp_idx < l && load_u8(p + lp_idx) == '(' && load_u8(p + l - 1) == ')' {
+            let fi: i64 = find_fn_opt(p, k);
+            if fi >= 0 {
+                store_u64(out_is_opt, 1);
+                store_u64(out_tp, n_get(g_fn_tp, fi));
+                store_u64(out_tl, n_get(g_fn_tl, fi));
+            }
+        }
+    }
+
+    // 4. General inline lowering inside expression:
+    //    - `x == nil` -> `(x.has_val == 0)`
+    //    - `x != nil` -> `(x.has_val != 0)`
+    //    - `x!` -> `x.val` (when x is optional local)
+    //    - narrowed var `x` -> `__nw_<id>`
+    i = 0;
+    while i < l {
+        let ch: i64 = load_u8(p + i);
+        if ch == '"' || ch == '\'' {
+            let end_s: i64 = n_skip_str(p, l, i);
+            expr_out.append_raw(p + i, end_s - i);
+            i = end_s;
+            continue;
+        }
+        if n_is_id_start(ch) {
+            let ws: i64 = i;
+            while i < l && n_is_id_char(load_u8(p + i)) { i += 1; }
+            let wl: i64 = i - ws;
+
+            // Check `ident == nil` or `ident != nil`
+            let op_pos: i64 = n_skip_ws_cmt(p, l, i);
+            if op_pos + 1 < l && ((load_u8(p + op_pos) == '=' && load_u8(p + op_pos + 1) == '=') ||
+                                  (load_u8(p + op_pos) == '!' && load_u8(p + op_pos + 1) == '=')) {
+                let rhs_s: i64 = n_skip_ws_cmt(p, l, op_pos + 2);
+                var rhs_e: i64 = rhs_s;
+                while rhs_e < l && n_is_id_char(load_u8(p + rhs_e)) { rhs_e += 1; }
+                if n_eq_lit(p + rhs_s, rhs_e - rhs_s, "nil") {
+                    let is_eq: bool = load_u8(p + op_pos) == '=';
+                    expr_out.append_byte('(');
+                    expr_out.append_raw(p + ws, wl);
+                    if is_eq { expr_out.append(".has_val == 0)"); }
+                    else { expr_out.append(".has_val != 0)"); }
+                    i = rhs_e;
+                    continue;
+                }
+            }
+
+            // Check postfix force-unwrap `x!` (not `!=`)
+            if i < l && load_u8(p + i) == '!' && (i + 1 >= l || load_u8(p + i + 1) != '=') {
+                if find_local_opt(p + ws, wl) >= 0 {
+                    expr_out.append_raw(p + ws, wl);
+                    expr_out.append(".val");
+                    i += 1;
+                    continue;
+                }
+            }
+
+            // Check struct literal optional field: `field: nil` or `field: expr`
+            let col_p: i64 = n_skip_ws_cmt(p, l, i);
+            if col_p < l && load_u8(p + col_p) == ':' && (ws == 0 || load_u8(p + ws - 1) != '.') {
+                var match_fi: i64 = -1;
+                var k: i64 = 0;
+                while k < g_sf_n {
+                    if n_get(g_sf_opt, k) == 1 && raw_eq(n_get(g_sf_fp, k), n_get(g_sf_fl, k), p + ws, wl) {
+                        match_fi = k;
+                        break;
+                    }
+                    k += 1;
+                }
+                if match_fi >= 0 {
+                    let vs: i64 = n_skip_ws_cmt(p, l, col_p + 1);
+                    var ve: i64 = vs;
+                    var bd3: i64 = 0; var pd3: i64 = 0;
+                    while ve < l {
+                        let ch3: i64 = load_u8(p + ve);
+                        if ch3 == '"' || ch3 == '\'' { ve = n_skip_str(p, l, ve); continue; }
+                        if ch3 == '{' { bd3 += 1; }
+                        else if ch3 == '}' { if bd3 == 0 { break; } bd3 -= 1; }
+                        else if ch3 == '(' || ch3 == '[' { pd3 += 1; }
+                        else if ch3 == ')' || ch3 == ']' { if pd3 > 0 { pd3 -= 1; } }
+                        else if ch3 == ',' && bd3 == 0 && pd3 == 0 { break; }
+                        ve += 1;
+                    }
+                    var vtrim: i64 = ve;
+                    while vtrim > vs && n_is_ws(load_u8(p + vtrim - 1)) { vtrim -= 1; }
+                    let ftp: i64 = n_get(g_sf_tp, match_fi);
+                    let ftl: i64 = n_get(g_sf_tl, match_fi);
+                    if n_eq_lit(p + vs, vtrim - vs, "nil") {
+                        expr_out.append_raw(p + ws, wl);
+                        expr_out.append(": ");
+                        emit_opt_nil(expr_out, ftp, ftl);
+                        i = ve;
+                        continue;
+                    } else if find_local_opt(p + vs, vtrim - vs) < 0 {
+                        var sub_ex: StringBuilder = StringBuilder.create_with_cap(64);
+                        var sub_opt: i64 = 0; var sub_tp: i64 = 0; var sub_tl: i64 = 0;
+                        lower_expr_slice(p + vs, vtrim - vs, pre, sub_ex, &sub_opt as i64, &sub_tp as i64, &sub_tl as i64);
+                        expr_out.append_raw(p + ws, wl);
+                        expr_out.append(": ");
+                        if sub_opt == 1 {
+                            expr_out.append(sub_ex.as_slice());
+                        } else {
+                            emit_opt_some(expr_out, ftp, ftl, sub_ex.buf, sub_ex.len);
+                        }
+                        sub_ex.destroy();
+                        i = ve;
+                        continue;
+                    }
+                }
+            }
+
+            // Check narrowed variable substitution (only if not preceded by '.')
+            var preceded_by_dot: bool = false;
+            if ws > 0 && load_u8(p + ws - 1) == '.' { preceded_by_dot = true; }
+            if !preceded_by_dot {
+                let nw: i64 = find_narrowed(p + ws, wl);
+                if nw >= 0 {
+                    expr_out.append_raw(n_get(g_nw_ap, nw), n_get(g_nw_al, nw));
+                    continue;
+                }
+            }
+
+            expr_out.append_raw(p + ws, wl);
+            continue;
+        }
+        expr_out.append_byte(ch);
+        i += 1;
+    }
+}
+
+export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
+    if !has_nil_syntax(src, len) {
+        var copy: StringBuilder = StringBuilder.create_with_cap(len + 1);
+        copy.append_raw(src, len);
+        return copy;
+    }
+
+    n_init();
+    scan_decls(src, len);
+
+    var body: StringBuilder = StringBuilder.create_with_cap(len + 512);
+    var bp_box: i64 = 0;
+    var bl_box: i64 = 0;
+    let bp_ptr: i64 = &bp_box as i64;
+    let bl_ptr: i64 = &bl_box as i64;
+
+    var cur_fn_ret_opt: i64 = 0;
+    var cur_fn_ret_tp: i64 = 0;
+    var cur_fn_ret_tl: i64 = 0;
+    var brace_depth: i64 = 0;
+    var in_struct: i64 = 0;
+    var struct_depth: i64 = 0;
+    var cur_struct_p: i64 = 0;
+    var cur_struct_l: i64 = 0;
+
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' {
+            let es: i64 = n_skip_str(src, len, i);
+            body.append_raw(src + i, es - i);
+            i = es;
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            body.append_raw(src + cs, i - cs);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i;
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body.append_raw(src + cs, i - cs);
+            continue;
+        }
+
+        if c == '{' {
+            brace_depth += 1;
+            body.append_byte('{');
+            i += 1;
+            continue;
+        }
+        if c == '}' {
+            // Pop any narrowed vars at this brace depth
+            while g_nw_n > 0 && n_get(g_nw_dep, g_nw_n - 1) >= brace_depth {
+                g_nw_n -= 1;
+            }
+            if brace_depth > 0 { brace_depth -= 1; }
+            if in_struct == 1 && brace_depth < struct_depth {
+                in_struct = 0;
+            }
+            if brace_depth == 0 {
+                cur_fn_ret_opt = 0;
+                g_lv_n = 0;
+                g_nw_n = 0;
+            }
+            body.append_byte('}');
+            i += 1;
+            continue;
+        }
+
+        if n_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && n_is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+
+            // 1. struct / class declaration header
+            if n_eq_lit(src + ws, wl, "struct") || n_eq_lit(src + ws, wl, "class") {
+                body.append_raw(src + ws, wl);
+                let ns: i64 = n_skip_ws_cmt(src, len, i);
+                var ne: i64 = ns;
+                while ne < len && n_is_id_char(load_u8(src + ne)) { ne += 1; }
+                in_struct = 1;
+                struct_depth = brace_depth + 1;
+                cur_struct_p = src + ns;
+                cur_struct_l = ne - ns;
+                continue;
+            }
+
+            // 2. Field declaration inside struct/class: `field: Type?`
+            if in_struct == 1 && brace_depth == struct_depth &&
+               !n_eq_lit(src + ws, wl, "fn") && !n_eq_lit(src + ws, wl, "static") {
+                let col: i64 = n_skip_ws_cmt(src, len, i);
+                if col < len && load_u8(src + col) == ':' {
+                    let (is_opt, tend): (i64, i64) = parse_opt_type(src, len, col + 1, bp_ptr, bl_ptr);
+                    if is_opt == 1 {
+                        let oidx: i64 = register_opt_type(bp_box, bl_box);
+                        body.append_raw(src + ws, wl);
+                        body.append(": ");
+                        body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                        i = tend;
+                        continue;
+                    }
+                }
+            }
+
+            // 3. `fn name(params...) -> RetType`
+            if n_eq_lit(src + ws, wl, "fn") {
+                g_lv_n = 0;
+                g_nw_n = 0;
+                cur_fn_ret_opt = 0;
+                body.append("fn");
+                let ns: i64 = n_skip_ws_cmt(src, len, i);
+                var ne: i64 = ns;
+                while ne < len && n_is_id_char(load_u8(src + ne)) { ne += 1; }
+                let lp: i64 = n_skip_ws_cmt(src, len, ne);
+                if lp < len && load_u8(src + lp) == '(' {
+                    body.append_raw(src + i, lp + 1 - i);
+                    var p: i64 = lp + 1;
+                    while p < len && load_u8(src + p) != ')' {
+                        let p0: i64 = n_skip_ws_cmt(src, len, p);
+                        body.append_raw(src + p, p0 - p);
+                        p = p0;
+                        if p >= len || load_u8(src + p) == ')' { break; }
+                        let pns: i64 = p;
+                        while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
+                        let pnl: i64 = p - pns;
+                        body.append_raw(src + pns, pnl);
+                        let pcol: i64 = n_skip_ws_cmt(src, len, p);
+                        if pcol < len && load_u8(src + pcol) == ':' {
+                            let (is_opt, tend): (i64, i64) = parse_opt_type(src, len, pcol + 1, bp_ptr, bl_ptr);
+                            if is_opt == 1 {
+                                let oidx: i64 = register_opt_type(bp_box, bl_box);
+                                add_local_opt(src + pns, pnl, bp_box, bl_box);
+                                body.append(": ");
+                                body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                                p = tend;
+                            } else {
+                                body.append_raw(src + p, tend - p);
+                                p = tend;
+                            }
+                        }
+                        while p < len && load_u8(src + p) != ',' && load_u8(src + p) != ')' {
+                            body.append_byte(load_u8(src + p));
+                            p += 1;
+                        }
+                        if p < len && load_u8(src + p) == ',' {
+                            body.append_byte(',');
+                            p += 1;
+                        }
+                    }
+                    if p < len && load_u8(src + p) == ')' {
+                        body.append_byte(')');
+                        p += 1;
+                    }
+                    let arr_p: i64 = n_skip_ws_cmt(src, len, p);
+                    if arr_p + 1 < len && load_u8(src + arr_p) == '-' && load_u8(src + arr_p + 1) == '>' {
+                        let (is_opt, tend): (i64, i64) = parse_opt_type(src, len, arr_p + 2, bp_ptr, bl_ptr);
+                        if is_opt == 1 {
+                            let oidx: i64 = register_opt_type(bp_box, bl_box);
+                            cur_fn_ret_opt = 1;
+                            cur_fn_ret_tp = bp_box;
+                            cur_fn_ret_tl = bl_box;
+                            body.append(" -> ");
+                            body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                            i = tend;
+                            continue;
+                        }
+                    }
+                    i = p;
+                    continue;
+                }
+                continue;
+            }
+
+            // 4. `if let v = opt_var {`  OR  `if opt_var != nil {` (flow narrowing!)  OR  `if expr {`
+            if brace_depth > 0 && n_eq_lit(src + ws, wl, "if") {
+                let p1: i64 = n_skip_ws_cmt(src, len, i);
+                // Case 4a: `if let v = opt_var {`
+                if p1 + 3 < len && n_eq_lit(src + p1, 3, "let") && !n_is_id_char(load_u8(src + p1 + 3)) {
+                    let vs: i64 = n_skip_ws_cmt(src, len, p1 + 3);
+                    var ve: i64 = vs;
+                    while ve < len && n_is_id_char(load_u8(src + ve)) { ve += 1; }
+                    let eqp: i64 = n_skip_ws_cmt(src, len, ve);
+                    if eqp < len && load_u8(src + eqp) == '=' && load_u8(src + eqp + 1) != '=' {
+                        let es: i64 = n_skip_ws_cmt(src, len, eqp + 1);
+                        var lb: i64 = es;
+                        while lb < len && load_u8(src + lb) != '{' { lb += 1; }
+                        var ee: i64 = lb;
+                        while ee > es && n_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+                        if lb < len {
+                            var pre: StringBuilder = StringBuilder.create_with_cap(64);
+                            var ex: StringBuilder = StringBuilder.create_with_cap(64);
+                            var e_opt: i64 = 0; var e_tp: i64 = 0; var e_tl: i64 = 0;
+                            lower_expr_slice(src + es, ee - es, pre, ex, &e_opt as i64, &e_tp as i64, &e_tl as i64);
+                            let seq: i64 = g_nil_seq;
+                            g_nil_seq += 1;
+                            body.append(pre.as_slice());
+                            if e_tp == 0 {
+                                let dt: []u8 = "i64";
+                                e_tp = dt.ptr as i64; e_tl = 3;
+                            }
+                            let oidx: i64 = register_opt_type(e_tp, e_tl);
+                            body.append("let __ifl_"); body.append_i64(seq); body.append(": ");
+                            body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                            body.append(" = "); body.append(ex.as_slice()); body.append(";\n");
+                            body.append("if (__ifl_"); body.append_i64(seq); body.append(".has_val != 0) {\n");
+                            body.append("    let "); body.append_raw(src + vs, ve - vs);
+                            body.append(": "); body.append_raw(e_tp, e_tl);
+                            body.append(" = __ifl_"); body.append_i64(seq); body.append(".val;\n");
+                            pre.destroy(); ex.destroy();
+                            brace_depth += 1;
+                            i = lb + 1;
+                            continue;
+                        }
+                    }
+                }
+
+                // Case 4b: `if <opt_var> != nil {` -> auto-narrow inside block!
+                var lb: i64 = p1;
+                var pd2: i64 = 0;
+                while lb < len {
+                    let ch2: i64 = load_u8(src + lb);
+                    if ch2 == '"' || ch2 == '\'' { lb = n_skip_str(src, len, lb); continue; }
+                    if ch2 == '(' { pd2 += 1; }
+                    else if ch2 == ')' { if pd2 > 0 { pd2 -= 1; } }
+                    else if ch2 == '{' && pd2 == 0 { break; }
+                    lb += 1;
+                }
+                if lb < len {
+                    var ce: i64 = lb;
+                    while ce > p1 && n_is_ws(load_u8(src + ce - 1)) { ce -= 1; }
+                    // Check exact pattern `<ident> != nil`
+                    var id_e: i64 = p1;
+                    while id_e < ce && n_is_id_char(load_u8(src + id_e)) { id_e += 1; }
+                    let id_l: i64 = id_e - p1;
+                    let neq_p: i64 = n_skip_ws_cmt(src, ce, id_e);
+                    let li: i64 = find_local_opt(src + p1, id_l);
+                    if li >= 0 && neq_p + 1 < ce && load_u8(src + neq_p) == '!' && load_u8(src + neq_p + 1) == '=' {
+                        let ns2: i64 = n_skip_ws_cmt(src, ce, neq_p + 2);
+                        var ne2: i64 = ns2;
+                        while ne2 < ce && n_is_id_char(load_u8(src + ne2)) { ne2 += 1; }
+                        if n_eq_lit(src + ns2, ne2 - ns2, "nil") && n_skip_ws_cmt(src, ce, ne2) >= ce {
+                            let seq: i64 = g_nil_seq;
+                            g_nil_seq += 1;
+                            var alias_sb: StringBuilder = StringBuilder.create_with_cap(16);
+                            alias_sb.append("__nw_"); alias_sb.append_i64(seq);
+                            let ap: i64 = pool_copy(alias_sb.buf, alias_sb.len);
+                            let al: i64 = alias_sb.len;
+                            alias_sb.destroy();
+
+                            body.append("if ("); body.append_raw(src + p1, id_l);
+                            body.append(".has_val != 0) {\n    let ");
+                            body.append_raw(ap, al); body.append(": ");
+                            body.append_raw(n_get(g_lv_tp, li), n_get(g_lv_tl, li));
+                            body.append(" = "); body.append_raw(src + p1, id_l); body.append(".val;\n");
+
+                            brace_depth += 1;
+                            if g_nw_n < 64 {
+                                n_set(g_nw_op, g_nw_n, pool_copy(src + p1, id_l));
+                                n_set(g_nw_ol, g_nw_n, id_l);
+                                n_set(g_nw_ap, g_nw_n, ap);
+                                n_set(g_nw_al, g_nw_n, al);
+                                n_set(g_nw_dep, g_nw_n, brace_depth);
+                                g_nw_n += 1;
+                            }
+                            i = lb + 1;
+                            continue;
+                        }
+                    }
+
+                    // Case 4c: general `if <cond> {` (lower `== nil`, `!= nil`, `?.`, `??`, narrowed vars)
+                    var pre: StringBuilder = StringBuilder.create_with_cap(64);
+                    var ex: StringBuilder = StringBuilder.create_with_cap(64);
+                    var e_opt: i64 = 0; var e_tp: i64 = 0; var e_tl: i64 = 0;
+                    lower_expr_slice(src + p1, ce - p1, pre, ex, &e_opt as i64, &e_tp as i64, &e_tl as i64);
+                    body.append(pre.as_slice());
+                    body.append("if "); body.append(ex.as_slice()); body.append(" {");
+                    pre.destroy(); ex.destroy();
+                    brace_depth += 1;
+                    i = lb + 1;
+                    continue;
+                }
+            }
+
+            // 5. `let/var name[: Type[?]] = expr;`
+            if brace_depth > 0 && (n_eq_lit(src + ws, wl, "let") || n_eq_lit(src + ws, wl, "var")) {
+                let is_var: bool = n_eq_lit(src + ws, wl, "var");
+                let ns: i64 = n_skip_ws_cmt(src, len, i);
+                if ns < len && n_is_id_start(load_u8(src + ns)) {
+                    var ne: i64 = ns;
+                    while ne < len && n_is_id_char(load_u8(src + ne)) { ne += 1; }
+                    let nl: i64 = ne - ns;
+                    var p: i64 = n_skip_ws_cmt(src, len, ne);
+                    var has_type: i64 = 0;
+                    var is_opt: i64 = 0;
+                    var decl_tp: i64 = 0;
+                    var decl_tl: i64 = 0;
+                    var raw_ts: i64 = 0;
+                    var raw_te: i64 = 0;
+                    if p < len && load_u8(src + p) == ':' {
+                        has_type = 1;
+                        raw_ts = p + 1;
+                        let (io, tend): (i64, i64) = parse_opt_type(src, len, p + 1, bp_ptr, bl_ptr);
+                        is_opt = io;
+                        decl_tp = bp_box;
+                        decl_tl = bl_box;
+                        raw_te = tend;
+                        p = n_skip_ws_cmt(src, len, tend);
+                    }
+                    if p < len && load_u8(src + p) == '=' && load_u8(src + p + 1) != '=' {
+                        let es: i64 = n_skip_ws_cmt(src, len, p + 1);
+                        // Find terminating `;` at depth 0
+                        var se: i64 = es;
+                        var bd2: i64 = 0;
+                        var pd2: i64 = 0;
+                        while se < len {
+                            let ch2: i64 = load_u8(src + se);
+                            if ch2 == '"' || ch2 == '\'' { se = n_skip_str(src, len, se); continue; }
+                            if ch2 == '{' { bd2 += 1; }
+                            else if ch2 == '}' { if bd2 > 0 { bd2 -= 1; } }
+                            else if ch2 == '(' || ch2 == '[' { pd2 += 1; }
+                            else if ch2 == ')' || ch2 == ']' { if pd2 > 0 { pd2 -= 1; } }
+                            else if ch2 == ';' && bd2 == 0 && pd2 == 0 { break; }
+                            se += 1;
+                        }
+                        if se < len {
+                            var ee: i64 = se;
+                            while ee > es && n_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+
+                            var pre: StringBuilder = StringBuilder.create_with_cap(64);
+                            var ex: StringBuilder = StringBuilder.create_with_cap(64);
+                            var e_opt: i64 = 0; var e_tp: i64 = 0; var e_tl: i64 = 0;
+                            let is_nil_lit: bool = n_eq_lit(src + es, ee - es, "nil");
+                            if !is_nil_lit {
+                                lower_expr_slice(src + es, ee - es, pre, ex, &e_opt as i64, &e_tp as i64, &e_tl as i64);
+                            }
+
+                            body.append(pre.as_slice());
+                            if is_var { body.append("var "); } else { body.append("let "); }
+                            body.append_raw(src + ns, nl);
+
+                            if is_opt == 1 {
+                                let oidx: i64 = register_opt_type(decl_tp, decl_tl);
+                                add_local_opt(src + ns, nl, decl_tp, decl_tl);
+                                body.append(": ");
+                                body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                                body.append(" = ");
+                                if is_nil_lit {
+                                    emit_opt_nil(body, decl_tp, decl_tl);
+                                } else if e_opt == 1 {
+                                    body.append(ex.as_slice());
+                                } else {
+                                    emit_opt_some(body, decl_tp, decl_tl, ex.buf, ex.len);
+                                }
+                                body.append_byte(';');
+                            } else if has_type == 0 && e_opt == 1 && e_tl > 0 {
+                                // Type-inferred optional: `let x = user?.name;`
+                                let oidx: i64 = register_opt_type(e_tp, e_tl);
+                                add_local_opt(src + ns, nl, e_tp, e_tl);
+                                body.append(": ");
+                                body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
+                                body.append(" = ");
+                                body.append(ex.as_slice());
+                                body.append_byte(';');
+                            } else {
+                                if has_type == 1 {
+                                    body.append_byte(':');
+                                    body.append_raw(src + raw_ts, raw_te - raw_ts);
+                                }
+                                body.append(" = ");
+                                body.append(ex.as_slice());
+                                body.append_byte(';');
+                            }
+                            pre.destroy(); ex.destroy();
+                            i = se + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 6. `return <expr>;` inside optional-returning function OR with `?.` / `??`
+            if brace_depth > 0 && n_eq_lit(src + ws, wl, "return") {
+                let es: i64 = n_skip_ws_cmt(src, len, i);
+                var se: i64 = es;
+                var bd2: i64 = 0; var pd2: i64 = 0;
+                while se < len {
+                    let ch2: i64 = load_u8(src + se);
+                    if ch2 == '"' || ch2 == '\'' { se = n_skip_str(src, len, se); continue; }
+                    if ch2 == '{' { bd2 += 1; }
+                    else if ch2 == '}' { if bd2 > 0 { bd2 -= 1; } }
+                    else if ch2 == '(' || ch2 == '[' { pd2 += 1; }
+                    else if ch2 == ')' || ch2 == ']' { if pd2 > 0 { pd2 -= 1; } }
+                    else if ch2 == ';' && bd2 == 0 && pd2 == 0 { break; }
+                    se += 1;
+                }
+                if se < len && se > es {
+                    var ee: i64 = se;
+                    while ee > es && n_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+                    let is_nil_lit: bool = n_eq_lit(src + es, ee - es, "nil");
+                    var pre: StringBuilder = StringBuilder.create_with_cap(64);
+                    var ex: StringBuilder = StringBuilder.create_with_cap(64);
+                    var e_opt: i64 = 0; var e_tp: i64 = 0; var e_tl: i64 = 0;
+                    if !is_nil_lit {
+                        lower_expr_slice(src + es, ee - es, pre, ex, &e_opt as i64, &e_tp as i64, &e_tl as i64);
+                    }
+                    body.append(pre.as_slice());
+                    body.append("return ");
+                    if cur_fn_ret_opt == 1 {
+                        if is_nil_lit {
+                            emit_opt_nil(body, cur_fn_ret_tp, cur_fn_ret_tl);
+                        } else if e_opt == 1 {
+                            body.append(ex.as_slice());
+                        } else {
+                            emit_opt_some(body, cur_fn_ret_tp, cur_fn_ret_tl, ex.buf, ex.len);
+                        }
+                    } else {
+                        body.append(ex.as_slice());
+                    }
+                    body.append_byte(';');
+                    pre.destroy(); ex.destroy();
+                    i = se + 1;
+                    continue;
+                }
+            }
+
+            // 7. Reassignment to optional variable: `x = nil;` or `x = expr;`
+            if brace_depth > 0 {
+                let li: i64 = find_local_opt(src + ws, wl);
+                if li >= 0 {
+                    let eqp: i64 = n_skip_ws_cmt(src, len, i);
+                    if eqp < len && load_u8(src + eqp) == '=' && load_u8(src + eqp + 1) != '=' {
+                        let es: i64 = n_skip_ws_cmt(src, len, eqp + 1);
+                        var se: i64 = es;
+                        var bd2: i64 = 0; var pd2: i64 = 0;
+                        while se < len {
+                            let ch2: i64 = load_u8(src + se);
+                            if ch2 == '"' || ch2 == '\'' { se = n_skip_str(src, len, se); continue; }
+                            if ch2 == '{' { bd2 += 1; }
+                            else if ch2 == '}' { if bd2 > 0 { bd2 -= 1; } }
+                            else if ch2 == '(' || ch2 == '[' { pd2 += 1; }
+                            else if ch2 == ')' || ch2 == ']' { if pd2 > 0 { pd2 -= 1; } }
+                            else if ch2 == ';' && bd2 == 0 && pd2 == 0 { break; }
+                            se += 1;
+                        }
+                        if se < len {
+                            var ee: i64 = se;
+                            while ee > es && n_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+                            let tp: i64 = n_get(g_lv_tp, li);
+                            let tl: i64 = n_get(g_lv_tl, li);
+                            let is_nil_lit: bool = n_eq_lit(src + es, ee - es, "nil");
+                            var pre: StringBuilder = StringBuilder.create_with_cap(64);
+                            var ex: StringBuilder = StringBuilder.create_with_cap(64);
+                            var e_opt: i64 = 0; var e_tp: i64 = 0; var e_tl: i64 = 0;
+                            if !is_nil_lit {
+                                lower_expr_slice(src + es, ee - es, pre, ex, &e_opt as i64, &e_tp as i64, &e_tl as i64);
+                            }
+                            body.append(pre.as_slice());
+                            body.append_raw(src + ws, wl);
+                            body.append(" = ");
+                            if is_nil_lit {
+                                emit_opt_nil(body, tp, tl);
+                            } else if e_opt == 1 {
+                                body.append(ex.as_slice());
+                            } else {
+                                emit_opt_some(body, tp, tl, ex.buf, ex.len);
+                            }
+                            body.append_byte(';');
+                            pre.destroy(); ex.destroy();
+                            i = se + 1;
+                            continue;
+                        }
+                    }
+
+                    // Inline `x!` force unwrap outside let/if/return
+                    if i < len && load_u8(src + i) == '!' && (i + 1 >= len || load_u8(src + i + 1) != '=') {
+                        body.append_raw(src + ws, wl);
+                        body.append(".val");
+                        i += 1;
+                        continue;
+                    }
+                }
+
+                // 8. Narrowed variable replacement inside narrowed block
+                var prev_dot: bool = false;
+                if ws > 0 && load_u8(src + ws - 1) == '.' { prev_dot = true; }
+                if !prev_dot {
+                    let nw: i64 = find_narrowed(src + ws, wl);
+                    if nw >= 0 {
+                        body.append_raw(n_get(g_nw_ap, nw), n_get(g_nw_al, nw));
+                        continue;
+                    }
+                }
+
+                // 9. Struct literal with optional field: `field: nil` or `field: val`
+                // Handled cleanly when user writes `Addr?` field inside `User { ..., addr: nil }`
+                let col_p: i64 = n_skip_ws_cmt(src, len, i);
+                if col_p < len && load_u8(src + col_p) == ':' &&
+                   (ws == 0 || load_u8(src + ws - 1) != '.') {
+                    // Check if any struct field matches `ws..wl` and is optional
+                    var match_fi: i64 = -1;
+                    var k: i64 = 0;
+                    while k < g_sf_n {
+                        if n_get(g_sf_opt, k) == 1 && raw_eq(n_get(g_sf_fp, k), n_get(g_sf_fl, k), src + ws, wl) {
+                            match_fi = k;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if match_fi >= 0 {
+                        let vs: i64 = n_skip_ws_cmt(src, len, col_p + 1);
+                        var ve: i64 = vs;
+                        var bd3: i64 = 0; var pd3: i64 = 0;
+                        while ve < len {
+                            let ch3: i64 = load_u8(src + ve);
+                            if ch3 == '"' || ch3 == '\'' { ve = n_skip_str(src, len, ve); continue; }
+                            if ch3 == '{' { bd3 += 1; }
+                            else if ch3 == '}' { if bd3 == 0 { break; } bd3 -= 1; }
+                            else if ch3 == '(' || ch3 == '[' { pd3 += 1; }
+                            else if ch3 == ')' || ch3 == ']' { if pd3 > 0 { pd3 -= 1; } }
+                            else if ch3 == ',' && bd3 == 0 && pd3 == 0 { break; }
+                            ve += 1;
+                        }
+                        var vtrim: i64 = ve;
+                        while vtrim > vs && n_is_ws(load_u8(src + vtrim - 1)) { vtrim -= 1; }
+                        let ftp: i64 = n_get(g_sf_tp, match_fi);
+                        let ftl: i64 = n_get(g_sf_tl, match_fi);
+                        if n_eq_lit(src + vs, vtrim - vs, "nil") {
+                            body.append_raw(src + ws, wl);
+                            body.append(": ");
+                            emit_opt_nil(body, ftp, ftl);
+                            i = ve;
+                            continue;
+                        } else if find_local_opt(src + vs, vtrim - vs) < 0 {
+                            body.append_raw(src + ws, wl);
+                            body.append(": ");
+                            emit_opt_some(body, ftp, ftl, src + vs, vtrim - vs);
+                            i = ve;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            body.append_raw(src + ws, wl);
+            continue;
+        }
+
+        body.append_byte(c);
+        i += 1;
+    }
+
+    if g_opt_n == 0 { return body; }
+
+    // Inject generated `struct __Opt_<T> { has_val: i64, val: <T> }` after imports
+    // Note: if <T> is a user struct declared later in the file, we emit primitive __Opt_* after imports
+    // and user-struct __Opt_* right after the struct's closing '}'? No: in Mirelia all structs are collected
+    // in Pass 1 BEFORE field offsets are finalized? Wait: Pass 1 computes field sizes in order!
+    // So user-struct __Opt_<Struct> MUST be emitted AFTER `struct <Struct> { ... }`!
+    // Simple & 100% safe: emit ALL `__Opt_*` structs right BEFORE the first `fn` / `export fn` / `export(`!
+    let bp: i64 = body.buf;
+    let bl: i64 = body.len;
+    var insert_pos: i64 = 0;
+    var k: i64 = 0;
+    var dep: i64 = 0;
+    while k < bl {
+        k = n_skip_ws_cmt(bp, bl, k);
+        if k >= bl { break; }
+        let ch: i64 = load_u8(bp + k);
+        if ch == '"' || ch == '\'' { k = n_skip_str(bp, bl, k); continue; }
+        if ch == '{' { dep += 1; k += 1; continue; }
+        if ch == '}' { if dep > 0 { dep -= 1; } k += 1; continue; }
+        if dep == 0 && n_is_id_start(ch) {
+            let ws2: i64 = k;
+            while k < bl && n_is_id_char(load_u8(bp + k)) { k += 1; }
+            let wl2: i64 = k - ws2;
+            if n_eq_lit(bp + ws2, wl2, "import") || n_eq_lit(bp + ws2, wl2, "const") {
+                while k < bl && load_u8(bp + k) != ';' { k += 1; }
+                if k < bl { k += 1; }
+                insert_pos = k;
+                continue;
+            }
+            if n_eq_lit(bp + ws2, wl2, "struct") || n_eq_lit(bp + ws2, wl2, "class") {
+                while k < bl && load_u8(bp + k) != '{' { k += 1; }
+                if k < bl {
+                    var sd: i64 = 1;
+                    k += 1;
+                    while k < bl && sd > 0 {
+                        let c3: i64 = load_u8(bp + k);
+                        if c3 == '"' || c3 == '\'' { k = n_skip_str(bp, bl, k); continue; }
+                        if c3 == '{' { sd += 1; }
+                        else if c3 == '}' { sd -= 1; }
+                        k += 1;
+                    }
+                    insert_pos = k;
+                }
+                continue;
+            }
+            if n_eq_lit(bp + ws2, wl2, "export") {
+                let nxt: i64 = n_skip_ws_cmt(bp, bl, k);
+                if nxt < bl && (n_eq_lit(bp + nxt, 6, "struct") || n_eq_lit(bp + nxt, 5, "class") || n_eq_lit(bp + nxt, 5, "const")) {
+                    continue;
+                }
+                break;
+            }
+            if n_eq_lit(bp + ws2, wl2, "fn") { break; }
+            continue;
+        }
+        k += 1;
+    }
+
+    // Also emit primitive __Opt_* right after imports (so structs with `addr: Addr?` or `age: i64?` can reference them!)
+    // Wait: if struct User has `addr: Addr?`, then `__Opt_Addr` must appear AFTER `struct Addr` and BEFORE `struct User`!
+    // Even cleaner: emit primitive `__Opt_*` after imports, and emit each struct's `__Opt_<S>` right after `struct <S> { ... }`!
+    var out: StringBuilder = StringBuilder.create_with_cap(bl + 512);
+    var emitted: i64 = n_alloc(MAX_OPTS);
+
+    // Find end of imports
+    var imp_end: i64 = 0;
+    k = 0;
+    while k < bl {
+        k = n_skip_ws_cmt(bp, bl, k);
+        if k + 6 < bl && n_eq_lit(bp + k, 6, "import") && !n_is_id_char(load_u8(bp + k + 6)) {
+            while k < bl && load_u8(bp + k) != ';' { k += 1; }
+            if k < bl { k += 1; }
+            imp_end = k;
+        } else { break; }
+    }
+
+    out.append_raw(bp, imp_end);
+    // Emit primitive optional structs right after imports
+    var oi: i64 = 0;
+    while oi < g_opt_n {
+        let obp: i64 = n_get(g_opt_bp, oi);
+        let obl: i64 = n_get(g_opt_bl, oi);
+        if n_eq_lit(obp, obl, "i64") || n_eq_lit(obp, obl, "bool") ||
+           n_eq_lit(obp, obl, "[]u8") || n_eq_lit(obp, obl, "u8") || n_eq_lit(obp, obl, "i32") {
+            out.append("\nstruct ");
+            out.append_raw(n_get(g_opt_mp, oi), n_get(g_opt_ml, oi));
+            out.append(" { has_val: i64, val: ");
+            out.append_raw(obp, obl);
+            out.append(" }\n");
+            n_set(emitted, oi, 1);
+        }
+        oi += 1;
+    }
+
+    // Walk rest of file; right after any `struct/class S { ... }`, emit `__Opt_S` if registered!
+    var cur: i64 = imp_end;
+    var scan: i64 = imp_end;
+    dep = 0;
+    while scan < bl {
+        let ch: i64 = load_u8(bp + scan);
+        if ch == '"' || ch == '\'' { scan = n_skip_str(bp, bl, scan); continue; }
+        if ch == '/' && scan + 1 < bl && load_u8(bp + scan + 1) == '/' {
+            while scan < bl && load_u8(bp + scan) != '\n' { scan += 1; }
+            continue;
+        }
+        if ch == '{' { dep += 1; scan += 1; continue; }
+        if ch == '}' { if dep > 0 { dep -= 1; } scan += 1; continue; }
+        if dep == 0 && n_is_id_start(ch) {
+            let ws3: i64 = scan;
+            while scan < bl && n_is_id_char(load_u8(bp + scan)) { scan += 1; }
+            let wl3: i64 = scan - ws3;
+            if n_eq_lit(bp + ws3, wl3, "struct") || n_eq_lit(bp + ws3, wl3, "class") {
+                let ns3: i64 = n_skip_ws_cmt(bp, bl, scan);
+                var ne3: i64 = ns3;
+                while ne3 < bl && n_is_id_char(load_u8(bp + ne3)) { ne3 += 1; }
+                let nl3: i64 = ne3 - ns3;
+                var sb3: i64 = n_skip_ws_cmt(bp, bl, ne3);
+                if sb3 < bl && load_u8(bp + sb3) == '{' {
+                    var sd: i64 = 1;
+                    sb3 += 1;
+                    while sb3 < bl && sd > 0 {
+                        let c3: i64 = load_u8(bp + sb3);
+                        if c3 == '"' || c3 == '\'' { sb3 = n_skip_str(bp, bl, sb3); continue; }
+                        if c3 == '{' { sd += 1; }
+                        else if c3 == '}' { sd -= 1; }
+                        sb3 += 1;
+                    }
+                    // Check if __Opt_<S> is registered and not yet emitted
+                    oi = 0;
+                    while oi < g_opt_n {
+                        if n_get(emitted, oi) == 0 && raw_eq(n_get(g_opt_bp, oi), n_get(g_opt_bl, oi), bp + ns3, nl3) {
+                            out.append_raw(bp + cur, sb3 - cur);
+                            cur = sb3;
+                            out.append("\nstruct ");
+                            out.append_raw(n_get(g_opt_mp, oi), n_get(g_opt_ml, oi));
+                            out.append(" { has_val: i64, val: ");
+                            out.append_raw(bp + ns3, nl3);
+                            out.append(" }\n");
+                            n_set(emitted, oi, 1);
+                            break;
+                        }
+                        oi += 1;
+                    }
+                    scan = sb3;
+                    continue;
+                }
+            }
+            continue;
+        }
+        scan += 1;
+    }
+
+    if cur < bl {
+        out.append_raw(bp + cur, bl - cur);
+    }
+    free_pages(emitted, ((MAX_OPTS * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE);
+    body.destroy();
+    return out;
+}

@@ -1,0 +1,114 @@
+// examples/nil_optional_demo.mirs
+// 端到端验证第一公民 nil、可空联合类型 (T? / T | nil)、流式非空收窄、可选链扩散 (?.) 与空值合并 (??)
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { Str } from "std/str";
+
+struct Addr {
+    city: []u8,
+    zip: i64
+}
+
+struct User {
+    name: []u8,
+    addr: Addr?
+}
+
+fn find_score(id: i64) -> i64 | nil {
+    if id == 1 { return 95; }
+    if id == 2 { return 0; } // 0 is NOT nil!
+    return nil;
+}
+
+fn find_user(id: i64) -> User? {
+    if id == 1 {
+        return User {
+            name: "Alice",
+            addr: Addr { city: "Tokyo", zip: 100 }
+        };
+    }
+    if id == 2 {
+        return User {
+            name: "Bob",
+            addr: nil
+        };
+    }
+    return nil;
+}
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. 基本 T? / T | nil、nil 赋值与 0 != nil 区分
+    var a: i64? = nil;
+    if a != nil { return fail("a should be nil"); }
+    a = 42;
+    if a == nil || a! != 42 { return fail("a after assign 42"); }
+    a = nil;
+    if a != nil { return fail("a after reassign nil"); }
+
+    let s0: i64 | nil = find_score(2); // 0, not nil
+    let s_nil: i64 | nil = find_score(999); // nil
+    if s0 == nil || s0! != 0 { return fail("0 must not be nil"); }
+    if s_nil != nil { return fail("missing score must be nil"); }
+    println("[1/5] T? / T | nil & 0 != nil OK");
+
+    // 2. 流式非空收窄 (if x != nil) 与 if let
+    let u1: User? = find_user(1);
+    var narrowed_ok: bool = false;
+    if u1 != nil {
+        // u1 在此块内自动收窄为非空 User，直接访问 u1.name！
+        if Str.eq(u1.name, "Alice") {
+            narrowed_ok = true;
+        }
+    }
+    if !narrowed_ok { return fail("if u1 != nil narrowing"); }
+
+    var iflet_val: i64 = 0;
+    if let sc = find_score(1) {
+        iflet_val = sc;
+    }
+    if iflet_val != 95 { return fail("if let unwrap"); }
+    println("[2/5] Flow narrowing (if x != nil) & if let OK");
+
+    // 3. 可选链扩散 (?.)：前面任一环为 nil，整体短路为 nil
+    let u2: User? = find_user(2); // Bob, addr == nil
+    let u3: User? = find_user(3); // nil
+
+    let c1 = u1?.addr?.city; // "Tokyo"
+    let c2 = u2?.addr?.city; // nil (addr is nil)
+    let c3 = u3?.addr?.city; // nil (u3 is nil)
+    if c1 == nil || !Str.eq(c1!, "Tokyo") { return fail("u1?.addr?.city"); }
+    if c2 != nil { return fail("u2?.addr?.city should be nil"); }
+    if c3 != nil { return fail("u3?.addr?.city should be nil"); }
+    println("[3/5] Optional chaining propagation (?.) OK");
+
+    // 4. 空值合并 (??) 与 ?. + ?? 组合
+    let city1: []u8 = u1?.addr?.city ?? "Unknown";
+    let city2: []u8 = u2?.addr?.city ?? "Unknown";
+    let city3: []u8 = u3?.addr?.city ?? "Unknown";
+    if !Str.eq(city1, "Tokyo") { return fail("city1 ??"); }
+    if !Str.eq(city2, "Unknown") { return fail("city2 ??"); }
+    if !Str.eq(city3, "Unknown") { return fail("city3 ??"); }
+
+    let fallback_score: i64 = find_score(999) ?? -1;
+    let zero_score: i64 = find_score(2) ?? -1;
+    if fallback_score != -1 || zero_score != 0 { return fail("find_score ??"); }
+    println("[4/5] Nullish coalescing (??) & ?. ?? combo OK");
+
+    // 5. 多重 ?? 链式回退 (a ?? b ?? default)
+    let first: i64? = nil;
+    let second: i64? = 77;
+    let picked: i64 = first ?? second ?? 99;
+    if picked != 77 { return fail("chained ??"); }
+    println("[5/5] Chained ?? fallback OK");
+
+    println("=== nil & Optional Demo: 5/5 PASSED! ===");
+    return 0;
+}

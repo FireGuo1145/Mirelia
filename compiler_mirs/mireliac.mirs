@@ -3518,17 +3518,21 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
         let fi: i64 = find_field(tid, fp, fl);
         let foff: i64 = arr_get(g_field_off, fi);
         let ftid: i64 = arr_get(g_field_tid, fi);
-        let fv: i64 = ll_gen_expr();
         let dp: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(dp); emit_s(" = getelementptr i8, ptr ");
         if dst_kind == 1 { emit_s("%__sret"); }
         else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
         else { ll_emit_tmp(dst_id); }
         emit_s(", i64 "); emit_i64(foff); emit_nl();
-        if ftid == 1 {
-            emit_s("  store { i64, i64 } "); ll_emit_tmp(fv); emit_s(", ptr "); ll_emit_tmp(dp); emit_line(", align 8");
+        if ftid >= 100 {
+            ll_gen_agg_into(3, dp, ftid);
         } else {
-            emit_s("  store i64 "); ll_emit_tmp(fv); emit_s(", ptr "); ll_emit_tmp(dp); emit_line(", align 8");
+            let fv: i64 = ll_gen_expr();
+            if ftid == 1 {
+                emit_s("  store { i64, i64 } "); ll_emit_tmp(fv); emit_s(", ptr "); ll_emit_tmp(dp); emit_line(", align 8");
+            } else {
+                emit_s("  store i64 "); ll_emit_tmp(fv); emit_s(", ptr "); ll_emit_tmp(dp); emit_line(", align 8");
+            }
         }
         if !accept(tk.TK_COMMA) { break; }
     }
@@ -3659,6 +3663,19 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
             let dep: i64 = find_ns(g_cur_mod, p1, l1);
             let fid: i64 = find_own_fn(dep, p2, l2);
             ll_gen_call(fid, -1, dst_kind, dst_id);
+            return;
+        }
+        let li_f: i64 = find_local(p1, l1);
+        if li_f >= 0 {
+            let ltid_f: i64 = arr_get(g_loc_tid, li_f);
+            let fi_f: i64 = find_field(ltid_f - 100, p2, l2);
+            let foff_f: i64 = arr_get(g_field_off, fi_f);
+            let ftid_f: i64 = arr_get(g_field_tid, fi_f);
+            let fsz: i64 = type_size_of(ftid_f);
+            let bp_f: i64 = ll_load_loc_ptr(li_f);
+            let sp_f: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(sp_f); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp_f); emit_s(", i64 "); emit_i64(foff_f); emit_nl();
+            ll_emit_copy_bytes(dst_kind, dst_id, 0, sp_f, fsz);
             return;
         }
     }
