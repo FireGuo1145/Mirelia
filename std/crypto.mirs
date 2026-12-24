@@ -1,10 +1,11 @@
 // std/crypto.mirs
-// 跨平台密码学工具标准库：HMAC-SHA256 (RFC 2104 / RFC 4231) 与恒定时间比较（零 libc）
+// 对标 Go crypto/hmac + crypto/subtle + pbkdf2：HMAC-SHA256、PBKDF2-SHA256、常时间比较（零 libc）
 
-import { load_u8 } from "std/cpu";
+import { load_u8, store_u8 } from "std/cpu";
 import { StringBuilder } from "std/str";
 import { Sha256 } from "std/hash";
 import { Hex } from "std/encoding";
+import { Error } from "std/err";
 
 // 恒定时间字节切片比较（抵御时序侧信道攻击，用于 Token / HMAC 签名校验）
 export fn constant_time_eq(a: []u8, b: []u8) -> bool {
@@ -22,50 +23,108 @@ export fn constant_time_eq(a: []u8, b: []u8) -> bool {
     return diff == 0;
 }
 
-export class HmacSha256 {
-    // 计算 HMAC-SHA256(key, msg) 并返回 64 位小写十六进制签名
-    static fn sign_hex(key: []u8, msg: []u8) -> StringBuilder {
-        var key_block: StringBuilder = StringBuilder.create_with_cap(64);
-        let klen: i64 = key.len as i64;
-        if klen > 64 {
-            var kh: StringBuilder = Sha256.hash_hex(key);
-            let (kraw, _) = Hex.decode(kh.as_slice());
-            key_block.append(kraw.as_slice());
-            kraw.destroy();
+export class Crypto {
+    static fn constant_time_eq(a: []u8, b: []u8) -> bool {
+        return constant_time_eq(a, b);
+    }
+
+    // 计算 SHA-256 原始 32 字节摘要
+    static fn sha256_bytes(data: []u8) -> StringBuilder {
+        var hex_sb: StringBuilder = Sha256.hash_hex(data);
+        let (raw, _e): (StringBuilder, Error) = Hex.decode(hex_sb.as_slice());
+        hex_sb.destroy();
+        return raw;
+    }
+
+    // RFC 2104 HMAC-SHA256，返回 32 字节原始 MAC
+    static fn hmac_sha256(key: []u8, data: []u8) -> StringBuilder {
+        var kblk: StringBuilder = StringBuilder.create_with_cap(64);
+        if (key.len as i64) > 64 {
+            var kh: StringBuilder = Crypto.sha256_bytes(key);
+            kblk.append(kh.as_slice());
             kh.destroy();
         } else {
-            key_block.append(key);
+            kblk.append(key);
         }
-        while key_block.len < 64 {
-            key_block.append_byte(0);
+        while kblk.len < 64 {
+            kblk.append_byte(0);
         }
 
-        // inner = SHA256((K ^ 0x36) || msg)
-        var inner_in: StringBuilder = StringBuilder.create_with_cap(64 + (msg.len as i64));
+        var inner_in: StringBuilder = StringBuilder.create_with_cap(64 + (data.len as i64));
         var i: i64 = 0;
         while i < 64 {
-            inner_in.append_byte(load_u8(key_block.buf + i) ^ 0x36);
+            inner_in.append_byte(load_u8(kblk.buf + i) ^ 0x36);
             i += 1;
         }
-        inner_in.append(msg);
-        var inner_hex: StringBuilder = Sha256.hash_hex(inner_in.as_slice());
-        let (inner_raw, _) = Hex.decode(inner_hex.as_slice());
+        inner_in.append(data);
+        var inner_hash: StringBuilder = Crypto.sha256_bytes(inner_in.as_slice());
         inner_in.destroy();
-        inner_hex.destroy();
 
-        // outer = SHA256((K ^ 0x5c) || inner_raw)
         var outer_in: StringBuilder = StringBuilder.create_with_cap(96);
         i = 0;
         while i < 64 {
-            outer_in.append_byte(load_u8(key_block.buf + i) ^ 0x5c);
+            outer_in.append_byte(load_u8(kblk.buf + i) ^ 0x5C);
             i += 1;
         }
-        outer_in.append(inner_raw.as_slice());
-        let out_hex: StringBuilder = Sha256.hash_hex(outer_in.as_slice());
+        outer_in.append(inner_hash.as_slice());
+        kblk.destroy();
+        inner_hash.destroy();
 
-        inner_raw.destroy();
+        let mac: StringBuilder = Crypto.sha256_bytes(outer_in.as_slice());
         outer_in.destroy();
-        key_block.destroy();
-        return out_hex;
+        return mac;
+    }
+
+    // RFC 2104 HMAC-SHA256，返回 64 位小写十六进制字符串
+    static fn hmac_sha256_hex(key: []u8, data: []u8) -> StringBuilder {
+        var mac: StringBuilder = Crypto.hmac_sha256(key, data);
+        let hex: StringBuilder = Hex.encode(mac.as_slice());
+        mac.destroy();
+        return hex;
+    }
+
+    // RFC 2898 PBKDF2-HMAC-SHA256（派生 32 字节密钥）
+    static fn pbkdf2_sha256(password: []u8, salt: []u8, iterations: i64) -> StringBuilder {
+        var iters: i64 = iterations;
+        if iters < 1 { iters = 1; }
+
+        var s1: StringBuilder = StringBuilder.create_with_cap((salt.len as i64) + 4);
+        s1.append(salt);
+        s1.append_byte(0);
+        s1.append_byte(0);
+        s1.append_byte(0);
+        s1.append_byte(1);
+
+        var u: StringBuilder = Crypto.hmac_sha256(password, s1.as_slice());
+        s1.destroy();
+
+        var acc: StringBuilder = StringBuilder.create_with_cap(32);
+        acc.append(u.as_slice());
+
+        var r: i64 = 1;
+        while r < iters {
+            var next_u: StringBuilder = Crypto.hmac_sha256(password, u.as_slice());
+            u.destroy();
+            var i: i64 = 0;
+            while i < 32 {
+                let x: i64 = load_u8(acc.buf + i) ^ load_u8(next_u.buf + i);
+                store_u8(acc.buf + i, x);
+                i += 1;
+            }
+            u = next_u;
+            r += 1;
+        }
+        u.destroy();
+        return acc;
+    }
+}
+
+export class HmacSha256 {
+    static fn sign_hex(key: []u8, msg: []u8) -> StringBuilder {
+        return Crypto.hmac_sha256_hex(key, msg);
+    }
+
+    static fn sign(key: []u8, msg: []u8) -> StringBuilder {
+        return Crypto.hmac_sha256(key, msg);
     }
 }

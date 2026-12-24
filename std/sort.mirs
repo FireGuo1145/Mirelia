@@ -1,7 +1,8 @@
 // std/sort.mirs
-// 跨平台排序与二分查找算法库（基于 std/vec，零 libc）
+// 跨平台排序与二分查找算法库（兼容 std/vec 与原生指针数组，零 libc）
 
 import { Vec } from "std/vec";
+import { load_u64, store_u64, load_u8, store_u8 } from "std/cpu";
 
 fn qsort_range(mut v: Vec, lo: i64, hi: i64) -> void {
     if lo >= hi { return; }
@@ -23,7 +24,64 @@ fn qsort_range(mut v: Vec, lo: i64, hi: i64) -> void {
     if i < hi { qsort_range(v, i, hi); }
 }
 
+fn insertion_sort_i64(ptr: i64, lo: i64, hi: i64) -> void {
+    var i: i64 = lo + 1;
+    while i <= hi {
+        let key: i64 = load_u64(ptr + i * 8);
+        var j: i64 = i - 1;
+        while j >= lo && load_u64(ptr + j * 8) > key {
+            store_u64(ptr + (j + 1) * 8, load_u64(ptr + j * 8));
+            j -= 1;
+        }
+        store_u64(ptr + (j + 1) * 8, key);
+        i += 1;
+    }
+}
+
+fn swap_i64(ptr: i64, a: i64, b: i64) -> void {
+    let va: i64 = load_u64(ptr + a * 8);
+    let vb: i64 = load_u64(ptr + b * 8);
+    store_u64(ptr + a * 8, vb);
+    store_u64(ptr + b * 8, va);
+}
+
+fn qsort_i64(ptr: i64, lo_in: i64, hi_in: i64) -> void {
+    var lo: i64 = lo_in;
+    var hi: i64 = hi_in;
+    while lo < hi {
+        if hi - lo < 16 {
+            insertion_sort_i64(ptr, lo, hi);
+            return;
+        }
+        let mid: i64 = lo + ((hi - lo) >> 1);
+        if load_u64(ptr + mid * 8) < load_u64(ptr + lo * 8) { swap_i64(ptr, lo, mid); }
+        if load_u64(ptr + hi * 8) < load_u64(ptr + lo * 8) { swap_i64(ptr, lo, hi); }
+        if load_u64(ptr + hi * 8) < load_u64(ptr + mid * 8) { swap_i64(ptr, mid, hi); }
+        let pivot: i64 = load_u64(ptr + mid * 8);
+
+        var i: i64 = lo;
+        var j: i64 = hi;
+        while i <= j {
+            while load_u64(ptr + i * 8) < pivot { i += 1; }
+            while load_u64(ptr + j * 8) > pivot { j -= 1; }
+            if i <= j {
+                swap_i64(ptr, i, j);
+                i += 1;
+                j -= 1;
+            }
+        }
+        if j - lo < hi - i {
+            if lo < j { qsort_i64(ptr, lo, j); }
+            lo = i;
+        } else {
+            if i < hi { qsort_i64(ptr, i, hi); }
+            hi = j;
+        }
+    }
+}
+
 export class Sort {
+    // --- Vec API ---
     static fn quicksort(mut v: Vec) -> void {
         if v.len <= 1 { return; }
         qsort_range(v, 0, v.len - 1);
@@ -63,7 +121,6 @@ export class Sort {
         return -1;
     }
 
-    // 对已排序的 Vec 原地去重，返回去重后的新长度
     static fn unique(mut v: Vec) -> i64 {
         if v.len <= 1 { return v.len; }
         var w: i64 = 1;
@@ -77,5 +134,57 @@ export class Sort {
         }
         v.len = w;
         return w;
+    }
+
+    // --- Raw slice / pointer API (Go slices parity) ---
+    static fn i64s(ptr: i64, len: i64) -> void {
+        if len <= 1 { return; }
+        qsort_i64(ptr, 0, len - 1);
+    }
+
+    static fn is_sorted_i64(ptr: i64, len: i64) -> bool {
+        var i: i64 = 1;
+        while i < len {
+            if load_u64(ptr + (i - 1) * 8) > load_u64(ptr + i * 8) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    static fn binary_search_i64(ptr: i64, len: i64, target: i64) -> (i64, bool) {
+        var lo: i64 = 0;
+        var hi: i64 = len;
+        while lo < hi {
+            let mid: i64 = lo + ((hi - lo) >> 1);
+            let v: i64 = load_u64(ptr + mid * 8);
+            if v < target { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < len && load_u64(ptr + lo * 8) == target { return (lo, true); }
+        return (lo, false);
+    }
+
+    static fn reverse_i64(ptr: i64, len: i64) -> void {
+        var i: i64 = 0;
+        var j: i64 = len - 1;
+        while i < j {
+            swap_i64(ptr, i, j);
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    static fn u8s(ptr: i64, len: i64) -> void {
+        if len <= 1 { return; }
+        var i: i64 = 1;
+        while i < len {
+            let key: i64 = load_u8(ptr + i);
+            var j: i64 = i - 1;
+            while j >= 0 && load_u8(ptr + j) > key {
+                store_u8(ptr + j + 1, load_u8(ptr + j));
+                j -= 1;
+            }
+            store_u8(ptr + j + 1, key);
+            i += 1;
+        }
     }
 }

@@ -1,5 +1,5 @@
 // std/csv.mirs
-// RFC 4180 CSV 写入与解析标准库（支持双引号字段与 "" 转义，零 libc）
+// 对标 Go encoding/csv：RFC 4180 CSV 行解析与序列化写入（支持双引号与 "" 转义，零 libc）
 
 import { load_u8, store_u8 } from "std/cpu";
 import { alloc_pages, free_pages, memcpy, PAGE_SIZE } from "std/mem";
@@ -62,6 +62,10 @@ export class CsvWriter {
         self.col += 1;
     }
 
+    fn write_field(self, val: []u8) -> void {
+        self.field(val);
+    }
+
     fn field_i64(self, val: i64) -> void {
         if self.col > 0 { self.put_byte(','); }
         var sb: StringBuilder = StringBuilder.create();
@@ -79,78 +83,90 @@ export class CsvWriter {
     }
 
     fn as_slice(self) -> []u8 { return make_slice(self.buf, self.len); }
+
     fn destroy(self) -> void {
         if self.buf != 0 {
             free_pages(self.buf, self.cap);
-            self.buf = 0; self.len = 0; self.cap = 0;
+            self.buf = 0; self.len = 0; self.cap = 0; self.col = 0;
         }
     }
 }
 
 export class Csv {
-    // 解析单行 CSV 的字段数量（正确跳过引号内的逗号）
     static fn field_count(line: []u8) -> i64 {
-        let p: i64 = line.ptr as i64;
-        let n: i64 = line.len as i64;
-        if n == 0 { return 0; }
-        var cnt: i64 = 1;
-        var in_q: bool = false;
-        var i: i64 = 0;
-        while i < n {
-            let c: i64 = load_u8(p + i);
-            if in_q {
-                if c == '"' {
-                    if i + 1 < n && load_u8(p + i + 1) == '"' { i += 2; continue; }
-                    in_q = false;
-                }
-            } else {
-                if c == '"' { in_q = true; }
-                else if c == ',' { cnt += 1; }
-            }
-            i += 1;
-        }
-        return cnt;
-    }
+        let lp: i64 = line.ptr as i64;
+        var ll: i64 = line.len as i64;
+        if ll > 0 && load_u8(lp + ll - 1) == '\n' { ll -= 1; }
+        if ll > 0 && load_u8(lp + ll - 1) == '\r' { ll -= 1; }
+        if ll == 0 { return 0; }
 
-    // 读取单行 CSV 的第 idx 个字段（自动去除外层引号并还原 "" 为 "）
-    static fn get_field(line: []u8, idx: i64) -> StringBuilder {
-        let p: i64 = line.ptr as i64;
-        let n: i64 = line.len as i64;
-        var sb: StringBuilder = StringBuilder.create_with_cap(32);
-        var cur: i64 = 0;
-        var in_q: bool = false;
+        var count: i64 = 1;
+        var in_quotes: bool = false;
         var i: i64 = 0;
-        while i < n {
-            let c: i64 = load_u8(p + i);
-            if in_q {
+        while i < ll {
+            let c: i64 = load_u8(lp + i);
+            if in_quotes {
                 if c == '"' {
-                    if i + 1 < n && load_u8(p + i + 1) == '"' {
-                        if cur == idx { sb.append_byte('"'); }
+                    if i + 1 < ll && load_u8(lp + i + 1) == '"' {
                         i += 2;
                         continue;
                     }
-                    in_q = false;
-                    i += 1;
-                    continue;
+                    in_quotes = false;
                 }
-                if cur == idx { sb.append_byte(c); }
-                i += 1;
-                continue;
+            } else {
+                if c == '"' { in_quotes = true; }
+                else if c == ',' { count += 1; }
             }
-            if c == '"' {
-                in_q = true;
-                i += 1;
-                continue;
-            }
-            if c == ',' {
-                if cur == idx { return sb; }
-                cur += 1;
-                i += 1;
-                continue;
-            }
-            if cur == idx { sb.append_byte(c); }
             i += 1;
         }
+        return count;
+    }
+
+    static fn field_at(line: []u8, target_idx: i64) -> (StringBuilder, bool) {
+        let lp: i64 = line.ptr as i64;
+        var ll: i64 = line.len as i64;
+        if ll > 0 && load_u8(lp + ll - 1) == '\n' { ll -= 1; }
+        if ll > 0 && load_u8(lp + ll - 1) == '\r' { ll -= 1; }
+
+        var sb: StringBuilder = StringBuilder.create_with_cap(64);
+        if ll == 0 || target_idx < 0 {
+            return (sb, false);
+        }
+
+        var cur_idx: i64 = 0;
+        var in_quotes: bool = false;
+        var i: i64 = 0;
+        while i < ll {
+            let c: i64 = load_u8(lp + i);
+            if in_quotes {
+                if c == '"' {
+                    if i + 1 < ll && load_u8(lp + i + 1) == '"' {
+                        if cur_idx == target_idx { sb.append_byte('"'); }
+                        i += 2;
+                        continue;
+                    }
+                    in_quotes = false;
+                } else {
+                    if cur_idx == target_idx { sb.append_byte(c); }
+                }
+            } else {
+                if c == '"' {
+                    in_quotes = true;
+                } else if c == ',' {
+                    if cur_idx == target_idx { return (sb, true); }
+                    cur_idx += 1;
+                } else {
+                    if cur_idx == target_idx { sb.append_byte(c); }
+                }
+            }
+            i += 1;
+        }
+        if cur_idx == target_idx { return (sb, true); }
+        return (sb, false);
+    }
+
+    static fn get_field(line: []u8, idx: i64) -> StringBuilder {
+        let (sb, _ok): (StringBuilder, bool) = Csv.field_at(line, idx);
         return sb;
     }
 }

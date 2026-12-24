@@ -1,0 +1,203 @@
+// std/bufio.mirs
+// 对标 Go bufio：带缓冲的文件/流读取器 BufReader（按字节/按行/按分隔符）与写入器 BufWriter（零 libc）
+
+import { pal_read, pal_write } from "target/pal_fs";
+import { load_u8, store_u8 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, PAGE_SIZE } from "std/mem";
+import { StringBuilder } from "std/str";
+import { Error, ERR_IO, ERR_EOF } from "std/err";
+
+export class BufReader {
+    fd: i64,
+    buf: i64,
+    cap: i64,
+    pos: i64,
+    end: i64,
+    eof: bool,
+
+    static fn create(fd: i64) -> BufReader {
+        return BufReader.create_with_cap(fd, PAGE_SIZE);
+    }
+
+    static fn create_with_cap(fd: i64, cap_in: i64) -> BufReader {
+        var c: i64 = cap_in;
+        if c < PAGE_SIZE { c = PAGE_SIZE; }
+        let alloc_sz: i64 = ((c + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let p: i64 = alloc_pages(alloc_sz);
+        return BufReader {
+            fd: fd,
+            buf: p,
+            cap: alloc_sz,
+            pos: 0,
+            end: 0,
+            eof: false
+        };
+    }
+
+    fn refill(self) -> (i64, Error) {
+        if self.eof { return (0, Error.ok()); }
+        let n: i64 = pal_read(self.fd, self.buf, self.cap);
+        if n < 0 {
+            return (0, Error.from_errno(n, "bufio.BufReader: read failed"));
+        }
+        if n == 0 {
+            self.eof = true;
+            self.pos = 0;
+            self.end = 0;
+            return (0, Error.ok());
+        }
+        self.pos = 0;
+        self.end = n;
+        return (n, Error.ok());
+    }
+
+    // 读取单个字节；到达 EOF 返回 (-1, Error(ERR_EOF))
+    fn read_byte(self) -> (i64, Error) {
+        if self.pos >= self.end {
+            let (n, err): (i64, Error) = self.refill();
+            if err.is_err() { return (-1, err); }
+            if n == 0 { return (-1, Error.new(ERR_EOF, "EOF")); }
+        }
+        let b: i64 = load_u8(self.buf + self.pos);
+        self.pos += 1;
+        return (b, Error.ok());
+    }
+
+    // 读取直到遇到分隔符 delim（结果不含 delim）；若已到 EOF 且未读到任何字节返回 ERR_EOF
+    fn read_until(self, delim: i64) -> (StringBuilder, Error) {
+        var sb: StringBuilder = StringBuilder.create_with_cap(128);
+        var got_any: bool = false;
+        while true {
+            if self.pos >= self.end {
+                let (n, err): (i64, Error) = self.refill();
+                if err.is_err() { return (sb, err); }
+                if n == 0 {
+                    if !got_any {
+                        return (sb, Error.new(ERR_EOF, "EOF"));
+                    }
+                    return (sb, Error.ok());
+                }
+            }
+            var scan: i64 = self.pos;
+            while scan < self.end && load_u8(self.buf + scan) != delim {
+                scan += 1;
+            }
+            let chunk: i64 = scan - self.pos;
+            if chunk > 0 {
+                sb.append_raw(self.buf + self.pos, chunk);
+                got_any = true;
+            }
+            if scan < self.end {
+                // Found delimiter
+                self.pos = scan + 1;
+                got_any = true;
+                return (sb, Error.ok());
+            }
+            self.pos = self.end;
+        }
+        return (sb, Error.ok());
+    }
+
+    // 按行读取（自动剥离末尾 \n 和可选 \r）；到达 EOF 返回 ERR_EOF
+    fn read_line(self) -> (StringBuilder, Error) {
+        var (sb, err): (StringBuilder, Error) = self.read_until('\n');
+        if err.is_err() { return (sb, err); }
+        if sb.len > 0 && load_u8(sb.buf + sb.len - 1) == '\r' {
+            sb.len -= 1;
+        }
+        return (sb, Error.ok());
+    }
+
+    fn destroy(self) -> void {
+        if self.buf != 0 && self.cap > 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.cap = 0;
+            self.pos = 0;
+            self.end = 0;
+        }
+    }
+}
+
+export class BufWriter {
+    fd: i64,
+    buf: i64,
+    cap: i64,
+    len: i64,
+
+    static fn create(fd: i64) -> BufWriter {
+        return BufWriter.create_with_cap(fd, PAGE_SIZE);
+    }
+
+    static fn create_with_cap(fd: i64, cap_in: i64) -> BufWriter {
+        var c: i64 = cap_in;
+        if c < PAGE_SIZE { c = PAGE_SIZE; }
+        let alloc_sz: i64 = ((c + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let p: i64 = alloc_pages(alloc_sz);
+        return BufWriter {
+            fd: fd,
+            buf: p,
+            cap: alloc_sz,
+            len: 0
+        };
+    }
+
+    fn flush(self) -> Error {
+        var off: i64 = 0;
+        while off < self.len {
+            let n: i64 = pal_write(self.fd, self.buf + off, self.len - off);
+            if n <= 0 {
+                return Error.new(ERR_IO, "bufio.BufWriter: flush failed");
+            }
+            off += n;
+        }
+        self.len = 0;
+        return Error.ok();
+    }
+
+    fn write_byte(self, b: i64) -> Error {
+        if self.len >= self.cap {
+            let err: Error = self.flush();
+            if err.is_err() { return err; }
+        }
+        store_u8(self.buf + self.len, b & 255);
+        self.len += 1;
+        return Error.ok();
+    }
+
+    fn write(self, data: []u8) -> Error {
+        let dp: i64 = data.ptr as i64;
+        let dl: i64 = data.len as i64;
+        var off: i64 = 0;
+        while off < dl {
+            let avail: i64 = self.cap - self.len;
+            if avail <= 0 {
+                let err: Error = self.flush();
+                if err.is_err() { return err; }
+            }
+            var chunk: i64 = dl - off;
+            let space: i64 = self.cap - self.len;
+            if chunk > space { chunk = space; }
+            memcpy(self.buf + self.len, dp + off, chunk);
+            self.len += chunk;
+            off += chunk;
+        }
+        return Error.ok();
+    }
+
+    fn write_line(self, line: []u8) -> Error {
+        let e1: Error = self.write(line);
+        if e1.is_err() { return e1; }
+        return self.write_byte('\n');
+    }
+
+    fn destroy(self) -> void {
+        if self.buf != 0 && self.cap > 0 {
+            let _e: Error = self.flush();
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.cap = 0;
+            self.len = 0;
+        }
+    }
+}

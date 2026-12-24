@@ -1,0 +1,263 @@
+// std/regexp.mirs
+// 对标 Go regexp：轻量级正则表达式引擎（支持 ^ $ . * + ? [] [^] | 与 \d \w \s 等转义，零 libc）
+
+import { load_u8 } from "std/cpu";
+import { StringBuilder, make_slice } from "std/str";
+
+fn is_digit(c: i64) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+fn is_word(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+fn is_space(c: i64) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+fn match_escape(esc: i64, ch: i64) -> bool {
+    if esc == 'd' { return is_digit(ch); }
+    if esc == 'D' { return !is_digit(ch); }
+    if esc == 'w' { return is_word(ch); }
+    if esc == 'W' { return !is_word(ch); }
+    if esc == 's' { return is_space(ch); }
+    if esc == 'S' { return !is_space(ch); }
+    if esc == 'n' { return ch == '\n'; }
+    if esc == 'r' { return ch == '\r'; }
+    if esc == 't' { return ch == '\t'; }
+    return ch == esc;
+}
+
+// 解析从 pp+pi 开始的单个原子，返回该原子结束后的下一个 pattern 索引
+fn atom_end(pp: i64, pl: i64, pi: i64) -> i64 {
+    let c: i64 = load_u8(pp + pi);
+    if c == '\\' && pi + 1 < pl {
+        return pi + 2;
+    }
+    if c == '[' {
+        var j: i64 = pi + 1;
+        if j < pl && load_u8(pp + j) == '^' { j += 1; }
+        if j < pl && load_u8(pp + j) == ']' { j += 1; }
+        while j < pl {
+            let cj: i64 = load_u8(pp + j);
+            if cj == '\\' && j + 1 < pl {
+                j += 2;
+                continue;
+            }
+            if cj == ']' { return j + 1; }
+            j += 1;
+        }
+        return pl;
+    }
+    return pi + 1;
+}
+
+// 检验字符 ch 是否匹配 pattern[pi .. aend) 处的原子
+fn match_atom(pp: i64, pi: i64, aend: i64, ch: i64) -> bool {
+    let c: i64 = load_u8(pp + pi);
+    if c == '.' {
+        return ch != '\n';
+    }
+    if c == '\\' && pi + 1 < aend {
+        return match_escape(load_u8(pp + pi + 1), ch);
+    }
+    if c == '[' {
+        var j: i64 = pi + 1;
+        var neg: bool = false;
+        if j < aend && load_u8(pp + j) == '^' {
+            neg = true;
+            j += 1;
+        }
+        let close: i64 = aend - 1;
+        var matched: bool = false;
+        while j < close {
+            let cj: i64 = load_u8(pp + j);
+            if cj == '\\' && j + 1 < close {
+                if match_escape(load_u8(pp + j + 1), ch) { matched = true; }
+                j += 2;
+                continue;
+            }
+            if j + 2 < close && load_u8(pp + j + 1) == '-' {
+                let hi: i64 = load_u8(pp + j + 2);
+                if ch >= cj && ch <= hi { matched = true; }
+                j += 3;
+                continue;
+            }
+            if ch == cj { matched = true; }
+            j += 1;
+        }
+        if neg { return !matched; }
+        return matched;
+    }
+    return ch == c;
+}
+
+// 从 text[ti..] 处匹配单分支 pattern[pi..pl)，成功返回匹配结束位置 end_ti，失败返回 -1
+fn match_here(pp: i64, pi: i64, pl: i64, tp: i64, ti: i64, tl: i64) -> i64 {
+    if pi >= pl { return ti; }
+    let c: i64 = load_u8(pp + pi);
+
+    // 末尾锚点 $
+    if c == '$' && pi + 1 == pl {
+        if ti == tl { return ti; }
+        return -1;
+    }
+
+    let aend: i64 = atom_end(pp, pl, pi);
+    var quant: i64 = 0;
+    var next_pi: i64 = aend;
+    if aend < pl {
+        let q: i64 = load_u8(pp + aend);
+        if q == '*' || q == '+' || q == '?' {
+            quant = q;
+            next_pi = aend + 1;
+        }
+    }
+
+    if quant == '*' {
+        // 贪婪匹配最大次数，再逐步回溯
+        var max_ti: i64 = ti;
+        while max_ti < tl && match_atom(pp, pi, aend, load_u8(tp + max_ti)) {
+            max_ti += 1;
+        }
+        var cur: i64 = max_ti;
+        while cur >= ti {
+            let res: i64 = match_here(pp, next_pi, pl, tp, cur, tl);
+            if res >= 0 { return res; }
+            cur -= 1;
+        }
+        return -1;
+    }
+
+    if quant == '+' {
+        if ti >= tl || !match_atom(pp, pi, aend, load_u8(tp + ti)) {
+            return -1;
+        }
+        var max_ti: i64 = ti + 1;
+        while max_ti < tl && match_atom(pp, pi, aend, load_u8(tp + max_ti)) {
+            max_ti += 1;
+        }
+        var cur: i64 = max_ti;
+        while cur >= ti + 1 {
+            let res: i64 = match_here(pp, next_pi, pl, tp, cur, tl);
+            if res >= 0 { return res; }
+            cur -= 1;
+        }
+        return -1;
+    }
+
+    if quant == '?' {
+        if ti < tl && match_atom(pp, pi, aend, load_u8(tp + ti)) {
+            let res1: i64 = match_here(pp, next_pi, pl, tp, ti + 1, tl);
+            if res1 >= 0 { return res1; }
+        }
+        return match_here(pp, next_pi, pl, tp, ti, tl);
+    }
+
+    // 普通单次原子匹配
+    if ti < tl && match_atom(pp, pi, aend, load_u8(tp + ti)) {
+        return match_here(pp, next_pi, pl, tp, ti + 1, tl);
+    }
+    return -1;
+}
+
+// 在 text[from_ti..] 上查找单个无 | 分支的匹配
+fn find_branch(pp: i64, pstart: i64, pend: i64, tp: i64, from_ti: i64, tl: i64) -> (i64, i64) {
+    if pstart < pend && load_u8(pp + pstart) == '^' {
+        if from_ti > 0 { return (-1, -1); }
+        let e: i64 = match_here(pp, pstart + 1, pend, tp, 0, tl);
+        if e >= 0 { return (0, e); }
+        return (-1, -1);
+    }
+    var pos: i64 = from_ti;
+    while pos <= tl {
+        let e: i64 = match_here(pp, pstart, pend, tp, pos, tl);
+        if e >= 0 { return (pos, e); }
+        pos += 1;
+    }
+    return (-1, -1);
+}
+
+// 查找从 from_ti 开始的最左匹配（支持顶层 | 分支）
+fn find_from(pattern: []u8, text: []u8, from_ti: i64) -> (i64, i64) {
+    let pp: i64 = pattern.ptr as i64;
+    let pl: i64 = pattern.len as i64;
+    let tp: i64 = text.ptr as i64;
+    let tl: i64 = text.len as i64;
+
+    var best_s: i64 = -1;
+    var best_e: i64 = -1;
+    var b_start: i64 = 0;
+    var in_cls: bool = false;
+    var i: i64 = 0;
+
+    while i <= pl {
+        var is_split: bool = false;
+        if i == pl {
+            is_split = true;
+        } else {
+            let c: i64 = load_u8(pp + i);
+            if c == '\\' && i + 1 < pl {
+                i += 2;
+                continue;
+            }
+            if c == '[' { in_cls = true; }
+            else if c == ']' { in_cls = false; }
+            else if c == '|' && !in_cls { is_split = true; }
+        }
+
+        if is_split {
+            let (ms, me): (i64, i64) = find_branch(pp, b_start, i, tp, from_ti, tl);
+            if ms >= 0 {
+                if best_s < 0 || ms < best_s {
+                    best_s = ms;
+                    best_e = me;
+                }
+            }
+            b_start = i + 1;
+        }
+        i += 1;
+    }
+    return (best_s, best_e);
+}
+
+export class Regex {
+    // 返回 text 中是否存在匹配 pattern 的子串
+    static fn is_match(pattern: []u8, text: []u8) -> bool {
+        let (s, _): (i64, i64) = find_from(pattern, text, 0);
+        return s >= 0;
+    }
+
+    // 返回首个匹配的字节区间 (start, end)，未找到返回 (-1, -1)
+    static fn find(pattern: []u8, text: []u8) -> (i64, i64) {
+        return find_from(pattern, text, 0);
+    }
+
+    // 替换所有非重叠匹配为 repl
+    static fn replace_all(pattern: []u8, text: []u8, repl: []u8) -> StringBuilder {
+        let tp: i64 = text.ptr as i64;
+        let tl: i64 = text.len as i64;
+        var out: StringBuilder = StringBuilder.create_with_cap(tl + 32);
+        var pos: i64 = 0;
+        while pos <= tl {
+            let (ms, me): (i64, i64) = find_from(pattern, text, pos);
+            if ms < 0 {
+                if pos < tl { out.append_raw(tp + pos, tl - pos); }
+                break;
+            }
+            if ms > pos {
+                out.append_raw(tp + pos, ms - pos);
+            }
+            out.append(repl);
+            if me == ms {
+                // 防止零宽匹配死循环
+                if me < tl { out.append_byte(load_u8(tp + me)); }
+                pos = me + 1;
+            } else {
+                pos = me;
+            }
+        }
+        return out;
+    }
+}

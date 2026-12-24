@@ -1,0 +1,133 @@
+// examples/stdlib_go_parity2_demo.mirs
+// 端到端验证第二批 Go 标准库对标模块：
+// std/bufio, std/csv, std/sort, std/crypto (HMAC-SHA256 / PBKDF2), std/regexp
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { pal_open_write, pal_open_read, pal_close } from "target/pal_fs";
+import { Fs } from "std/fs";
+import { BufReader, BufWriter } from "std/bufio";
+import { Csv, CsvWriter } from "std/csv";
+import { Sort } from "std/sort";
+import { Crypto } from "std/crypto";
+import { Hex } from "std/encoding";
+import { Regex } from "std/regexp";
+import { Str, StringBuilder } from "std/str";
+import { Error, ERR_EOF } from "std/err";
+import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
+import { load_u64, store_u64 } from "std/cpu";
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. std/bufio (BufWriter + BufReader)
+    var p_sb: StringBuilder = StringBuilder.create_with_cap(64);
+    p_sb.append("/tmp/mirelia_bufio_demo.txt");
+    let path_cstr: i64 = p_sb.to_cstr();
+
+    let wfd: i64 = pal_open_write(path_cstr);
+    if wfd < 0 { return fail("bufio open write"); }
+    var bw: BufWriter = BufWriter.create(wfd);
+    let _we1: Error = bw.write_line("alpha");
+    let _we2: Error = bw.write_line("beta\r");
+    let _we3: Error = bw.write("gamma");
+    let fl_err: Error = bw.flush();
+    bw.destroy();
+    pal_close(wfd);
+    if fl_err.is_err() { return fail("bufio flush"); }
+
+    let rfd: i64 = pal_open_read(path_cstr);
+    if rfd < 0 { return fail("bufio open read"); }
+    var br: BufReader = BufReader.create(rfd);
+    let (l1, e1): (StringBuilder, Error) = br.read_line();
+    let (l2, e2): (StringBuilder, Error) = br.read_line();
+    let (l3, e3): (StringBuilder, Error) = br.read_line();
+    let (l4, e4): (StringBuilder, Error) = br.read_line();
+    br.destroy();
+    pal_close(rfd);
+    let (_rc, _rm_err): (i64, Error) = Fs.remove_cstr(path_cstr);
+    p_sb.destroy();
+
+    if e1.is_err() || !Str.eq(l1.as_slice(), "alpha") { return fail("bufio line 1"); }
+    if e2.is_err() || !Str.eq(l2.as_slice(), "beta") { return fail("bufio line 2 CRLF"); }
+    if e3.is_err() || !Str.eq(l3.as_slice(), "gamma") { return fail("bufio line 3 no-LF"); }
+    if e4.code != ERR_EOF { return fail("bufio EOF"); }
+    l1.destroy(); l2.destroy(); l3.destroy(); l4.destroy();
+    println("[1/5] std/bufio OK");
+
+    // 2. std/csv (CsvWriter + Csv parser)
+    var cw: CsvWriter = CsvWriter.create();
+    cw.write_field("mirelia");
+    cw.write_field("fast, zero-libc");
+    cw.write_field("say \"hi\"");
+    cw.end_row();
+    let row: []u8 = cw.as_slice();
+    if Csv.field_count(row) != 3 { return fail("Csv.field_count"); }
+    let (f0, ok0): (StringBuilder, bool) = Csv.field_at(row, 0);
+    let (f1, ok1): (StringBuilder, bool) = Csv.field_at(row, 1);
+    let (f2, ok2): (StringBuilder, bool) = Csv.field_at(row, 2);
+    if !ok0 || !Str.eq(f0.as_slice(), "mirelia") { return fail("Csv field 0"); }
+    if !ok1 || !Str.eq(f1.as_slice(), "fast, zero-libc") { return fail("Csv field 1"); }
+    if !ok2 || !Str.eq(f2.as_slice(), "say \"hi\"") { return fail("Csv field 2"); }
+    f0.destroy(); f1.destroy(); f2.destroy(); cw.destroy();
+    println("[2/5] std/csv OK");
+
+    // 3. std/sort (Quicksort + BinarySearch + Reverse)
+    let arr: i64 = alloc_pages(PAGE_SIZE);
+    let n: i64 = 32;
+    var i: i64 = 0;
+    while i < n {
+        // Deterministic scrambled sequence
+        store_u64(arr + i * 8, ((i * 17 + 5) % n) * 10 - 100);
+        i += 1;
+    }
+    Sort.i64s(arr, n);
+    if !Sort.is_sorted_i64(arr, n) { return fail("Sort.i64s"); }
+    let (idx_hit, hit): (i64, bool) = Sort.binary_search_i64(arr, n, 0);
+    if !hit || load_u64(arr + idx_hit * 8) != 0 { return fail("Sort.binary_search hit"); }
+    let (idx_miss, miss): (i64, bool) = Sort.binary_search_i64(arr, n, 5);
+    if miss || idx_miss != idx_hit + 1 { return fail("Sort.binary_search miss"); }
+    Sort.reverse_i64(arr, n);
+    if load_u64(arr) < load_u64(arr + (n - 1) * 8) { return fail("Sort.reverse_i64"); }
+    free_pages(arr, PAGE_SIZE);
+    println("[3/5] std/sort OK");
+
+    // 4. std/crypto (RFC 2104 HMAC-SHA256 + RFC 6070 PBKDF2-SHA256 + ConstantTimeEq)
+    var mac_hex: StringBuilder = Crypto.hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog");
+    let expected_hmac: []u8 = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+    if !Crypto.constant_time_eq(mac_hex.as_slice(), expected_hmac) {
+        return fail("Crypto.hmac_sha256_hex RFC vector");
+    }
+    mac_hex.destroy();
+
+    var dk: StringBuilder = Crypto.pbkdf2_sha256("password", "salt", 1);
+    var dk_hex: StringBuilder = Hex.encode(dk.as_slice());
+    let expected_pbkdf2: []u8 = "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b";
+    if !Crypto.constant_time_eq(dk_hex.as_slice(), expected_pbkdf2) {
+        return fail("Crypto.pbkdf2_sha256 RFC 6070 vector");
+    }
+    dk.destroy();
+    dk_hex.destroy();
+    println("[4/5] std/crypto (HMAC-SHA256 + PBKDF2) OK");
+
+    // 5. std/regexp (Regex.is_match, find, replace_all)
+    if !Regex.is_match("^[a-z]+@[a-z]+\\.[a-z]+$", "dev@mirelia.io") { return fail("Regex email match"); }
+    if Regex.is_match("^\\d+$", "123a") { return fail("Regex negative anchor"); }
+    if !Regex.is_match("cat|dog", "my dog runs") { return fail("Regex alternation"); }
+
+    let (rs, re): (i64, i64) = Regex.find("v[0-9]+\\.[0-9]+\\.[0-9]+", "release v0.1.2-rc1 ready");
+    if rs != 8 || re != 14 { return fail("Regex.find semver"); }
+
+    var rep: StringBuilder = Regex.replace_all("\\d+", "a12b345c", "#");
+    if !Str.eq(rep.as_slice(), "a#b#c") { return fail("Regex.replace_all"); }
+    rep.destroy();
+    println("[5/5] std/regexp OK");
+
+    println("=== All 5 Go-parity Part 2 stdlib modules PASSED! ===");
+    return 0;
+}
