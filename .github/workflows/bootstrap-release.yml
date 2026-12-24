@@ -225,23 +225,30 @@ jobs:
               ln -sf lld "${STAGE_DIR}/toolchain/bin/ld64.lld"
               ln -sf lld "${STAGE_DIR}/toolchain/bin/lld-link"
               ln -sf lld "${STAGE_DIR}/toolchain/bin/wasm-ld"
+              # Bundle all non-core shared libraries (libLLVM, liblld, libedit, libffi, libtinfo, libxml2, libzstd, etc.)
+              # excluding core glibc/C++ ABI libs so bundled llc/lld run cleanly on Arch/Fedora/Debian/Ubuntu
               for orig in "${LLD_BIN}" "${LLC_BIN}"; do
-                ldd "${orig}" | awk '/libLLVM|liblld/{print $3}' | while read -r lib; do
+                ldd "${orig}" | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' | while read -r soname lib; do
+                  case "${soname}" in
+                    libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|libgcc_s.so*|libstdc++.so*|ld-linux*|linux-vdso*)
+                      continue ;;
+                  esac
                   [ -f "${lib}" ] || continue
-                  DEST="${STAGE_DIR}/toolchain/lib/$(basename "${lib}")"
+                  DEST="${STAGE_DIR}/toolchain/lib/${soname}"
                   [ -f "${DEST}" ] || cp -L "${lib}" "${DEST}"
                 done
               done
               for bin in "${STAGE_DIR}/toolchain/bin/lld" "${STAGE_DIR}/toolchain/bin/llc"; do
                 if command -v patchelf >/dev/null 2>&1; then
-                  patchelf --set-rpath '$ORIGIN/../lib' "${bin}" || true
+                  patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "${bin}" || true
                 fi
               done
               if command -v patchelf >/dev/null 2>&1; then
                 for so in "${STAGE_DIR}"/toolchain/lib/*.so*; do
-                  [ -f "${so}" ] && patchelf --set-rpath '$ORIGIN' "${so}" || true
+                  [ -f "${so}" ] && patchelf --force-rpath --set-rpath '$ORIGIN' "${so}" || true
                 done
               fi
+              ldd "${STAGE_DIR}/toolchain/bin/llc"
               "${STAGE_DIR}/toolchain/bin/ld.lld" --version
               "${STAGE_DIR}/toolchain/bin/llc" --version | head -n 2
             fi
