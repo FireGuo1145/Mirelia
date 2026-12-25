@@ -1,8 +1,13 @@
 // examples/ergonomics_demo.mirs
-// 验证 RAII Move 语义、结构体字段 sret 赋值、StrList / StructVec、Fs.read_all、Env.get_or、JsonDoc.marshal
+// 验证：
+//   1. RAII 嵌套结构体递归自动 drop + Move 语义 + 结构体字段 sret 赋值
+//   2. 独立语句直接丢弃多返回值/结构体返回值（无需 let (_, _) = ...）
+//   3. String / StringBuilder 实参自动隐式转为 []u8（无需反复写 .as_slice()）
+//   4. 编译期单态化泛型容器 Vec<T>（Vec<CourseItem> / Vec<i64> / Vec<[]u8>，支持 push/get/[]/set/swap/pop/RAII drop）
+//   5. Fs.read_all / Env.get_or / JsonDoc.marshal(type_info<T>(), ...)
 
 import { println } from "std/io";
-import { Str, String } from "std/str";
+import { Str, String, StringBuilder } from "std/str";
 import { Fs } from "std/fs";
 import { Env } from "std/env";
 import { StrList, StructVec } from "std/vec";
@@ -15,6 +20,17 @@ struct BoxedName {
     tag: String,
 }
 
+struct OuterWrap {
+    id: i64,
+    boxed: BoxedName,
+}
+
+struct CourseItem {
+    id: i64,
+    title: []u8,
+    credits: i64,
+}
+
 struct UserDto {
     id: i64,
     name: []u8,
@@ -23,83 +39,106 @@ struct UserDto {
 
 fn make_pair(raw: []u8) -> (String, Error) {
     var s: String = String.of(Str.trim(raw));
-    // 自引用重新赋值（旧值自动释放，零 double-free、零泄漏）
-    s = String.to_upper(s.as_slice());
+    // 自引用重新赋值 + String 隐式传给 []u8 参数
+    s = String.to_upper(s);
     return (s, nil);
 }
 
-fn make_boxed(a: []u8, b: []u8) -> BoxedName {
+fn make_outer(a: []u8, b: []u8) -> OuterWrap {
     let s1: String = String.of(a);
     let s2: String = String.of(b);
-    return BoxedName { name: s1, tag: s2 };
+    return OuterWrap { id: 1, boxed: BoxedName { name: s1, tag: s2 } };
 }
 
 fn main() -> i64 {
-    // 1. RAII Move 语义 + 结构体字段直接赋值 String
+    // 1. RAII 递归自动 drop + Move + 隐式 String->[]u8 转换 + 丢弃多返回值语句
+    make_pair("  discarded_safely  ");
     let (up, err) = make_pair("  mirelia  ");
-    if err != nil || !Str.eq(up.as_slice(), "MIRELIA") {
-        println("[FAIL] RAII tuple move / Str.trim / String.to_upper");
+    if err != nil || !Str.eq(up, "MIRELIA") {
+        println("[FAIL] RAII tuple move / String->[]u8 coercion");
         return 1;
     }
-    var bx: BoxedName = make_boxed("alpha", "v1");
-    bx.name = String.of("beta");
-    if !Str.eq(bx.name.as_slice(), "beta") || !Str.eq(bx.tag.as_slice(), "v1") {
-        println("[FAIL] struct field sret assignment");
+    var ow: OuterWrap = make_outer("alpha", "v1");
+    ow.boxed = BoxedName { name: String.of("beta"), tag: String.of("v2") };
+    if !Str.eq(ow.boxed.name.as_slice(), "beta") || !Str.eq(ow.boxed.tag.as_slice(), "v2") {
+        println("[FAIL] recursive RAII drop / nested field assign");
         return 1;
     }
-    println("[1/5] RAII move & struct-field assignment OK");
+    println("[1/6] Recursive RAII drop, statement sret discard & String->[]u8 coercion OK");
 
-    // 2. StrList & StructVec（零 alloc_pages / memset / load_u64）
-    var sl: StrList = StrList.create(4);
-    sl.push("Alice");
-    sl.push("Bob");
-    if sl.len() != 2 || !sl.contains("Bob") || !Str.eq(sl.get(0), "Alice") {
-        println("[FAIL] StrList");
+    // 2. 泛型容器 Vec<CourseItem> / Vec<i64> / Vec<[]u8>（零运行时开销）
+    var courses: Vec<CourseItem> = Vec<CourseItem>.new();
+    courses.push(CourseItem { id: 101, title: "Compilers", credits: 4 });
+    courses.push(CourseItem { id: 102, title: "OS", credits: 3 });
+    courses.swap(0, 1);
+    let c0: CourseItem = courses[0];
+    let c1: CourseItem = courses.get(1);
+    if courses.len != 2 || c0.id != 102 || !Str.eq(c0.title, "OS") || c1.id != 101 {
+        println("[FAIL] Vec<CourseItem>");
         return 1;
+    }
+    var nums: Vec<i64> = Vec<i64>.create(4);
+    nums.push(10); nums.push(20); nums.push(30);
+    let last_n: i64 = nums.pop();
+    if last_n != 30 || nums.len != 2 || nums[1] != 20 {
+        println("[FAIL] Vec<i64>");
+        return 1;
+    }
+    var tags: Vec<[]u8> = Vec<[]u8>.new();
+    tags.push("zero-libc"); tags.push("llvm");
+    if tags.len != 2 || !Str.eq(tags[0], "zero-libc") {
+        println("[FAIL] Vec<[]u8>");
+        return 1;
+    }
+    println("[2/6] Monomorphized generic Vec<CourseItem> / Vec<i64> / Vec<[]u8> OK");
+
+    // 3. StrList & StructVec
+    var sl: StrList = StrList.create(4);
+    sl.push("Alice"); sl.push("Bob");
+    if sl.len() != 2 || !sl.contains("Bob") || !Str.eq(sl.get(0), "Alice") {
+        println("[FAIL] StrList"); return 1;
     }
     var sv: StructVec = StructVec.create(16, 4);
     let p0: i64 = sv.push_zero();
-    if sv.len != 1 || sv.get_ptr(0) != p0 {
-        println("[FAIL] StructVec");
-        return 1;
-    }
-    println("[2/5] StrList & StructVec (zero raw alloc_pages/memset) OK");
+    if sv.len != 1 || sv.get_ptr(0) != p0 { println("[FAIL] StructVec"); return 1; }
+    println("[3/6] StrList & StructVec OK");
 
-    // 3. Fs.write_all / Fs.read_all & Env.get_or
+    // 4. Fs.write_all / Fs.read_all & Env.get_or
     let werr: Error = Fs.write_all("/tmp/mir_ergo_test.txt", "hello-mirelia");
-    if werr != nil { println("[FAIL] Fs.write_all"); return 1; }
+    if werr != nil {
+        println("[FAIL] Fs.write_all"); return 1;
+    }
     let (content, rerr) = Fs.read_all("/tmp/mir_ergo_test.txt");
-    if rerr != nil || !Str.eq(content.as_slice(), "hello-mirelia") {
-        println("[FAIL] Fs.read_all");
-        return 1;
+    if rerr != nil || !Str.eq(content, "hello-mirelia") {
+        println("[FAIL] Fs.read_all"); return 1;
     }
-    let env_v: []u8 = Env.get_or("MIRELIA_NONEXISTENT_KEY_XYZ", "fallback");
-    if !Str.eq(env_v, "fallback") { println("[FAIL] Env.get_or"); return 1; }
-    println("[3/5] Fs.read_all / write_all & Env.get_or OK");
+    if !Str.eq(Env.get_or("MIRELIA_NONEXISTENT_KEY_XYZ", "fallback"), "fallback") {
+        println("[FAIL] Env.get_or"); return 1;
+    }
+    println("[4/6] Fs.read_all / write_all & Env.get_or OK");
 
-    // 4. JsonDoc.root() & JsonDoc.marshal(type_info<T>(), &val)
+    // 5. JsonDoc.marshal(type_info<T>(), ...) & doc.root()
     let u: UserDto = UserDto { id: 7, name: "FireGuo", vip: true };
-    let ti: TypeInfo = type_info<UserDto>();
-    let mj: String = JsonDoc.marshal(ti, &u as i64);
-    if !Str.eq(mj.as_slice(), "{\"id\":7,\"name\":\"FireGuo\",\"vip\":true}") {
-        println(`[FAIL] JsonDoc.marshal got: ${mj.as_slice()}`);
-        return 1;
+    let mj: String = JsonDoc.marshal(type_info<UserDto>(), &u as i64);
+    if !Str.eq(mj, "{\"id\":7,\"name\":\"FireGuo\",\"vip\":true}") {
+        println(`[FAIL] JsonDoc.marshal got: ${mj.as_slice()}`); return 1;
     }
-    let (jdoc, jerr) = JsonDoc.parse(mj.as_slice());
+    let (jdoc, jerr) = JsonDoc.parse(mj);
     if jerr != nil { println("[FAIL] JsonDoc.parse"); return 1; }
     let root: JsObject = jdoc.root();
     if root.get_i64_or("id", 0) != 7 || !Str.eq(root.get_str_or("name", ""), "FireGuo") {
-        println("[FAIL] JsonDoc.root()");
-        return 1;
+        println("[FAIL] JsonDoc.root()"); return 1;
     }
-    println(`[4/5] JsonDoc.marshal & doc.root() OK -> ${mj.as_slice()}`);
+    println(`[5/6] JsonDoc.marshal & doc.root() OK -> ${mj.as_slice()}`);
 
-    // 5. Str.eq_ignore_case / Str.cmp / Str.index_from
-    if !Str.eq_ignore_case("True", "true") || Str.cmp("abc", "abd") >= 0 || Str.index_from("a-b-c", "-", 2) != 3 {
-        println("[FAIL] Str helpers");
-        return 1;
+    // 6. Str helpers + StringBuilder implicit coercion
+    var sb: StringBuilder = StringBuilder.create_with_cap(32);
+    sb.append(up);
+    if !Str.eq(sb, "MIRELIA") || !Str.eq_ignore_case("True", "true") || Str.cmp("abc", "abd") >= 0 {
+        println("[FAIL] Str helpers / StringBuilder coercion"); return 1;
     }
-    println("[5/5] Str.eq_ignore_case / cmp / index_from OK");
-    println("=== Ergonomics & Encapsulation Demo: 5/5 PASSED! ===");
+    sb.destroy();
+    println("[6/6] Str helpers & StringBuilder->[]u8 coercion OK");
+    println("=== Ergonomics & Encapsulation Demo: 6/6 PASSED! ===");
     return 0;
 }

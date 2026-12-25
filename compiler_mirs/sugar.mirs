@@ -11,6 +11,7 @@ import { StringBuilder, raw_eq } from "std/str";
 import { lower_operators } from "./sugar_op.mirs";
 import { lower_unions } from "./sugar_union.mirs";
 import { lower_nil_and_optionals } from "./sugar_nil.mirs";
+import { lower_generic_vecs } from "./sugar_vec.mirs";
 
 const MAX_GEN: i64 = 64;
 const MAX_MONO: i64 = 128;
@@ -2714,8 +2715,10 @@ fn lower_tier3_sugar(src: i64, len: i64) -> StringBuilder {
 export fn lower_source(src: i64, len: i64) -> StringBuilder {
     s_init();
     var s0: StringBuilder = lower_type_aliases(src, len);
-    var s0o: StringBuilder = lower_operators(s0.buf, s0.len);
+    var s0v: StringBuilder = lower_generic_vecs(s0.buf, s0.len);
     s0.destroy();
+    var s0o: StringBuilder = lower_operators(s0v.buf, s0v.len);
+    s0v.destroy();
     var s0u: StringBuilder = lower_unions(s0o.buf, s0o.len);
     s0o.destroy();
     var s0n: StringBuilder = lower_nil_and_optionals(s0u.buf, s0u.len);

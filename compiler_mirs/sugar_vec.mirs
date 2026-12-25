@@ -1,0 +1,404 @@
+// compiler_mirs/sugar_vec.mirs
+// 编译期单态化泛型容器 Vec<T> 降糖器（零运行时开销、RAII 自动释放、支持任意 struct / i64 / bool / []u8）
+//   Vec<Course>  -> struct __Vec_Course  (push / get / op [] / set / pop / swap / clear / len / drop)
+//   Vec<[]u8>    -> struct __Vec_slice_u8
+//   Vec<i64>     -> struct __Vec_i64
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+
+const MAX_VECS: i64 = 64;
+
+var g_v_inited: i64 = 0;
+var g_v_tp: i64 = 0;
+var g_v_tl: i64 = 0;
+var g_v_mp: i64 = 0;
+var g_v_ml: i64 = 0;
+var g_v_n: i64 = 0;
+var g_v_pool: i64 = 0;
+var g_v_plen: i64 = 0;
+var g_v_pcap: i64 = 0;
+
+fn v_get(b: i64, i: i64) -> i64 { return load_u64(b + i * 8); }
+fn v_set(b: i64, i: i64, val: i64) -> void { store_u64(b + i * 8, val); }
+
+fn v_alloc(cnt: i64) -> i64 {
+    let bytes: i64 = ((cnt * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(bytes);
+    memset(p, 0, bytes);
+    return p;
+}
+
+fn v_init() -> void {
+    if g_v_inited == 0 {
+        g_v_tp = v_alloc(MAX_VECS); g_v_tl = v_alloc(MAX_VECS);
+        g_v_mp = v_alloc(MAX_VECS); g_v_ml = v_alloc(MAX_VECS);
+        g_v_pcap = PAGE_SIZE * 2;
+        g_v_pool = alloc_pages(g_v_pcap);
+        g_v_inited = 1;
+    }
+    g_v_n = 0;
+    g_v_plen = 0;
+}
+
+fn v_pool_copy(p: i64, l: i64) -> i64 {
+    if g_v_plen + l + 2 > g_v_pcap { return p; }
+    let dst: i64 = g_v_pool + g_v_plen;
+    var i: i64 = 0;
+    while i < l {
+        store_u8(dst + i, load_u8(p + i));
+        i += 1;
+    }
+    store_u8(dst + l, 0);
+    g_v_plen += l + 1;
+    return dst;
+}
+
+fn v_is_ws(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn v_is_id_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+fn v_is_id_char(c: i64) -> bool {
+    return v_is_id_start(c) || (c >= '0' && c <= '9');
+}
+
+fn v_skip_str(src: i64, len: i64, pos: i64) -> i64 {
+    let q: i64 = load_u8(src + pos);
+    var i: i64 = pos + 1;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '\\' && i + 1 < len { i += 2; continue; }
+        if c == q { return i + 1; }
+        i += 1;
+    }
+    return len;
+}
+
+fn v_skip_ws_cmt(src: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if v_is_ws(c) { i += 1; continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            i += 2;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+fn v_eq_lit(p: i64, l: i64, lit: []u8) -> bool {
+    return raw_eq(p, l, lit.ptr as i64, lit.len as i64);
+}
+
+fn has_generic_vec(src: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' || c == '`' { i = v_skip_str(src, len, i); continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        if v_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && v_is_id_char(load_u8(src + i)) { i += 1; }
+            if v_eq_lit(src + ws, i - ws, "Vec") && i < len && load_u8(src + i) == '<' {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn register_vec_type(tp: i64, tl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_v_n {
+        if raw_eq(v_get(g_v_tp, i), v_get(g_v_tl, i), tp, tl) { return i; }
+        i += 1;
+    }
+    if g_v_n >= MAX_VECS { return 0; }
+    let idx: i64 = g_v_n;
+    g_v_n += 1;
+    let cp: i64 = v_pool_copy(tp, tl);
+    v_set(g_v_tp, idx, cp);
+    v_set(g_v_tl, idx, tl);
+
+    var msb: StringBuilder = StringBuilder.create_with_cap(tl + 16);
+    msb.append("__Vec_");
+    if v_eq_lit(tp, tl, "[]u8") {
+        msb.append("slice_u8");
+    } else {
+        var k: i64 = 0;
+        while k < tl {
+            let ch: i64 = load_u8(tp + k);
+            if v_is_id_char(ch) { msb.append_byte(ch); }
+            else { msb.append_byte('_'); }
+            k += 1;
+        }
+    }
+    let mp: i64 = v_pool_copy(msb.buf, msb.len);
+    v_set(g_v_mp, idx, mp);
+    v_set(g_v_ml, idx, msb.len);
+    msb.destroy();
+    return idx;
+}
+
+fn emit_vec_struct(mut out: StringBuilder, idx: i64) -> void {
+    let tp: i64 = v_get(g_v_tp, idx);
+    let tl: i64 = v_get(g_v_tl, idx);
+    let mp: i64 = v_get(g_v_mp, idx);
+    let ml: i64 = v_get(g_v_ml, idx);
+
+    let is_prim: bool = v_eq_lit(tp, tl, "i64") || v_eq_lit(tp, tl, "bool") || v_eq_lit(tp, tl, "u8") || v_eq_lit(tp, tl, "i32");
+    let is_slice: bool = v_eq_lit(tp, tl, "[]u8");
+
+    out.append("\nexport class "); out.append_raw(mp, ml); out.append(" {\n");
+    out.append("    data: i64,\n");
+    out.append("    len: i64,\n");
+    out.append("    cap: i64,\n");
+    out.append("    byte_cap: i64,\n\n");
+
+    // Helper expression for element size
+    out.append("    static fn elem_size() -> i64 {\n");
+    if is_prim {
+        out.append("        return 8;\n");
+    } else if is_slice {
+        out.append("        return 16;\n");
+    } else {
+        out.append("        return "); out.append_raw(tp, tl); out.append(".size;\n");
+    }
+    out.append("    }\n\n");
+
+    // create(init_cap)
+    out.append("    static fn create(init_cap: i64) -> "); out.append_raw(mp, ml); out.append(" {\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    out.append("        var ic: i64 = init_cap;\n");
+    out.append("        if ic < 4 { ic = 4; }\n");
+    out.append("        var need: i64 = esz * ic;\n");
+    out.append("        if need < __V_PG { need = __V_PG; }\n");
+    out.append("        let pages: i64 = ((need + __V_PG - 1) / __V_PG) * __V_PG;\n");
+    out.append("        let ptr: i64 = __v_alloc(pages);\n");
+    out.append("        return "); out.append_raw(mp, ml); out.append(" { data: ptr, len: 0, cap: pages / esz, byte_cap: pages };\n");
+    out.append("    }\n\n");
+
+    out.append("    static fn new() -> "); out.append_raw(mp, ml); out.append(" {\n");
+    out.append("        return "); out.append_raw(mp, ml); out.append(".create(8);\n");
+    out.append("    }\n\n");
+
+    // grow()
+    out.append("    fn grow(self) -> void {\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    out.append("        let new_bytes: i64 = self.byte_cap * 2;\n");
+    out.append("        let new_ptr: i64 = __v_alloc(new_bytes);\n");
+    out.append("        if self.len > 0 { __v_cpy(new_ptr, self.data, self.len * esz); }\n");
+    out.append("        __v_free(self.data, self.byte_cap);\n");
+    out.append("        self.data = new_ptr;\n");
+    out.append("        self.byte_cap = new_bytes;\n");
+    out.append("        self.cap = new_bytes / esz;\n");
+    out.append("    }\n\n");
+
+    // push(val: T)
+    out.append("    fn push(self, val: "); out.append_raw(tp, tl); out.append(") -> void {\n");
+    out.append("        if self.len >= self.cap { self.grow(); }\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    out.append("        __v_cpy(self.data + self.len * esz, &val as i64, esz);\n");
+    out.append("        self.len = self.len + 1;\n");
+    out.append("    }\n\n");
+
+    // get(idx: i64) -> T
+    out.append("    fn get(self, idx: i64) -> "); out.append_raw(tp, tl); out.append(" {\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    if is_prim {
+        out.append("        var out: "); out.append_raw(tp, tl); out.append(" = 0;\n");
+    } else if is_slice {
+        out.append("        var out: []u8 = \"\";\n");
+    } else {
+        out.append("        var out: "); out.append_raw(tp, tl); out.append(" = 0;\n");
+    }
+    out.append("        __v_cpy(&out as i64, self.data + idx * esz, esz);\n");
+    out.append("        return out;\n");
+    out.append("    }\n\n");
+
+    // op [](self, idx: i64) -> T
+    out.append("    op [](self, idx: i64) -> "); out.append_raw(tp, tl); out.append(" {\n");
+    out.append("        return self.get(idx);\n");
+    out.append("    }\n\n");
+
+    // set(idx: i64, val: T)
+    out.append("    fn set(self, idx: i64, val: "); out.append_raw(tp, tl); out.append(") -> void {\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    out.append("        __v_cpy(self.data + idx * esz, &val as i64, esz);\n");
+    out.append("    }\n\n");
+
+    // get_ptr(idx: i64) -> i64
+    out.append("    fn get_ptr(self, idx: i64) -> i64 {\n");
+    out.append("        let esz: i64 = "); out.append_raw(mp, ml); out.append(".elem_size();\n");
+    out.append("        return self.data + idx * esz;\n");
+    out.append("    }\n\n");
+
+    // pop() -> T
+    out.append("    fn pop(self) -> "); out.append_raw(tp, tl); out.append(" {\n");
+    out.append("        if self.len > 0 { self.len = self.len - 1; }\n");
+    out.append("        return self.get(self.len);\n");
+    out.append("    }\n\n");
+
+    // swap(i, j)
+    out.append("    fn swap(self, i: i64, j: i64) -> void {\n");
+    out.append("        if i == j { return; }\n");
+    out.append("        let a: "); out.append_raw(tp, tl); out.append(" = self.get(i);\n");
+    out.append("        let b: "); out.append_raw(tp, tl); out.append(" = self.get(j);\n");
+    out.append("        self.set(i, b);\n");
+    out.append("        self.set(j, a);\n");
+    out.append("    }\n\n");
+
+    out.append("    fn is_empty(self) -> bool { return self.len == 0; }\n");
+    out.append("    fn clear(self) -> void { self.len = 0; }\n\n");
+
+    out.append("    fn drop(self) -> void {\n");
+    out.append("        if self.data != 0 && self.byte_cap > 0 {\n");
+    out.append("            __v_free(self.data, self.byte_cap);\n");
+    out.append("            self.data = 0; self.len = 0; self.cap = 0; self.byte_cap = 0;\n");
+    out.append("        }\n");
+    out.append("    }\n");
+    out.append("}\n");
+}
+
+export fn lower_generic_vecs(src: i64, len: i64) -> StringBuilder {
+    if !has_generic_vec(src, len) {
+        var passthrough: StringBuilder = StringBuilder.create_with_cap(len + 1);
+        passthrough.append_raw(src, len);
+        return passthrough;
+    }
+    v_init();
+    var body: StringBuilder = StringBuilder.create_with_cap(len + 2048);
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' || c == '`' {
+            let e: i64 = v_skip_str(src, len, i);
+            body.append_raw(src + i, e - i);
+            i = e;
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let s0: i64 = i;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            body.append_raw(src + s0, i - s0);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let s0: i64 = i;
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body.append_raw(src + s0, i - s0);
+            continue;
+        }
+        if v_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && v_is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+            if v_eq_lit(src + ws, wl, "Vec") && i < len && load_u8(src + i) == '<' {
+                var j: i64 = i + 1;
+                while j < len && v_is_ws(load_u8(src + j)) { j += 1; }
+                let ts: i64 = j;
+                var dep: i64 = 1;
+                while j < len && dep > 0 {
+                    let ch: i64 = load_u8(src + j);
+                    if ch == '<' { dep += 1; }
+                    else if ch == '>' { dep -= 1; if dep == 0 { break; } }
+                    j += 1;
+                }
+                if dep == 0 && j > ts {
+                    var te: i64 = j;
+                    while te > ts && v_is_ws(load_u8(src + te - 1)) { te -= 1; }
+                    let idx: i64 = register_vec_type(src + ts, te - ts);
+                    body.append_raw(v_get(g_v_mp, idx), v_get(g_v_ml, idx));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            body.append_raw(src + ws, wl);
+            continue;
+        }
+        body.append_byte(c);
+        i += 1;
+    }
+
+    if g_v_n == 0 { return body; }
+
+    // Find end of imports (to inject __v_* imports) and start of first fn (to inject __Vec_* classes)
+    let bp: i64 = body.buf;
+    let bl: i64 = body.len;
+    var imp_end: i64 = 0;
+    var fn_pos: i64 = bl;
+    var k: i64 = 0;
+    var dep: i64 = 0;
+    while k < bl {
+        k = v_skip_ws_cmt(bp, bl, k);
+        if k >= bl { break; }
+        let ch: i64 = load_u8(bp + k);
+        if ch == '"' || ch == '\'' || ch == '`' { k = v_skip_str(bp, bl, k); continue; }
+        if ch == '{' { dep += 1; k += 1; continue; }
+        if ch == '}' { if dep > 0 { dep -= 1; } k += 1; continue; }
+        if dep == 0 && v_is_id_start(ch) {
+            let ws: i64 = k;
+            while k < bl && v_is_id_char(load_u8(bp + k)) { k += 1; }
+            let wl: i64 = k - ws;
+            if v_eq_lit(bp + ws, wl, "import") {
+                while k < bl && load_u8(bp + k) != ';' {
+                    if load_u8(bp + k) == '"' { k = v_skip_str(bp, bl, k); }
+                    else { k += 1; }
+                }
+                if k < bl { k += 1; }
+                imp_end = k;
+                continue;
+            }
+            if fn_pos == bl && (v_eq_lit(bp + ws, wl, "fn") || v_eq_lit(bp + ws, wl, "export")) {
+                if v_eq_lit(bp + ws, wl, "fn") {
+                    fn_pos = ws;
+                    break;
+                }
+                // Check if `export fn`
+                let nxt: i64 = v_skip_ws_cmt(bp, bl, k);
+                if nxt + 2 <= bl && v_eq_lit(bp + nxt, 2, "fn") && (nxt + 2 == bl || !v_is_id_char(load_u8(bp + nxt + 2))) {
+                    fn_pos = ws;
+                    break;
+                }
+            }
+            continue;
+        }
+        k += 1;
+    }
+
+    var out: StringBuilder = StringBuilder.create_with_cap(bl + g_v_n * 2048 + 256);
+    out.append_raw(bp, imp_end);
+    out.append("\nimport { alloc_pages as __v_alloc, free_pages as __v_free, memcpy as __v_cpy, PAGE_SIZE as __V_PG } from \"std/mem\";\n");
+    out.append_raw(bp + imp_end, fn_pos - imp_end);
+    var vi: i64 = 0;
+    while vi < g_v_n {
+        emit_vec_struct(out, vi);
+        vi += 1;
+    }
+    out.append_raw(bp + fn_pos, bl - fn_pos);
+    body.destroy();
+    return out;
+}

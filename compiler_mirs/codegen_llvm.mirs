@@ -218,9 +218,45 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     while pi < pcount {
         let ptid: i64 = arr_get(g_param_tid, pstart + pi);
         if ptid == 1 {
-            let av: i64 = ll_gen_expr();
-            arg_kinds.push(1);
-            arg_ids.push(av);
+            var coerced: i64 = 0;
+            if cur_k() == tk.TK_IDENT && (peek_k(1) == tk.TK_COMMA || peek_k(1) == tk.TK_RPAREN) {
+                let cli: i64 = find_local(cur_ptr(), cur_len());
+                if cli >= 0 {
+                    let cltid: i64 = arr_get(g_loc_tid, cli);
+                    if cltid >= 100 {
+                        let tnp: i64 = arr_get(g_type_nptr, cltid - 100);
+                        let tnl: i64 = arr_get(g_type_nlen, cltid - 100);
+                        if raw_eq(tnp, tnl, "String".ptr as i64, 6) || raw_eq(tnp, tnl, "StringBuilder".ptr as i64, 13) {
+                            g_pos = g_pos + 1;
+                            let sp_c: i64 = ll_load_loc_ptr(cli);
+                            let fi_buf: i64 = find_field(cltid - 100, "buf".ptr as i64, 3);
+                            let fi_len: i64 = find_field(cltid - 100, "len".ptr as i64, 3);
+                            let off_buf: i64 = arr_get(g_field_off, fi_buf);
+                            let off_len: i64 = arr_get(g_field_off, fi_len);
+                            let p_buf: i64 = ll_new_tmp();
+                            let p_len: i64 = ll_new_tmp();
+                            let v_buf: i64 = ll_new_tmp();
+                            let v_len: i64 = ll_new_tmp();
+                            let s1: i64 = ll_new_tmp();
+                            let s2: i64 = ll_new_tmp();
+                            emit_s("  "); ll_emit_tmp(p_buf); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(sp_c); emit_s(", i64 "); emit_i64(off_buf); emit_nl();
+                            emit_s("  "); ll_emit_tmp(v_buf); emit_s(" = load i64, ptr "); ll_emit_tmp(p_buf); emit_line(", align 8");
+                            emit_s("  "); ll_emit_tmp(p_len); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(sp_c); emit_s(", i64 "); emit_i64(off_len); emit_nl();
+                            emit_s("  "); ll_emit_tmp(v_len); emit_s(" = load i64, ptr "); ll_emit_tmp(p_len); emit_line(", align 8");
+                            emit_s("  "); ll_emit_tmp(s1); emit_s(" = insertvalue { i64, i64 } undef, i64 "); ll_emit_tmp(v_buf); emit_line(", 0");
+                            emit_s("  "); ll_emit_tmp(s2); emit_s(" = insertvalue { i64, i64 } "); ll_emit_tmp(s1); emit_s(", i64 "); ll_emit_tmp(v_len); emit_line(", 1");
+                            arg_kinds.push(1);
+                            arg_ids.push(s2);
+                            coerced = 1;
+                        }
+                    }
+                }
+            }
+            if coerced == 0 {
+                let av: i64 = ll_gen_expr();
+                arg_kinds.push(1);
+                arg_ids.push(av);
+            }
         } else if ptid >= 100 {
             if cur_k() == tk.TK_IDENT && (peek_k(1) == tk.TK_COMMA || peek_k(1) == tk.TK_RPAREN) {
                 let ap: i64 = cur_ptr();
@@ -261,12 +297,19 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     var eff_sret_k: i64 = sret_kind;
     var eff_sret_id: i64 = sret_id;
     var chain_tmp: i64 = -1;
+    var discard_tmp: i64 = -1;
     if rtid >= 100 && cur_k() == tk.TK_DOT {
         let rsz_c: i64 = type_size_of(rtid);
         chain_tmp = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(chain_tmp); emit_s(" = alloca ["); emit_i64(rsz_c); emit_line(" x i8], align 8");
         eff_sret_k = 3;
         eff_sret_id = chain_tmp;
+    } else if rtid >= 100 && eff_sret_k == 0 {
+        let rsz_d: i64 = type_size_of(rtid);
+        discard_tmp = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(discard_tmp); emit_s(" = alloca ["); emit_i64(rsz_d); emit_line(" x i8], align 8");
+        eff_sret_k = 3;
+        eff_sret_id = discard_tmp;
     }
 
     var res_tmp: i64 = 0;
@@ -306,6 +349,9 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
 
     arg_kinds.destroy();
     arg_ids.destroy();
+    if discard_tmp >= 0 && ll_type_is_droppable(rtid) {
+        ll_emit_drop_ptr(discard_tmp, rtid);
+    }
     if chain_tmp >= 0 {
         return ll_continue_chain(chain_tmp, rtid, sret_kind, sret_id);
     }
@@ -452,9 +498,47 @@ fn ll_intern_str(sp: i64, sl: i64) -> i64 {
     return sid;
 }
 
-fn ll_zero_if_droppable(src_ptr_tmp: i64, tid: i64) -> void {
+fn ll_type_is_droppable(tid: i64) -> bool {
+    if tid < 100 { return false; }
+    let idx: i64 = tid - 100;
+    if find_method(idx, "drop".ptr as i64, 4) >= 0 { return true; }
+    let fstart: i64 = arr_get(g_type_fstart, idx);
+    let fcnt: i64 = arr_get(g_type_fcount, idx);
+    var i: i64 = 0;
+    while i < fcnt {
+        let ftid: i64 = arr_get(g_field_tid, fstart + i);
+        if ftid >= 100 && ftid != tid && ll_type_is_droppable(ftid) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ll_emit_drop_ptr(ptr_tmp: i64, tid: i64) -> void {
     if tid < 100 { return; }
-    if find_method(tid - 100, "drop".ptr as i64, 4) < 0 { return; }
+    let idx: i64 = tid - 100;
+    let dfid: i64 = find_method(idx, "drop".ptr as i64, 4);
+    if dfid >= 0 {
+        emit_s("  call i64 "); ll_emit_fn_sym(dfid);
+        emit_s("(ptr "); ll_emit_tmp(ptr_tmp); emit_line(")");
+        return;
+    }
+    let fstart: i64 = arr_get(g_type_fstart, idx);
+    let fcnt: i64 = arr_get(g_type_fcount, idx);
+    var i: i64 = fcnt - 1;
+    while i >= 0 {
+        let ftid: i64 = arr_get(g_field_tid, fstart + i);
+        if ftid >= 100 && ftid != tid && ll_type_is_droppable(ftid) {
+            let foff: i64 = arr_get(g_field_off, fstart + i);
+            let fp: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(fp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(ptr_tmp); emit_s(", i64 "); emit_i64(foff); emit_nl();
+            ll_emit_drop_ptr(fp, ftid);
+        }
+        i = i - 1;
+    }
+}
+
+fn ll_zero_if_droppable(src_ptr_tmp: i64, tid: i64) -> void {
+    if !ll_type_is_droppable(tid) { return; }
     let sz: i64 = type_size_of(tid);
     var off: i64 = 0;
     while off < sz {
@@ -1498,10 +1582,9 @@ fn ll_emit_compound_op(op: i64, lhs: i64, rhs: i64) -> i64 {
 
 fn ll_register_drop(li: i64, tid: i64) -> void {
     if li < 0 || tid < 100 || g_drop_count >= 256 { return; }
-    let dfid: i64 = find_method(tid - 100, "drop".ptr as i64, 4);
-    if dfid >= 0 {
+    if ll_type_is_droppable(tid) {
         arr_set(g_drop_loc, g_drop_count, li);
-        arr_set(g_drop_fid, g_drop_count, dfid);
+        arr_set(g_drop_fid, g_drop_count, tid);
         arr_set(g_drop_dep, g_drop_count, g_ll_block_depth);
         g_drop_count = g_drop_count + 1;
     }
@@ -1513,10 +1596,9 @@ fn ll_emit_drops(min_depth: i64, skip1: i64, skip2: i64) -> void {
         if arr_get(g_drop_dep, i) < min_depth { break; }
         let dli: i64 = arr_get(g_drop_loc, i);
         if dli != skip1 && dli != skip2 {
-            let dfid: i64 = arr_get(g_drop_fid, i);
+            let dtid: i64 = arr_get(g_drop_fid, i);
             let dp: i64 = ll_load_loc_ptr(dli);
-            emit_s("  call i64 "); ll_emit_fn_sym(dfid);
-            emit_s("(ptr "); ll_emit_tmp(dp); emit_line(")");
+            ll_emit_drop_ptr(dp, dtid);
         }
         i = i - 1;
     }
@@ -1928,13 +2010,12 @@ fn ll_gen_stmt() -> void {
         let dp: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(dp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); emit_i64(foff); emit_nl();
         if ftid >= 100 {
-            let dfid_f: i64 = find_method(ftid - 100, "drop".ptr as i64, 4);
-            if dfid_f >= 0 {
+            if ll_type_is_droppable(ftid) {
                 let fsz_a: i64 = type_size_of(ftid);
                 let tmp_f: i64 = ll_new_tmp();
                 emit_s("  "); ll_emit_tmp(tmp_f); emit_s(" = alloca ["); emit_i64(fsz_a); emit_line(" x i8], align 8");
                 ll_gen_agg_into(3, tmp_f, ftid);
-                emit_s("  call i64 "); ll_emit_fn_sym(dfid_f); emit_s("(ptr "); ll_emit_tmp(dp); emit_line(")");
+                ll_emit_drop_ptr(dp, ftid);
                 ll_emit_copy_bytes(3, dp, 0, tmp_f, fsz_a);
             } else {
                 ll_gen_agg_into(3, dp, ftid);
@@ -1998,14 +2079,13 @@ fn ll_gen_stmt() -> void {
         if li >= 0 {
             let ltid: i64 = arr_get(g_loc_tid, li);
             if ltid >= 100 {
-                let dfid_v: i64 = find_method(ltid - 100, "drop".ptr as i64, 4);
-                if dfid_v >= 0 {
+                if ll_type_is_droppable(ltid) {
                     let vsz_a: i64 = type_size_of(ltid);
                     let tmp_v: i64 = ll_new_tmp();
                     emit_s("  "); ll_emit_tmp(tmp_v); emit_s(" = alloca ["); emit_i64(vsz_a); emit_line(" x i8], align 8");
                     ll_gen_agg_into(3, tmp_v, ltid);
                     let vp_old: i64 = ll_load_loc_ptr(li);
-                    emit_s("  call i64 "); ll_emit_fn_sym(dfid_v); emit_s("(ptr "); ll_emit_tmp(vp_old); emit_line(")");
+                    ll_emit_drop_ptr(vp_old, ltid);
                     ll_emit_copy_bytes(2, li, 0, tmp_v, vsz_a);
                 } else {
                     ll_gen_agg_into(2, li, ltid);
