@@ -722,6 +722,7 @@ export fn load_module(path_cstr: i64) -> i64 {
             arr_set(g_type_exp, tid, exported);
 
             let fstart: i64 = g_field_count;
+            var own_fcnt: i64 = 0;
             var foff: i64 = 0;
             // First collect fields, then methods (both may appear inside braces)
             while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
@@ -736,7 +737,7 @@ export fn load_module(path_cstr: i64) -> i64 {
                     if foff == 0 { arr_set(g_type_size, tid, 8); }
                     else { arr_set(g_type_size, tid, foff); }
                     arr_set(g_type_fstart, tid, fstart);
-                    arr_set(g_type_fcount, tid, g_field_count - fstart);
+                    arr_set(g_type_fcount, tid, own_fcnt);
                     let m_fid: i64 = g_fn_count;
                     register_fn_sig(mod_id, exported, 0, 0, is_st, tid, 0, 0);
                     arr_set(g_fn_priv, m_fid, is_priv);
@@ -766,6 +767,7 @@ export fn load_module(path_cstr: i64) -> i64 {
                     arr_set(g_field_tag_l, g_field_count, tag_l);
                     arr_set(g_field_is_bool, g_field_count, is_b);
                     g_field_count = g_field_count + 1;
+                    own_fcnt = own_fcnt + 1;
                     foff = foff + fsz;
                 }
             }
@@ -773,7 +775,7 @@ export fn load_module(path_cstr: i64) -> i64 {
             if foff == 0 { arr_set(g_type_size, tid, 8); }
             else { arr_set(g_type_size, tid, foff); }
             arr_set(g_type_fstart, tid, fstart);
-            arr_set(g_type_fcount, tid, g_field_count - fstart);
+            arr_set(g_type_fcount, tid, own_fcnt);
         } else if accept(tk.TK_ENUM) {
             let ep: i64 = cur_ptr();
             let el: i64 = cur_len();

@@ -372,16 +372,44 @@ export fn lower_generic_vecs(src: i64, len: i64) -> StringBuilder {
                 imp_end = k;
                 continue;
             }
-            if fn_pos == bl && (v_eq_lit(bp + ws, wl, "fn") || v_eq_lit(bp + ws, wl, "export")) {
+            if fn_pos == bl && (v_eq_lit(bp + ws, wl, "fn") || v_eq_lit(bp + ws, wl, "export") || v_eq_lit(bp + ws, wl, "struct") || v_eq_lit(bp + ws, wl, "class")) {
                 if v_eq_lit(bp + ws, wl, "fn") {
                     fn_pos = ws;
                     break;
                 }
-                // Check if `export fn`
-                let nxt: i64 = v_skip_ws_cmt(bp, bl, k);
-                if nxt + 2 <= bl && v_eq_lit(bp + nxt, 2, "fn") && (nxt + 2 == bl || !v_is_id_char(load_u8(bp + nxt + 2))) {
-                    fn_pos = ws;
-                    break;
+                if v_eq_lit(bp + ws, wl, "struct") || v_eq_lit(bp + ws, wl, "class") {
+                    // If this struct/class body references `__Vec_`, inject __Vec_* right before it!
+                    var sc: i64 = k;
+                    var sdep: i64 = 0;
+                    var uses_vec: bool = false;
+                    while sc < bl {
+                        let sch: i64 = load_u8(bp + sc);
+                        if sch == '{' { sdep += 1; }
+                        else if sch == '}' { sdep -= 1; if sdep == 0 { break; } }
+                        else if sdep > 0 && sc + 6 <= bl && v_eq_lit(bp + sc, 6, "__Vec_") { uses_vec = true; break; }
+                        sc += 1;
+                    }
+                    if uses_vec { fn_pos = ws; break; }
+                } else {
+                    // Check if `export fn` or `export struct/class` referencing `__Vec_`
+                    let nxt: i64 = v_skip_ws_cmt(bp, bl, k);
+                    if nxt + 2 <= bl && v_eq_lit(bp + nxt, 2, "fn") && (nxt + 2 == bl || !v_is_id_char(load_u8(bp + nxt + 2))) {
+                        fn_pos = ws;
+                        break;
+                    }
+                    if (nxt + 6 <= bl && v_eq_lit(bp + nxt, 6, "struct")) || (nxt + 5 <= bl && v_eq_lit(bp + nxt, 5, "class")) {
+                        var sc2: i64 = nxt + 5;
+                        var sdep2: i64 = 0;
+                        var uses_vec2: bool = false;
+                        while sc2 < bl {
+                            let sch2: i64 = load_u8(bp + sc2);
+                            if sch2 == '{' { sdep2 += 1; }
+                            else if sch2 == '}' { sdep2 -= 1; if sdep2 == 0 { break; } }
+                            else if sdep2 > 0 && sc2 + 6 <= bl && v_eq_lit(bp + sc2, 6, "__Vec_") { uses_vec2 = true; break; }
+                            sc2 += 1;
+                        }
+                        if uses_vec2 { fn_pos = ws; break; }
+                    }
                 }
             }
             continue;
