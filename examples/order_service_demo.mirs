@@ -1,0 +1,175 @@
+// examples/order_service_demo.mirs
+// 真实业务场景体感测试（升级版）：
+//   - 零 .destroy()（RAII String + JsonDoc + AuditSpan 自动释放）
+//   - 联合返回值直接支持跨模块/嵌套结构体（OrderReceipt { buyer: String } | []u8 | nil）
+//   - 安全默认值读取（get_str_or / get_i64_or）+ 运算符重载 + JWT 鉴权 + 模板字符串
+
+import { println } from "std/io";
+import { Str, String, StringBuilder } from "std/str";
+import { DateTime } from "std/time";
+import { JsonDoc } from "std/object";
+import { Jwt } from "std/jwt";
+
+const JWT_SECRET: []u8 = "mirelia-prod-secret-2026";
+
+// 1. 领域值对象：Money（private 内部存储 + 运算符重载 op + / op == + RAII String 返回）
+struct Money {
+    private cents: i64,
+
+    static fn of_cents(c: i64) {
+        return Money { cents: c };
+    }
+
+    fn raw(self) {
+        return self.cents;
+    }
+
+    op +(self, other: Money) -> Money {
+        return Money { cents: self.cents + other.cents };
+    }
+
+    op ==(self, other: Money) -> bool {
+        return self.cents == other.cents;
+    }
+
+    fn format_yuan(self) -> String {
+        let yuan = self.cents / 100;
+        let frac = self.cents % 100;
+        var sb = StringBuilder.create();
+        sb.append("¥");
+        sb.append_i64(yuan);
+        sb.append(".");
+        if frac < 10 { sb.append("0"); }
+        sb.append_i64(frac);
+        return String.from_sb(sb);
+    }
+}
+
+// 2. 审计追踪与回执（嵌套拥有型 String，联合类型直接返回）
+struct AuditSpan {
+    order_id: i64,
+
+    fn drop(self) -> void {
+        let oid = self.order_id;
+        println(`  [audit] span closed for order #${oid}`);
+    }
+}
+
+struct OrderReceipt {
+    order_id: i64,
+    buyer: String,
+    total_cents: i64,
+    discount_cents: i64
+}
+
+// 3. 优惠券查询：可空返回 i64?
+fn lookup_coupon_pct(code: []u8) -> i64? {
+    if Str.eq(code, "VIP20") { return 20; }
+    if Str.eq(code, "WELCOME10") { return 10; }
+    return nil;
+}
+
+// 4. 价格计算：省略返回类型 + 4 元组多返回值
+fn calculate_pricing(unit_cents: i64, qty: i64, coupon_code: []u8) {
+    let subtotal = Money.of_cents(unit_cents * qty);
+    let pct_opt = lookup_coupon_pct(coupon_code);
+    var pct = 0;
+    var applied = false;
+    if pct_opt != nil {
+        pct = pct_opt;
+        applied = true;
+    }
+    let discount_cents = (subtotal.raw() * pct) / 100;
+    let total_cents = subtotal.raw() - discount_cents;
+    return (subtotal.raw(), discount_cents, total_cents, applied);
+}
+
+// 5. 核心下单业务：全程零 .destroy()，直接返回 OrderReceipt { buyer: String } | []u8 | nil
+fn place_order(auth_token: []u8, req_json: []u8) -> OrderReceipt | []u8 | nil {
+    let (payload_sb, jwt_err) = Jwt.verify_hs256(auth_token, JWT_SECRET);
+    let payload = String.from_sb(payload_sb);
+    if jwt_err.is_err() {
+        return "ERR_UNAUTHORIZED: invalid JWT token";
+    }
+
+    let (claims, claims_err) = JsonDoc.parse(payload.as_slice());
+    if claims_err.is_err() {
+        return "ERR_UNAUTHORIZED: malformed claims";
+    }
+    let buyer_slice = claims.get_str_or("sub", "anonymous");
+
+    let (req, req_err) = JsonDoc.parse(req_json);
+    if req_err.is_err() {
+        return "ERR_BAD_REQUEST: invalid JSON body";
+    }
+
+    let order_id = req.get_i64_or("order_id", 0);
+    let unit_cents = req.get_i64_or("unit_cents", 0);
+    let qty = req.get_i64_or("qty", 0);
+    let coupon = req.get_str_or("coupon", "");
+
+    if order_id <= 0 || qty <= 0 {
+        return nil;
+    }
+
+    let _span = AuditSpan { order_id: order_id };
+    let (_, discount, total, _) = calculate_pricing(unit_cents, qty, coupon);
+
+    return OrderReceipt {
+        order_id: order_id,
+        buyer: String.of(buyer_slice),
+        total_cents: total,
+        discount_cents: discount
+    };
+}
+
+// 6. 组装 JSON 响应（同样零 .destroy()）
+fn render_receipt_json(r: OrderReceipt) -> String {
+    var resp = JsonDoc.create();
+    resp.set_str("status", "paid");
+    resp.set_i64("order_id", r.order_id);
+    resp.set_str("buyer", r.buyer.as_slice());
+    let total_str = Money.of_cents(r.total_cents).format_yuan();
+    let disc_str = Money.of_cents(r.discount_cents).format_yuan();
+    resp.set_str("total", total_str.as_slice());
+    resp.set_str("discount", disc_str.as_slice());
+    resp.set_str("paid_at", DateTime.now_utc().to_iso8601().as_slice());
+    return resp.to_json();
+}
+
+fn main() -> i64 {
+    println("=== Mirelia Order Service Business Demo (Zero Manual Destroy) ===");
+
+    let token_sb = Jwt.sign_hs256("{\"sub\":\"fireguo\",\"role\":\"vip\"}", JWT_SECRET);
+    let token = String.from_sb(token_sb);
+    let req_body = "{\"order_id\":10086,\"unit_cents\":19900,\"qty\":2,\"coupon\":\"VIP20\"}";
+
+    // 场景 A：正常下单（嵌套拥有型 String 安全跨越作用域，无悬空指针）
+    let res = place_order(token.as_slice(), req_body);
+    if res is OrderReceipt {
+        let json_resp = render_receipt_json(res);
+        println(`[OK] HTTP 200: ${json_resp.as_slice()}`);
+        res.buyer.drop();
+    } else if res is []u8 {
+        println(`[ERR] HTTP 400: ${res}`);
+    } else if res is nil {
+        println("[ERR] HTTP 422: empty order");
+    }
+
+    // 场景 B：篡改 Token 鉴权失败
+    let bad_res = place_order("invalid.jwt.token", req_body);
+    if bad_res is []u8 {
+        println(`[OK] Rejected bad token -> ${bad_res}`);
+    }
+
+    // 场景 C：Money 运算符重载 + String 运算符重载
+    let shipping = Money.of_cents(1200);
+    let goods = Money.of_cents(31840);
+    let grand = shipping + goods;
+    let prefix = String.of("Shipping + Goods = ");
+    let grand_yuan = grand.format_yuan();
+    let label = prefix + grand_yuan;
+    println(`[OK] ${label.as_slice()}`);
+
+    return 0;
+}

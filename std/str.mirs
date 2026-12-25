@@ -448,3 +448,74 @@ export class Str {
         return Str.ends_with(s, suffix);
     }
 }
+
+// =============================================================================
+// Owned RAII String (自动 fn drop(self) 释放，零手动 destroy)
+// =============================================================================
+export class String {
+    buf: i64,
+    len: i64,
+    cap: i64,
+
+    static fn empty() -> String {
+        return String { buf: 0, len: 0, cap: 0 };
+    }
+
+    static fn of(s: []u8) -> String {
+        let sl: i64 = s.len as i64;
+        let cap: i64 = ((sl + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let buf: i64 = alloc_pages(cap);
+        if sl > 0 {
+            memcpy(buf, s.ptr as i64, sl);
+        }
+        store_u8(buf + sl, 0);
+        return String { buf: buf, len: sl, cap: cap };
+    }
+
+    // 接管 StringBuilder 缓冲区并转为 RAII String（调用后无需再 destroy sb）
+    static fn from_sb(sb: StringBuilder) -> String {
+        return String { buf: sb.buf, len: sb.len, cap: sb.cap };
+    }
+
+    fn as_slice(self) -> []u8 {
+        if self.buf == 0 || self.len <= 0 { return ""; }
+        return make_slice(self.buf, self.len);
+    }
+
+    fn is_empty(self) -> bool {
+        return self.len <= 0;
+    }
+
+    fn clone(self) -> String {
+        return String.of(self.as_slice());
+    }
+
+    op +(self, other: String) -> String {
+        let total: i64 = self.len + other.len;
+        let cap: i64 = ((total + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let buf: i64 = alloc_pages(cap);
+        if self.len > 0 && self.buf != 0 {
+            memcpy(buf, self.buf, self.len);
+        }
+        if other.len > 0 && other.buf != 0 {
+            memcpy(buf + self.len, other.buf, other.len);
+        }
+        store_u8(buf + total, 0);
+        return String { buf: buf, len: total, cap: cap };
+    }
+
+    op ==(self, other: String) -> bool {
+        if self.len != other.len { return false; }
+        if self.len == 0 { return true; }
+        return raw_eq(self.buf, self.len, other.buf, other.len);
+    }
+
+    fn drop(self) -> void {
+        if self.buf != 0 && self.cap > 0 {
+            free_pages(self.buf, self.cap);
+            self.buf = 0;
+            self.len = 0;
+            self.cap = 0;
+        }
+    }
+}

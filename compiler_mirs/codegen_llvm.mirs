@@ -411,6 +411,24 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
 }
 
 fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
+    // Zero-initialized aggregate literal `0` (used by sugar_union / sugar_nil for inactive struct slots)
+    if cur_k() == tk.TK_INT && cur_ival() == 0 {
+        g_pos = g_pos + 1;
+        let zsz: i64 = type_size_of(expected_tid);
+        var zoff: i64 = 0;
+        while zoff < zsz {
+            let zp: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(zp); emit_s(" = getelementptr i8, ptr ");
+            if dst_kind == 1 { emit_s("%__sret"); }
+            else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+            else { ll_emit_tmp(dst_id); }
+            emit_s(", i64 "); emit_i64(zoff); emit_nl();
+            emit_s("  store i64 0, ptr "); ll_emit_tmp(zp); emit_line(", align 8");
+            zoff = zoff + 8;
+        }
+        return;
+    }
+
     // `await <promise_expr>` -> EventLoop.await_promise(<promise_expr>)
     if accept(tk.TK_AWAIT) {
         let el_tid: i64 = find_type(g_cur_mod, "EventLoop".ptr as i64, 9);
@@ -860,7 +878,14 @@ fn ll_gen_unary() -> i64 {
         return r;
     }
     if accept(tk.TK_BANG) {
+        let utid: i64 = infer_expr_tid(g_cur_mod);
+        if utid >= 100 || utid == 1 {
+            diag_error("Type error: cannot apply logical '!' to struct or slice value");
+        }
         let v: i64 = ll_gen_unary();
+        if g_ll_last_slice == 1 {
+            diag_error("Type error: cannot apply logical '!' to slice value");
+        }
         let c: i64 = ll_new_tmp();
         let r: i64 = ll_new_tmp();
         emit_s("  "); ll_emit_tmp(c); emit_s(" = icmp eq i64 "); ll_emit_tmp(v); emit_line(", 0");

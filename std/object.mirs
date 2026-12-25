@@ -4,7 +4,7 @@
 
 import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
 import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
-import { StringBuilder, Str, make_slice, raw_eq } from "std/str";
+import { StringBuilder, String, Str, make_slice, raw_eq } from "std/str";
 import { Error, ERR_INVALID } from "std/err";
 
 export const VAL_NULL: i64 = 0;
@@ -562,6 +562,24 @@ export class JsObject {
         return (make_slice(v.data, v.aux), true);
     }
 
+    fn get_str_or(self, key: []u8, def: []u8) -> []u8 {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_STR { return def; }
+        return make_slice(v.data, v.aux);
+    }
+
+    fn get_i64_or(self, key: []u8, def: i64) -> i64 {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_INT { return def; }
+        return v.data;
+    }
+
+    fn get_bool_or(self, key: []u8, def: bool) -> bool {
+        let (v, ok): (JsValue, bool) = self.get(key);
+        if !ok || v.kind != VAL_BOOL { return def; }
+        return v.data != 0;
+    }
+
     fn get_array(self, key: []u8) -> (JsArray, bool) {
         let (v, ok): (JsValue, bool) = self.get(key);
         if !ok || v.kind != VAL_ARRAY { return (JsArray { hdr: 0 }, false); }
@@ -884,4 +902,81 @@ fn parse_json_object(src: []u8) -> (JsObject, Error) {
         return (JsObject.create(), err);
     }
     return (JsObject { hdr: hdr }, Error.ok());
+}
+
+// =============================================================================
+// RAII JsonDoc（带编译期自动 fn drop(self) 的 JsObject 封装，零手动 destroy）
+// =============================================================================
+export class JsonDoc {
+    hdr: i64,
+
+    static fn create() -> JsonDoc {
+        let o: JsObject = JsObject.create();
+        return JsonDoc { hdr: o.hdr };
+    }
+
+    static fn parse(src: []u8) -> (JsonDoc, Error) {
+        let (obj, err): (JsObject, Error) = parse_json_object(src);
+        return (JsonDoc { hdr: obj.hdr }, err);
+    }
+
+    fn has(self, key: []u8) -> bool {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        return o.has(key);
+    }
+
+    op .(self, key: []u8) -> JsValue? {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        let (v, ok): (JsValue, bool) = o.get(key);
+        if !ok { return nil; }
+        return v;
+    }
+
+    fn get_str_or(self, key: []u8, def: []u8) -> []u8 {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        return o.get_str_or(key, def);
+    }
+
+    fn get_i64_or(self, key: []u8, def: i64) -> i64 {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        return o.get_i64_or(key, def);
+    }
+
+    fn get_bool_or(self, key: []u8, def: bool) -> bool {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        return o.get_bool_or(key, def);
+    }
+
+    fn set_str(self, key: []u8, s: []u8) -> void {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        o.set_str(key, s);
+    }
+
+    fn set_i64(self, key: []u8, n: i64) -> void {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        o.set_i64(key, n);
+    }
+
+    fn set_bool(self, key: []u8, b: bool) -> void {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        o.set_bool(key, b);
+    }
+
+    fn set_null(self, key: []u8) -> void {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        o.set_null(key);
+    }
+
+    fn to_json(self) -> String {
+        let o: JsObject = JsObject { hdr: self.hdr };
+        let sb: StringBuilder = o.to_json();
+        return String.from_sb(sb);
+    }
+
+    fn drop(self) -> void {
+        if self.hdr != 0 {
+            obj_destroy_hdr(self.hdr);
+            self.hdr = 0;
+        }
+    }
 }
