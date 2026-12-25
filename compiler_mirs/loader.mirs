@@ -519,7 +519,8 @@ export fn load_module(path_cstr: i64) -> i64 {
                         arr_set(g_glob_is_imp, g_glob_count, 1);
                         g_glob_count = g_glob_count + 1;
                     } else {
-                        let fi: i64 = find_own_fn(dep_id, np, nl);
+                        var fi: i64 = find_own_fn(dep_id, np, nl);
+                        if fi < 0 { fi = find_fn(dep_id, np, nl); }
                         if fi >= 0 {
                             arr_set(g_fnimp_mod, g_fnimp_count, mod_id);
                             arr_set(g_fnimp_nptr, g_fnimp_count, ap);
@@ -527,7 +528,8 @@ export fn load_module(path_cstr: i64) -> i64 {
                             arr_set(g_fnimp_fid, g_fnimp_count, fi);
                             g_fnimp_count = g_fnimp_count + 1;
                         } else {
-                            let ti: i64 = find_own_type(dep_id, np, nl);
+                            var ti: i64 = find_own_type(dep_id, np, nl);
+                            if ti < 0 { ti = find_type(dep_id, np, nl); }
                             if ti >= 0 {
                                 arr_set(g_tyimp_mod, g_tyimp_count, mod_id);
                                 arr_set(g_tyimp_nptr, g_tyimp_count, ap);
@@ -537,7 +539,13 @@ export fn load_module(path_cstr: i64) -> i64 {
                             } else if has_enum_in_mod(dep_id, np, nl) {
                                 import_enum_into(mod_id, dep_id, np, nl, ap, al);
                             } else {
-                                rt.panic("Import symbol not found in target module");
+                                var emsg: StringBuilder = StringBuilder.create_with_cap(128);
+                                emsg.append("[mireliac] Import error: symbol '");
+                                emsg.append_raw(np, nl);
+                                emsg.append("' not found in '");
+                                emsg.append_raw(rp, rl);
+                                emsg.append("'");
+                                rt.panic(emsg.as_slice());
                             }
                         }
                     }

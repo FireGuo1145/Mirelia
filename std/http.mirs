@@ -5,7 +5,7 @@
 import { TcpListener, TcpStream } from "std/net";
 import { load_u8 } from "std/cpu";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
-import { StringBuilder, raw_eq } from "std/str";
+import { StringBuilder, String, Str, make_slice, raw_eq } from "std/str";
 import { Error, ERR_HTTP } from "std/err";
 import { pal_sock_close } from "target/pal_net";
 
@@ -20,9 +20,49 @@ fn find_body_offset(buf: i64, len: i64) -> i64 {
     return -1;
 }
 
+fn http_status_text(code: i64) -> []u8 {
+    if code == 200 { return "OK"; }
+    if code == 201 { return "Created"; }
+    if code == 204 { return "No Content"; }
+    if code == 400 { return "Bad Request"; }
+    if code == 401 { return "Unauthorized"; }
+    if code == 403 { return "Forbidden"; }
+    if code == 404 { return "Not Found"; }
+    if code == 408 { return "Request Timeout"; }
+    if code == 422 { return "Unprocessable Entity"; }
+    if code == 500 { return "Internal Server Error"; }
+    if code == 502 { return "Bad Gateway"; }
+    if code == 503 { return "Service Unavailable"; }
+    return "Status";
+}
+
+fn http_parse_content_length(buf: i64, hdr_end: i64) -> i64 {
+    var i: i64 = 0;
+    while i + 15 < hdr_end {
+        if (load_u8(buf + i) == 'C' || load_u8(buf + i) == 'c') &&
+           (load_u8(buf + i + 1) == 'o' || load_u8(buf + i + 1) == 'O') &&
+           (load_u8(buf + i + 7) == '-') &&
+           (load_u8(buf + i + 8) == 'L' || load_u8(buf + i + 8) == 'l') &&
+           (load_u8(buf + i + 14) == ':') {
+            var j: i64 = i + 15;
+            while j < hdr_end && (load_u8(buf + j) == ' ' || load_u8(buf + j) == '\t') { j += 1; }
+            var v: i64 = 0;
+            while j < hdr_end {
+                let c: i64 = load_u8(buf + j);
+                if c >= '0' && c <= '9' { v = v * 10 + (c - '0'); j += 1; }
+                else { break; }
+            }
+            return v;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
 export class HttpRequest {
     raw_buf: i64,
     raw_len: i64,
+    raw_cap: i64,
     method_ptr: i64,
     method_len: i64,
     path_ptr: i64,
@@ -30,7 +70,7 @@ export class HttpRequest {
     body_ptr: i64,
     body_len: i64,
 
-    static fn parse(buf: i64, len: i64) -> HttpRequest {
+    static fn parse_with_cap(buf: i64, len: i64, cap: i64) -> HttpRequest {
         var i: i64 = 0;
         while i < len && load_u8(buf + i) != ' ' {
             i = i + 1;
@@ -59,6 +99,7 @@ export class HttpRequest {
         return HttpRequest {
             raw_buf: buf,
             raw_len: len,
+            raw_cap: cap,
             method_ptr: m_ptr,
             method_len: m_len,
             path_ptr: p_ptr,
@@ -68,19 +109,86 @@ export class HttpRequest {
         };
     }
 
+    static fn parse(buf: i64, len: i64) -> HttpRequest {
+        return HttpRequest.parse_with_cap(buf, len, PAGE_SIZE);
+    }
+
+    fn method(self) -> []u8 {
+        if self.method_len <= 0 { return ""; }
+        return make_slice(self.method_ptr, self.method_len);
+    }
+
+    fn target(self) -> []u8 {
+        if self.path_len <= 0 { return ""; }
+        return make_slice(self.path_ptr, self.path_len);
+    }
+
+    fn path(self) -> []u8 {
+        var i: i64 = 0;
+        while i < self.path_len {
+            if load_u8(self.path_ptr + i) == '?' {
+                return make_slice(self.path_ptr, i);
+            }
+            i += 1;
+        }
+        return self.target();
+    }
+
+    fn query(self) -> []u8 {
+        var i: i64 = 0;
+        while i < self.path_len {
+            if load_u8(self.path_ptr + i) == '?' {
+                if i + 1 < self.path_len {
+                    return make_slice(self.path_ptr + i + 1, self.path_len - i - 1);
+                }
+                return "";
+            }
+            i += 1;
+        }
+        return "";
+    }
+
+    fn query_param(self, key: []u8) -> ([]u8, bool) {
+        let q: []u8 = self.query();
+        let qp: i64 = q.ptr as i64;
+        let ql: i64 = q.len as i64;
+        var pos: i64 = 0;
+        while pos < ql {
+            var amp: i64 = pos;
+            while amp < ql && load_u8(qp + amp) != '&' { amp += 1; }
+            var eq: i64 = pos;
+            while eq < amp && load_u8(qp + eq) != '=' { eq += 1; }
+            if eq > pos && raw_eq(qp + pos, eq - pos, key.ptr as i64, key.len as i64) {
+                if eq < amp { return (make_slice(qp + eq + 1, amp - eq - 1), true); }
+                return ("", true);
+            }
+            pos = amp + 1;
+        }
+        return ("", false);
+    }
+
+    fn body(self) -> []u8 {
+        if self.body_len <= 0 { return ""; }
+        return make_slice(self.body_ptr, self.body_len);
+    }
+
     fn method_is(self, expected: []u8) -> bool {
         return raw_eq(self.method_ptr, self.method_len, expected.ptr as i64, expected.len as i64);
     }
 
     fn path_is(self, expected: []u8) -> bool {
-        return raw_eq(self.path_ptr, self.path_len, expected.ptr as i64, expected.len as i64);
+        let p: []u8 = self.path();
+        return raw_eq(p.ptr as i64, p.len as i64, expected.ptr as i64, expected.len as i64);
     }
 
     fn destroy(self) -> void {
         if self.raw_buf != 0 {
-            free_pages(self.raw_buf, PAGE_SIZE);
+            var c: i64 = self.raw_cap;
+            if c <= 0 { c = PAGE_SIZE; }
+            free_pages(self.raw_buf, c);
             self.raw_buf = 0;
             self.raw_len = 0;
+            self.raw_cap = 0;
         }
     }
 }
@@ -130,6 +238,83 @@ export class HttpResponse {
 
     static fn ok_json_raw(client_fd: i64, body_ptr: i64, body_len: i64) -> (i64, Error) {
         return HttpResponse.send_bytes(client_fd, 200, 1, body_ptr, body_len);
+    }
+
+    static fn mime_for_path(path: []u8) -> []u8 {
+        if Str.ends_with(path, ".html") { return "text/html; charset=utf-8"; }
+        if Str.ends_with(path, ".js") { return "text/javascript; charset=utf-8"; }
+        if Str.ends_with(path, ".css") { return "text/css; charset=utf-8"; }
+        if Str.ends_with(path, ".woff2") { return "font/woff2"; }
+        if Str.ends_with(path, ".json") { return "application/json; charset=utf-8"; }
+        if Str.ends_with(path, ".svg") { return "image/svg+xml"; }
+        if Str.ends_with(path, ".png") { return "image/png"; }
+        if Str.ends_with(path, ".ico") { return "image/x-icon"; }
+        return "application/octet-stream";
+    }
+
+    static fn send(client_fd: i64, status: i64, content_type: []u8, extra_headers: []u8, body: []u8) -> (i64, Error) {
+        var sb: StringBuilder = StringBuilder.create_with_cap(256);
+        sb.append("HTTP/1.1 ");
+        sb.append_i64(status);
+        sb.append_byte(' ');
+        sb.append(http_status_text(status));
+        sb.append("\r\nContent-Type: ");
+        sb.append(content_type);
+        sb.append("\r\n");
+        if (extra_headers.len as i64) > 0 {
+            sb.append(extra_headers);
+        }
+        sb.append("Content-Length: ");
+        sb.append_i64(body.len as i64);
+        sb.append("\r\nConnection: close\r\n\r\n");
+
+        var stream: TcpStream = TcpStream.from_fd(client_fd);
+        let (n1, e1): (i64, Error) = stream.write_raw(sb.buf, sb.len);
+        sb.destroy();
+        if e1.is_err() { return (n1, e1); }
+
+        let blen: i64 = body.len as i64;
+        let bptr: i64 = body.ptr as i64;
+        var sent: i64 = 0;
+        while sent < blen {
+            let (nw, we): (i64, Error) = stream.write_raw(bptr + sent, blen - sent);
+            if we.is_err() { return (n1 + sent, we); }
+            if nw <= 0 { break; }
+            sent += nw;
+        }
+        return (n1 + sent, Error.ok());
+    }
+
+    static fn json(client_fd: i64, status: i64, body: []u8) -> (i64, Error) {
+        return HttpResponse.send(client_fd, status, "application/json; charset=utf-8", "", body);
+    }
+
+    static fn json_no_store(client_fd: i64, status: i64, body: []u8) -> (i64, Error) {
+        return HttpResponse.send(client_fd, status, "application/json; charset=utf-8", "Cache-Control: no-store\r\n", body);
+    }
+
+    static fn fail_json(client_fd: i64, status: i64, detail: []u8) -> (i64, Error) {
+        var sb: StringBuilder = StringBuilder.create_with_cap((detail.len as i64) + 32);
+        sb.append("{\"detail\":\"");
+        let dp: i64 = detail.ptr as i64;
+        let dl: i64 = detail.len as i64;
+        var i: i64 = 0;
+        while i < dl {
+            let c: i64 = load_u8(dp + i);
+            if c == '"' { sb.append("\\\""); }
+            else if c == '\\' { sb.append("\\\\"); }
+            else if c == '\n' { sb.append("\\n"); }
+            else { sb.append_byte(c); }
+            i += 1;
+        }
+        sb.append("\"}");
+        let res: (i64, Error) = HttpResponse.json_no_store(client_fd, status, sb.as_slice());
+        sb.destroy();
+        return res;
+    }
+
+    static fn file(client_fd: i64, path: []u8, data: []u8) -> (i64, Error) {
+        return HttpResponse.send(client_fd, 200, HttpResponse.mime_for_path(path), "", data);
     }
 
     static fn not_found(client_fd: i64, body: []u8) -> (i64, Error) {
@@ -210,28 +395,50 @@ export class HttpServer {
     }
 
     fn read_request(self, client_fd: i64) -> (HttpRequest, Error) {
-        let buf: i64 = alloc_pages(PAGE_SIZE);
+        let cap: i64 = PAGE_SIZE * 8;
+        let buf: i64 = alloc_pages(cap);
         var stream: TcpStream = TcpStream.from_fd(client_fd);
-        let (n, err): (i64, Error) = stream.read(buf, PAGE_SIZE);
-        if err.is_err() {
-            free_pages(buf, PAGE_SIZE);
-            return (HttpRequest {
-                raw_buf: 0, raw_len: 0,
-                method_ptr: 0, method_len: 0,
-                path_ptr: 0, path_len: 0,
-                body_ptr: 0, body_len: 0
-            }, err);
+        var total: i64 = 0;
+        var hdr_end: i64 = -1;
+        var content_len: i64 = 0;
+
+        while total < cap {
+            let (n, err): (i64, Error) = stream.read(buf + total, cap - total);
+            if err.is_err() {
+                if total > 0 { break; }
+                free_pages(buf, cap);
+                return (HttpRequest {
+                    raw_buf: 0, raw_len: 0, raw_cap: 0,
+                    method_ptr: 0, method_len: 0,
+                    path_ptr: 0, path_len: 0,
+                    body_ptr: 0, body_len: 0
+                }, err);
+            }
+            if n <= 0 { break; }
+            total += n;
+            if hdr_end < 0 {
+                hdr_end = find_body_offset(buf, total);
+                if hdr_end >= 0 {
+                    content_len = http_parse_content_length(buf, hdr_end);
+                }
+            }
+            if hdr_end >= 0 && total >= hdr_end + content_len {
+                break;
+            }
         }
-        if n == 0 {
-            free_pages(buf, PAGE_SIZE);
+        if total == 0 {
+            free_pages(buf, cap);
             return (HttpRequest {
-                raw_buf: 0, raw_len: 0,
+                raw_buf: 0, raw_len: 0, raw_cap: 0,
                 method_ptr: 0, method_len: 0,
                 path_ptr: 0, path_len: 0,
                 body_ptr: 0, body_len: 0
             }, Error.new(ERR_HTTP, "empty HTTP request"));
         }
-        return (HttpRequest.parse(buf, n), Error.ok());
+        if hdr_end >= 0 && content_len > 0 && total > hdr_end + content_len {
+            total = hdr_end + content_len;
+        }
+        return (HttpRequest.parse_with_cap(buf, total, cap), Error.ok());
     }
 
     fn close(self) -> i64 {

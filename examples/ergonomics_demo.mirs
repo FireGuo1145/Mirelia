@@ -1,121 +1,105 @@
 // examples/ergonomics_demo.mirs
-// 展示 Mirelia 优雅语法与高层标准库封装（macOS ARM64 & Linux x86_64 零改动通用）
-// 覆盖：defer 延迟清理、+= / -= / *= / |= 复合赋值、mut 可变引用参数、
-//       Str / Fs 切片版 / StrMap 切片版 / Path / Log / Test / Cli
+// 验证 RAII Move 语义、结构体字段 sret 赋值、StrList / StructVec、Fs.read_all、Env.get_or、JsonDoc.marshal
 
-import * as rt from "std/rt";
-import { StringBuilder, Str, raw_eq } from "std/str";
-import { Fs, ReadResult } from "std/fs";
-import { StrMap } from "std/map";
-import { Path } from "std/path";
-import { Log } from "std/log";
-import { Test } from "std/test";
-import { Cli } from "std/cli";
+import { println } from "std/io";
+import { Str, String } from "std/str";
+import { Fs } from "std/fs";
+import { Env } from "std/env";
+import { StrList, StructVec } from "std/vec";
+import { JsonDoc, JsObject } from "std/object";
+import { TypeInfo } from "std/reflect";
 import { Error } from "std/err";
 
-var g_defer_trace: i64 = 0;
-
-/**
- * 演示 mut 可变引用参数：原地修改调用方的 StringBuilder，无需重新赋值返回。
- * @param sb 调用方的可变 StringBuilder 引用
- * @param tag 追加的标签文本
- */
-fn append_bracketed(mut sb: StringBuilder, tag: []u8) -> void {
-    sb.append("[");
-    sb.append(tag);
-    sb.append("]");
+struct BoxedName {
+    name: String,
+    tag: String,
 }
 
-/**
- * 演示 defer LIFO 逆序执行与返回值保留。
- */
-fn test_defer_order() -> i64 {
-    g_defer_trace = 0;
-    defer g_defer_trace = g_defer_trace * 10 + 1; // 后执行 -> 21
-    defer g_defer_trace = g_defer_trace * 10 + 2; // 先执行 -> 2
-    var acc: i64 = 10;
-    acc += 32;
-    return acc; // 返回 42，同时两个 defer 按 LIFO 执行
+struct UserDto {
+    id: i64,
+    name: []u8,
+    vip: bool,
 }
 
-export(link_name = "mirelia_main")
+fn make_pair(raw: []u8) -> (String, Error) {
+    var s: String = String.of(Str.trim(raw));
+    // 自引用重新赋值（旧值自动释放，零 double-free、零泄漏）
+    s = String.to_upper(s.as_slice());
+    return (s, nil);
+}
+
+fn make_boxed(a: []u8, b: []u8) -> BoxedName {
+    let s1: String = String.of(a);
+    let s2: String = String.of(b);
+    return BoxedName { name: s1, tag: s2 };
+}
+
 fn main() -> i64 {
-    Log.info("Starting Mirelia Ergonomics Demo");
+    // 1. RAII Move 语义 + 结构体字段直接赋值 String
+    let (up, err) = make_pair("  mirelia  ");
+    if err != nil || !Str.eq(up.as_slice(), "MIRELIA") {
+        println("[FAIL] RAII tuple move / Str.trim / String.to_upper");
+        return 1;
+    }
+    var bx: BoxedName = make_boxed("alpha", "v1");
+    bx.name = String.of("beta");
+    if !Str.eq(bx.name.as_slice(), "beta") || !Str.eq(bx.tag.as_slice(), "v1") {
+        println("[FAIL] struct field sret assignment");
+        return 1;
+    }
+    println("[1/5] RAII move & struct-field assignment OK");
 
-    // 1. defer LIFO + 复合赋值 (+=, -=, *=, |=, &=)
-    let ret: i64 = test_defer_order();
-    Test.eq(ret, 42, "1a. defer preserves return value (42)");
-    Test.eq(g_defer_trace, 21, "1b. defer runs in LIFO order (2 -> 1)");
+    // 2. StrList & StructVec（零 alloc_pages / memset / load_u64）
+    var sl: StrList = StrList.create(4);
+    sl.push("Alice");
+    sl.push("Bob");
+    if sl.len() != 2 || !sl.contains("Bob") || !Str.eq(sl.get(0), "Alice") {
+        println("[FAIL] StrList");
+        return 1;
+    }
+    var sv: StructVec = StructVec.create(16, 4);
+    let p0: i64 = sv.push_zero();
+    if sv.len != 1 || sv.get_ptr(0) != p0 {
+        println("[FAIL] StructVec");
+        return 1;
+    }
+    println("[2/5] StrList & StructVec (zero raw alloc_pages/memset) OK");
 
-    var x: i64 = 10;
-    x += 5;  // 15
-    x *= 4;  // 60
-    x -= 18; // 42
-    var mask: i64 = 1;
-    mask |= 4; // 5
-    mask &= 7; // 5
-    Test.assert(x == 42 && mask == 5, "2. compound assignments (+=, -=, *=, |=, &=)");
+    // 3. Fs.write_all / Fs.read_all & Env.get_or
+    let werr: Error = Fs.write_all("/tmp/mir_ergo_test.txt", "hello-mirelia");
+    if werr != nil { println("[FAIL] Fs.write_all"); return 1; }
+    let (content, rerr) = Fs.read_all("/tmp/mir_ergo_test.txt");
+    if rerr != nil || !Str.eq(content.as_slice(), "hello-mirelia") {
+        println("[FAIL] Fs.read_all");
+        return 1;
+    }
+    let env_v: []u8 = Env.get_or("MIRELIA_NONEXISTENT_KEY_XYZ", "fallback");
+    if !Str.eq(env_v, "fallback") { println("[FAIL] Env.get_or"); return 1; }
+    println("[3/5] Fs.read_all / write_all & Env.get_or OK");
 
-    // 2. mut 可变引用参数 (原地修改 StringBuilder)
-    var sb: StringBuilder = StringBuilder.create();
-    defer sb.destroy();
-    append_bracketed(sb, "Mirelia");
-    append_bracketed(sb, "2026");
-    Test.assert(sb.eq("[Mirelia][2026]"), "3. mut ref param mutates caller StringBuilder in place");
+    // 4. JsonDoc.root() & JsonDoc.marshal(type_info<T>(), &val)
+    let u: UserDto = UserDto { id: 7, name: "FireGuo", vip: true };
+    let ti: TypeInfo = type_info<UserDto>();
+    let mj: String = JsonDoc.marshal(ti, &u as i64);
+    if !Str.eq(mj.as_slice(), "{\"id\":7,\"name\":\"FireGuo\",\"vip\":true}") {
+        println(`[FAIL] JsonDoc.marshal got: ${mj.as_slice()}`);
+        return 1;
+    }
+    let (jdoc, jerr) = JsonDoc.parse(mj.as_slice());
+    if jerr != nil { println("[FAIL] JsonDoc.parse"); return 1; }
+    let root: JsObject = jdoc.root();
+    if root.get_i64_or("id", 0) != 7 || !Str.eq(root.get_str_or("name", ""), "FireGuo") {
+        println("[FAIL] JsonDoc.root()");
+        return 1;
+    }
+    println(`[4/5] JsonDoc.marshal & doc.root() OK -> ${mj.as_slice()}`);
 
-    // 3. Str 高级工具类 (零裸指针)
-    let (parsed, perr): (i64, Error) = Str.parse_i64("-12345");
-    Test.ok(perr, "4a. Str.parse_i64 ok");
-    Test.assert(
-        parsed == -12345 &&
-        Str.eq("abc", "abc") &&
-        Str.starts_with("std/io", "std/") &&
-        Str.ends_with("hello.mirs", ".mirs") &&
-        Str.contains("Mirelia Lang", "relia"),
-        "4b. Str.eq / starts_with / ends_with / contains / parse_i64"
-    );
-
-    // 4. Fs 切片友好封装 (无需手动 '\0' 和 .ptr as i64)
-    let fpath: []u8 = "/tmp/mirelia_ergo_test.txt";
-    let (_, werr): (i64, Error) = Fs.write_file(fpath, "Clean Mirelia FS!");
-    Test.ok(werr, "5a. Fs.write_file");
-    let (rd, rerr): (ReadResult, Error) = Fs.read_file(fpath);
-    defer Fs.free_read_result(rd);
-    Test.ok(rerr, "5b. Fs.read_file");
-    Test.assert(
-        Fs.exists(fpath) && raw_eq(rd.buf, rd.len, "Clean Mirelia FS!".ptr as i64, 17),
-        "5c. Fs.exists & content verified"
-    );
-    let (_, rmerr): (i64, Error) = Fs.remove(fpath);
-    Test.assert(rmerr.is_ok() && !Fs.exists(fpath), "5d. Fs.remove");
-
-    // 5. StrMap 切片友好封装 (put_str / get_str)
-    var mp: StrMap = StrMap.create(16);
-    defer mp.destroy();
-    mp.put_str("version", 2);
-    let (ver, found): (i64, bool) = mp.get_str("version");
-    let (_, missing): (i64, bool) = mp.get_str("nope");
-    Test.assert(found && ver == 2 && !missing, "6. StrMap.put_str & get_str -> (i64, bool)");
-
-    // 6. Path 路径工具类
-    var p_join: StringBuilder = Path.join("targets/aarch64-macos", "pal_fs.mirs");
-    defer p_join.destroy();
-    var p_dir: StringBuilder = Path.dirname("targets/aarch64-macos/pal_fs.mirs");
-    defer p_dir.destroy();
-    var p_base: StringBuilder = Path.basename("targets/aarch64-macos/pal_fs.mirs");
-    defer p_base.destroy();
-    var p_ext: StringBuilder = Path.ext("targets/aarch64-macos/pal_fs.mirs");
-    defer p_ext.destroy();
-    Test.assert(
-        p_join.eq("targets/aarch64-macos/pal_fs.mirs") &&
-        p_dir.eq("targets/aarch64-macos") &&
-        p_base.eq("pal_fs.mirs") &&
-        p_ext.eq(".mirs"),
-        "7. Path.join / dirname / basename / ext"
-    );
-
-    // 7. Cli 命令行参数检测
-    Test.assert(!Cli.has("--nonexistent-flag"), "8. Cli.has flag check");
-
-    return Test.summary();
+    // 5. Str.eq_ignore_case / Str.cmp / Str.index_from
+    if !Str.eq_ignore_case("True", "true") || Str.cmp("abc", "abd") >= 0 || Str.index_from("a-b-c", "-", 2) != 3 {
+        println("[FAIL] Str helpers");
+        return 1;
+    }
+    println("[5/5] Str.eq_ignore_case / cmp / index_from OK");
+    println("=== Ergonomics & Encapsulation Demo: 5/5 PASSED! ===");
+    return 0;
 }

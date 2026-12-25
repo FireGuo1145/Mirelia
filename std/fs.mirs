@@ -9,7 +9,7 @@ import {
 } from "target/pal_fs";
 import { cstr_len } from "std/str";
 import { alloc_pages, free_pages, PAGE_SIZE } from "std/mem";
-import { StringBuilder, make_slice } from "std/str";
+import { StringBuilder, String, make_slice } from "std/str";
 import { Error, ERR_IO } from "std/err";
 
 export struct ReadResult {
@@ -224,5 +224,21 @@ export class Fs {
 
     static fn is_file(path: []u8) -> bool {
         return Fs.exists(path) && !Fs.is_dir(path);
+    }
+
+    // 推荐高层 API：直接返回 RAII String，零手动 C-string / free_read_result
+    static fn read_all(path: []u8) -> (String, Error) {
+        let (r, err): (ReadResult, Error) = Fs.read_file(path);
+        if err.is_err() {
+            return (String.empty(), err);
+        }
+        let s: String = String.of(r.as_slice());
+        r.destroy();
+        return (s, Error.ok());
+    }
+
+    static fn write_all(path: []u8, data: []u8) -> Error {
+        let (_, err): (i64, Error) = Fs.write_file(path, data);
+        return err;
     }
 }

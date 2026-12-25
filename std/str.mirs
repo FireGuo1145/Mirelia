@@ -447,6 +447,55 @@ export class Str {
     static fn has_suffix(s: []u8, suffix: []u8) -> bool {
         return Str.ends_with(s, suffix);
     }
+
+    static fn cmp(a: []u8, b: []u8) -> i64 {
+        let pa: i64 = a.ptr as i64;
+        let pb: i64 = b.ptr as i64;
+        var n: i64 = a.len as i64;
+        if (b.len as i64) < n { n = b.len as i64; }
+        var i: i64 = 0;
+        while i < n {
+            let ca: i64 = load_u8(pa + i);
+            let cb: i64 = load_u8(pb + i);
+            if ca < cb { return -1; }
+            if ca > cb { return 1; }
+            i += 1;
+        }
+        if (a.len as i64) < (b.len as i64) { return -1; }
+        if (a.len as i64) > (b.len as i64) { return 1; }
+        return 0;
+    }
+
+    static fn eq_ignore_case(a: []u8, b: []u8) -> bool {
+        if a.len != b.len { return false; }
+        let pa: i64 = a.ptr as i64;
+        let pb: i64 = b.ptr as i64;
+        var i: i64 = 0;
+        while i < (a.len as i64) {
+            var ca: i64 = load_u8(pa + i);
+            var cb: i64 = load_u8(pb + i);
+            if ca >= 'A' && ca <= 'Z' { ca += 32; }
+            if cb >= 'A' && cb <= 'Z' { cb += 32; }
+            if ca != cb { return false; }
+            i += 1;
+        }
+        return true;
+    }
+
+    static fn index_from(hay: []u8, needle: []u8, start_pos: i64) -> i64 {
+        let hl: i64 = hay.len as i64;
+        let nl: i64 = needle.len as i64;
+        if nl == 0 { return start_pos; }
+        if hl < nl || start_pos < 0 { return -1; }
+        let hp: i64 = hay.ptr as i64;
+        let np: i64 = needle.ptr as i64;
+        var i: i64 = start_pos;
+        while i + nl <= hl {
+            if raw_eq(hp + i, nl, np, nl) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
 }
 
 // =============================================================================
@@ -475,6 +524,16 @@ export class String {
     // 接管 StringBuilder 缓冲区并转为 RAII String（调用后无需再 destroy sb）
     static fn from_sb(sb: StringBuilder) -> String {
         return String { buf: sb.buf, len: sb.len, cap: sb.cap };
+    }
+
+    static fn to_upper(s: []u8) -> String {
+        let sb: StringBuilder = Str.to_upper(s);
+        return String.from_sb(sb);
+    }
+
+    static fn to_lower(s: []u8) -> String {
+        let sb: StringBuilder = Str.to_lower(s);
+        return String.from_sb(sb);
     }
 
     fn as_slice(self) -> []u8 {

@@ -2,7 +2,8 @@
 // 动态整数数组类 Vec（自动 2x 扩容，基于 std/mem 内核页内存，零内置函数）
 
 import { load_u64, store_u64 } from "std/cpu";
-import { alloc_pages, free_pages, memcpy, PAGE_SIZE } from "std/mem";
+import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, Str, make_slice } from "std/str";
 
 export class Vec {
     data: i64,
@@ -166,6 +167,130 @@ export class Vec {
 
     fn destroy(self) -> void {
         if self.data != 0 {
+            free_pages(self.data, self.byte_cap);
+            self.data = 0;
+            self.len = 0;
+            self.cap = 0;
+            self.byte_cap = 0;
+        }
+    }
+}
+
+// =============================================================================
+// StrList：RAII 字符串列表（连续缓冲 + 自动释放，消除手动 alloc_pages/store_u64）
+// =============================================================================
+export class StrList {
+    pool: StringBuilder,
+    offs: Vec,
+    lens: Vec,
+
+    static fn create(init_cap: i64) -> StrList {
+        var c: i64 = init_cap;
+        if c < 8 { c = 8; }
+        return StrList {
+            pool: StringBuilder.create_with_cap(c * 32),
+            offs: Vec.create(c),
+            lens: Vec.create(c),
+        };
+    }
+
+    fn len(self) -> i64 { return self.offs.len; }
+    fn is_empty(self) -> bool { return self.offs.len == 0; }
+
+    fn push(self, s: []u8) -> void {
+        let off: i64 = self.pool.len;
+        self.pool.append(s);
+        self.offs.push(off);
+        self.lens.push(s.len as i64);
+    }
+
+    fn get(self, idx: i64) -> []u8 {
+        if idx < 0 || idx >= self.offs.len { return ""; }
+        let off: i64 = self.offs.get(idx);
+        let l: i64 = self.lens.get(idx);
+        return make_slice(self.pool.buf + off, l);
+    }
+
+    fn contains(self, target: []u8) -> bool {
+        var i: i64 = 0;
+        while i < self.offs.len {
+            if Str.eq(self.get(i), target) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    fn clear(self) -> void {
+        self.pool.clear();
+        self.offs.clear();
+        self.lens.clear();
+    }
+
+    fn drop(self) -> void {
+        self.pool.destroy();
+        self.offs.destroy();
+        self.lens.destroy();
+    }
+}
+
+// =============================================================================
+// StructVec：RAII 定长结构体动态数组（自动 2x 扩容 + 自动释放，告别裸 alloc_pages/memset）
+// =============================================================================
+export class StructVec {
+    data: i64,
+    elem_size: i64,
+    len: i64,
+    cap: i64,
+    byte_cap: i64,
+
+    static fn create(elem_size: i64, init_cap: i64) -> StructVec {
+        var esz: i64 = elem_size;
+        if esz < 8 { esz = 8; }
+        var need: i64 = esz * init_cap;
+        if need < PAGE_SIZE { need = PAGE_SIZE; }
+        let pages: i64 = ((need + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+        let ptr: i64 = alloc_pages(pages);
+        return StructVec { data: ptr, elem_size: esz, len: 0, cap: pages / esz, byte_cap: pages };
+    }
+
+    fn grow(self) -> void {
+        let new_bytes: i64 = self.byte_cap * 2;
+        let new_ptr: i64 = alloc_pages(new_bytes);
+        if self.len > 0 {
+            memcpy(new_ptr, self.data, self.len * self.elem_size);
+        }
+        free_pages(self.data, self.byte_cap);
+        self.data = new_ptr;
+        self.byte_cap = new_bytes;
+        self.cap = new_bytes / self.elem_size;
+    }
+
+    fn push_zero(self) -> i64 {
+        if self.len >= self.cap { self.grow(); }
+        let p: i64 = self.data + self.len * self.elem_size;
+        memset(p, 0, self.elem_size);
+        self.len += 1;
+        return p;
+    }
+
+    fn push_copy(self, src_ptr: i64) -> i64 {
+        if self.len >= self.cap { self.grow(); }
+        let p: i64 = self.data + self.len * self.elem_size;
+        memcpy(p, src_ptr, self.elem_size);
+        self.len += 1;
+        return p;
+    }
+
+    fn get_ptr(self, idx: i64) -> i64 {
+        return self.data + idx * self.elem_size;
+    }
+
+    fn clear(self) -> void {
+        self.len = 0;
+    }
+
+    fn drop(self) -> void {
+        if self.data != 0 && self.byte_cap > 0 {
             free_pages(self.data, self.byte_cap);
             self.data = 0;
             self.len = 0;
