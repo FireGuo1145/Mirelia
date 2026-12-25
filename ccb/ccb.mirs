@@ -805,11 +805,21 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
 
     var out_sb: StringBuilder = StringBuilder.create();
     defer out_sb.destroy();
+    // Use basename of mod_name (so "github.com/user/mirorm" -> "build/mirorm")
+    var bn_start: i64 = 0;
+    var bni: i64 = 0;
+    while bni < mf.mod_name_l() {
+        if load_u8(mf.mod_name_p() + bni) == '/' { bn_start = bni + 1; }
+        bni += 1;
+    }
+    let bn_p: i64 = mf.mod_name_p() + bn_start;
+    let bn_l: i64 = mf.mod_name_l() - bn_start;
+
     if out_p != 0 && out_l > 0 && suffix.len == 0 {
         out_sb.append_raw(out_p, out_l);
     } else {
         out_sb.append("build/");
-        out_sb.append_raw(mf.mod_name_p(), mf.mod_name_l());
+        out_sb.append_raw(bn_p, bn_l);
         if suffix.len > 0 { out_sb.append(suffix); }
         if emit_obj == 1 { out_sb.append(".o"); }
         else if is_win_tgt { out_sb.append(".exe"); }
@@ -820,9 +830,81 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     var ir_sb: StringBuilder = StringBuilder.create();
     defer ir_sb.destroy();
     ir_sb.append("build/");
-    ir_sb.append_raw(mf.mod_name_p(), mf.mod_name_l());
+    ir_sb.append_raw(bn_p, bn_l);
     if suffix.len > 0 { ir_sb.append(suffix); }
     ir_sb.append(".ll");
+
+    // 3.5 CGO: Compile any C sources declared in root or dependency mirelia.json
+    mf.collect_all_cgo();
+    var use_cgo: i64 = 0;
+    if mf.csrc_count() > 0 || mf.clib_count() > 0 {
+        use_cgo = 1;
+    }
+    if mf.csrc_count() > 0 {
+        let cobj_dir: []u8 = "build/cobj";
+        ensure_dir_exists(cobj_dir.ptr as i64, cobj_dir.len as i64);
+
+        var cc_p: i64 = mf.p_dup_lit("/usr/bin/clang");
+        if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/usr/local/bin/clang"); }
+        if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/opt/homebrew/bin/clang"); }
+        if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/usr/bin/cc"); }
+
+        var ci: i64 = 0;
+        while ci < mf.csrc_count() {
+            let sp: i64 = mf.csrc_ptr(ci);
+            let sl: i64 = mf.csrc_len(ci);
+            var obj_sb: StringBuilder = StringBuilder.create();
+            obj_sb.append("build/cobj/c_");
+            obj_sb.append_i64(ci);
+            obj_sb.append(".o");
+            let obj_cstr: i64 = mf.p_dup(obj_sb.buf, obj_sb.len);
+
+            var cgo_msg: StringBuilder = StringBuilder.create();
+            cgo_msg.append_raw(sp, sl);
+            cgo_msg.append(" -> ");
+            cgo_msg.append_raw(obj_sb.buf, obj_sb.len);
+            ui_status_raw(out, "1;36", "Compiling C", cgo_msg.buf, cgo_msg.len);
+            cgo_msg.destroy();
+            obj_sb.destroy();
+
+            var cc_argv: Vec = Vec.create(48);
+            cc_argv.push(cc_p);
+            cc_argv.push(mf.p_dup_lit("-c"));
+            cc_argv.push(mf.p_dup_lit("-fPIC"));
+            var ii: i64 = 0;
+            while ii < mf.cinc_count() {
+                var inc_sb: StringBuilder = StringBuilder.create();
+                inc_sb.append("-I");
+                inc_sb.append_raw(mf.cinc_ptr(ii), mf.cinc_len(ii));
+                cc_argv.push(mf.p_dup(inc_sb.buf, inc_sb.len));
+                inc_sb.destroy();
+                ii += 1;
+            }
+            var fi: i64 = 0;
+            while fi < mf.cflg_count() {
+                cc_argv.push(mf.cflg_ptr(fi));
+                fi += 1;
+            }
+            cc_argv.push(sp);
+            cc_argv.push(mf.p_dup_lit("-o"));
+            cc_argv.push(obj_cstr);
+            cc_argv.push(0);
+
+            let (crc, cerr): (i64, Error) = Process.run_argv(cc_p, cc_argv.data);
+            cc_argv.destroy();
+            if cerr.is_err() || crc != 0 {
+                ui_error(err, "C compilation failed (cgo).");
+                return 1;
+            }
+            extra_links.push(obj_cstr);
+            ci += 1;
+        }
+    }
+    var cl_i: i64 = 0;
+    while cl_i < mf.clib_count() {
+        extra_links.push(mf.clib_ptr(cl_i));
+        cl_i += 1;
+    }
 
     var cmsg: StringBuilder = StringBuilder.create();
     defer cmsg.destroy();
@@ -855,6 +937,9 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     if lscript_p != 0 && lscript_l > 0 {
         cargv.push(mf.p_dup_lit("-T"));
         cargv.push(mf.p_dup(lscript_p, lscript_l));
+    }
+    if use_cgo == 1 {
+        cargv.push(mf.p_dup_lit("--cgo"));
     }
     var li: i64 = 0;
     while li < extra_links.len {

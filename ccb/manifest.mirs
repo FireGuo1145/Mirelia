@@ -59,6 +59,20 @@ var g_lk_up: i64 = 0;
 var g_lk_ul: i64 = 0;
 var g_lk_n: i64 = 0;
 
+// CGO native C build metadata (collected from root + dependency mirelia.json)
+var g_csrc_p: i64 = 0;
+var g_csrc_l: i64 = 0;
+var g_csrc_n: i64 = 0;
+var g_cinc_p: i64 = 0;
+var g_cinc_l: i64 = 0;
+var g_cinc_n: i64 = 0;
+var g_cflg_p: i64 = 0;
+var g_cflg_l: i64 = 0;
+var g_cflg_n: i64 = 0;
+var g_clib_p: i64 = 0;
+var g_clib_l: i64 = 0;
+var g_clib_n: i64 = 0;
+
 export fn reset_manifest(name_p: i64, name_l: i64) -> void {
     pkg_init_tables();
     g_mod_name_p = p_dup(name_p, name_l); g_mod_name_l = name_l;
@@ -208,6 +222,15 @@ export fn pkg_init_tables() -> void {
     g_lk_cl = p_alloc_arr(MAX_PKGS);
     g_lk_up = p_alloc_arr(MAX_PKGS);
     g_lk_ul = p_alloc_arr(MAX_PKGS);
+
+    g_csrc_p = p_alloc_arr(MAX_PKGS);
+    g_csrc_l = p_alloc_arr(MAX_PKGS);
+    g_cinc_p = p_alloc_arr(MAX_PKGS);
+    g_cinc_l = p_alloc_arr(MAX_PKGS);
+    g_cflg_p = p_alloc_arr(MAX_PKGS);
+    g_cflg_l = p_alloc_arr(MAX_PKGS);
+    g_clib_p = p_alloc_arr(MAX_PKGS);
+    g_clib_l = p_alloc_arr(MAX_PKGS);
 }
 
 fn is_ws(c: i64) -> bool {
@@ -571,6 +594,124 @@ export fn load_manifest_file(path: []u8) -> bool {
         }
     }
     return true;
+}
+
+export fn csrc_count() -> i64 { return g_csrc_n; }
+export fn csrc_ptr(i: i64) -> i64 { return p_get(g_csrc_p, i); }
+export fn csrc_len(i: i64) -> i64 { return p_get(g_csrc_l, i); }
+export fn cinc_count() -> i64 { return g_cinc_n; }
+export fn cinc_ptr(i: i64) -> i64 { return p_get(g_cinc_p, i); }
+export fn cinc_len(i: i64) -> i64 { return p_get(g_cinc_l, i); }
+export fn cflg_count() -> i64 { return g_cflg_n; }
+export fn cflg_ptr(i: i64) -> i64 { return p_get(g_cflg_p, i); }
+export fn cflg_len(i: i64) -> i64 { return p_get(g_cflg_l, i); }
+export fn clib_count() -> i64 { return g_clib_n; }
+export fn clib_ptr(i: i64) -> i64 { return p_get(g_clib_p, i); }
+export fn clib_len(i: i64) -> i64 { return p_get(g_clib_l, i); }
+
+fn cgo_push_path(arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64, rel_p: i64, rel_l: i64) -> i64 {
+    if cnt >= MAX_PKGS { return cnt; }
+    if base_l > 0 && (rel_l == 0 || load_u8(rel_p) != '/') {
+        var sb: StringBuilder = StringBuilder.create();
+        defer sb.destroy();
+        sb.append_raw(base_p, base_l);
+        if load_u8(base_p + base_l - 1) != '/' { sb.append_byte('/'); }
+        sb.append_raw(rel_p, rel_l);
+        p_set(arr_p, cnt, p_dup(sb.buf, sb.len));
+        p_set(arr_l, cnt, sb.len);
+    } else {
+        p_set(arr_p, cnt, p_dup(rel_p, rel_l));
+        p_set(arr_l, cnt, rel_l);
+    }
+    return cnt + 1;
+}
+
+fn read_cgo_str_arr(b: i64, end: i64, apos: i64, arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64) -> i64 {
+    if apos < 0 || load_u8(b + apos) != '[' { return cnt; }
+    let aend: i64 = skip_json_val(b, end, apos);
+    var cur: i64 = cnt;
+    var i: i64 = apos + 1;
+    while i < aend {
+        i = skip_ws(b, aend, i);
+        if i >= aend || load_u8(b + i) == ']' { break; }
+        let s: JsonSpan = read_json_str(b, aend, i);
+        if s.ptr == 0 { break; }
+        cur = cgo_push_path(arr_p, arr_l, cur, base_p, base_l, s.ptr, s.len);
+        i = skip_ws(b, aend, s.next);
+        if i < aend && load_u8(b + i) == ',' { i += 1; }
+    }
+    return cur;
+}
+
+fn read_cgo_from_manifest(mf_path: i64, base_p: i64, base_l: i64) -> void {
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(mf_path);
+    if rerr.is_err() || rd.buf == 0 { return; }
+    defer Fs.free_read_result(rd);
+    let b: i64 = rd.buf;
+    let e: i64 = rd.len;
+    let cpos: i64 = find_obj_key(b, 0, e, "cgo");
+    if cpos < 0 || load_u8(b + cpos) != '{' { return; }
+    let cend: i64 = skip_json_val(b, e, cpos);
+
+    let spos: i64 = find_obj_key(b, cpos, cend, "sources");
+    g_csrc_n = read_cgo_str_arr(b, cend, spos, g_csrc_p, g_csrc_l, g_csrc_n, base_p, base_l);
+
+    let ipos: i64 = find_obj_key(b, cpos, cend, "include_dirs");
+    g_cinc_n = read_cgo_str_arr(b, cend, ipos, g_cinc_p, g_cinc_l, g_cinc_n, base_p, base_l);
+
+    let fpos: i64 = find_obj_key(b, cpos, cend, "cflags");
+    g_cflg_n = read_cgo_str_arr(b, cend, fpos, g_cflg_p, g_cflg_l, g_cflg_n, 0, 0);
+
+    let lpos: i64 = find_obj_key(b, cpos, cend, "libs");
+    g_clib_n = read_cgo_str_arr(b, cend, lpos, g_clib_p, g_clib_l, g_clib_n, 0, 0);
+}
+
+// 收集当前项目及所有依赖包（replace / 全局缓存）中的 CGO 配置
+export fn collect_all_cgo() -> void {
+    pkg_init_tables();
+    g_csrc_n = 0; g_cinc_n = 0; g_cflg_n = 0; g_clib_n = 0;
+
+    read_cgo_from_manifest(p_dup_lit("mirelia.json"), 0, 0);
+
+    // 1. replace 本地依赖包中的 cgo 配置
+    var ri: i64 = 0;
+    while ri < g_rep_n {
+        let rp: i64 = p_get(g_rep_pp, ri);
+        let rl: i64 = p_get(g_rep_pl, ri);
+        var mfp: StringBuilder = StringBuilder.create();
+        mfp.append_raw(rp, rl);
+        mfp.append("/mirelia.json");
+        read_cgo_from_manifest(mfp.to_cstr(), rp, rl);
+        mfp.destroy();
+        ri += 1;
+    }
+
+    // 2. dependencies 缓存依赖包中的 cgo 配置（跳过已被 replace 覆盖的包）
+    var di: i64 = 0;
+    while di < g_dep_n {
+        let dnp: i64 = p_get(g_dep_np, di);
+        let dnl: i64 = p_get(g_dep_nl, di);
+        var replaced: bool = false;
+        var rj: i64 = 0;
+        while rj < g_rep_n {
+            if raw_eq(p_get(g_rep_np, rj), p_get(g_rep_nl, rj), dnp, dnl) {
+                replaced = true; break;
+            }
+            rj += 1;
+        }
+        if !replaced {
+            let dvp: i64 = p_get(g_dep_vp, di);
+            let dvl: i64 = p_get(g_dep_vl, di);
+            var cdir: StringBuilder = cache_pkg_dir(dnp, dnl, dvp, dvl);
+            var mfp2: StringBuilder = StringBuilder.create();
+            mfp2.append_raw(cdir.buf, cdir.len);
+            mfp2.append("/mirelia.json");
+            read_cgo_from_manifest(mfp2.to_cstr(), cdir.buf, cdir.len);
+            mfp2.destroy();
+            cdir.destroy();
+        }
+        di += 1;
+    }
 }
 
 export fn save_manifest_file(path: []u8) -> Error {
