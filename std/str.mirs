@@ -164,6 +164,23 @@ export class StringBuilder {
         return raw_eq(self.buf, self.len, lit.ptr as i64, lit.len as i64);
     }
 
+    static fn of(s: []u8) -> StringBuilder {
+        var sb: StringBuilder = StringBuilder.create_with_cap((s.len as i64) + 16);
+        sb.append(s);
+        return sb;
+    }
+
+    op +(self, other: StringBuilder) -> StringBuilder {
+        var res: StringBuilder = StringBuilder.create_with_cap(self.len + other.len + 1);
+        if self.len > 0 { res.append_raw(self.buf, self.len); }
+        if other.len > 0 { res.append_raw(other.buf, other.len); }
+        return res;
+    }
+
+    op ==(self, other: StringBuilder) -> bool {
+        return raw_eq(self.buf, self.len, other.buf, other.len);
+    }
+
     fn destroy(self) -> void {
         if self.buf != 0 {
             free_pages(self.buf, self.cap);

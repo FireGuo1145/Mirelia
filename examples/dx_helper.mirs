@@ -1,0 +1,8 @@
+// examples/dx_helper.mirs
+// 被 dx_upgrade_demo 通过 `export * from "./dx_helper"` 重导出
+
+export const REEXPORT_TAG: []u8 = "from-helper";
+
+export fn reexported_mul(a: i64, b: i64) -> i64 {
+    return a * b;
+}

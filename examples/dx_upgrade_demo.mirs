@@ -1,0 +1,113 @@
+// examples/dx_upgrade_demo.mirs
+// 端到端验证全部 DX 升级特性：
+//   1. 自动加载 target/rt + 零样板 fn main()
+//   2. 入口模块 export fn 不改名 + export * from "./dx_helper" 重导出不改名
+//   3. 顶层字符串 const + 双返回值解构自动推断 (无需写 : (T1, T2))
+//   4. 方法与字段链式调用 (DateTime.now_utc().to_iso8601().as_slice() / obj.prop!.str_or(...))
+//   5. StringBuilder 运算符重载 (op + / op ==) + 模板字符串
+//   6. 编译期静态 RAII 自动析构 fn drop(self)（逆序析构 + 早退清理 + return Move 移交防双重释放）
+
+import { print, println } from "std/io";
+import { Str, StringBuilder } from "std/str";
+import { DateTime } from "std/time";
+import { JsObject, JsValue } from "std/object";
+
+export * from "./dx_helper";
+
+const APP_TAG: []u8 = "MireliaDX";
+
+var g_drop_log: i64 = 0;
+
+struct Resource {
+    id: i64,
+
+    fn drop(self) -> void {
+        // 按逆序记录每次析构的 id (十进制拼接)
+        g_drop_log = g_drop_log * 10 + self.id;
+    }
+}
+
+fn make_resource(id: i64) -> Resource {
+    let r: Resource = Resource { id: id };
+    return r; // Move 语义：此处不应触发 r.drop()！
+}
+
+fn test_early_return(flag: bool) -> i64 {
+    let a: Resource = make_resource(1);
+    let b: Resource = make_resource(2);
+    if flag {
+        return a.id + b.id; // 早退时自动按逆序调用 b.drop(), a.drop() -> 21
+    }
+    return 0;
+}
+
+export fn exported_sum(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn get_pair() -> (i64, bool) {
+    return (88, true);
+}
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+fn main() -> i64 {
+    // 1. 顶层字符串 const + export * from 重导出 + 入口不改名
+    if !Str.eq(APP_TAG, "MireliaDX") || !Str.eq(REEXPORT_TAG, "from-helper") {
+        return fail("string const / re-export const");
+    }
+    if reexported_mul(6, 7) != 42 || exported_sum(10, 5) != 15 {
+        return fail("re-exported / entry exported fn");
+    }
+    println("[1/5] Auto target/rt, bare main(), string const & export * OK");
+
+    // 2. 双返回值自动推断（无需手写 : (i64, bool)）
+    let (pv, pok) = get_pair();
+    if !pok || pv != 88 { return fail("tuple type inference"); }
+    println("[2/5] Tuple destructuring type inference OK");
+
+    // 3. 链式调用：DateTime.now_utc().to_iso8601().as_slice() 与 JsObject.prop!.str_or(...)
+    let iso: []u8 = DateTime.now_utc().to_iso8601().as_slice();
+    if (iso.len as i64) < 19 { return fail("chained DateTime.now_utc().to_iso8601().as_slice()"); }
+
+    var user: JsObject = JsObject.create();
+    user.set_str("name", "Alice");
+    let uname: []u8 = user.name!.str_or("guest");
+    if !Str.eq(uname, "Alice") { return fail("chained user.name!.str_or()"); }
+    user.destroy();
+    println("[3/5] Method & field chaining + JsValue.str_or OK");
+
+    // 4. StringBuilder op + / op == + 模板字符串
+    var s1: StringBuilder = StringBuilder.of("Hello, ");
+    var s2: StringBuilder = StringBuilder.of("Mirelia");
+    var s3: StringBuilder = s1 + s2;
+    var expected: StringBuilder = StringBuilder.of("Hello, Mirelia");
+    if !(s3 == expected) { return fail("StringBuilder op + / op =="); }
+    s1.destroy(); s2.destroy(); s3.destroy(); expected.destroy();
+
+    let tag: []u8 = APP_TAG;
+    let banner: []u8 = `${tag}:${pv}`;
+    if !Str.eq(banner, "MireliaDX:88") { return fail("template string"); }
+    println("[4/5] StringBuilder op + / op == & template string OK");
+
+    // 5. 编译期静态 RAII 自动析构 fn drop(self) + Move 语义防双重释放
+    g_drop_log = 0;
+    {
+        let r3: Resource = make_resource(3);
+        let r4: Resource = make_resource(4);
+        let _sum: i64 = r3.id + r4.id;
+    } // 块结束逆序析构：4, 3 -> g_drop_log == 43
+    if g_drop_log != 43 { return fail("block-scope reverse drop / move"); }
+
+    g_drop_log = 0;
+    let er: i64 = test_early_return(true);
+    if er != 3 || g_drop_log != 21 { return fail("early-return reverse drop"); }
+    println("[5/5] Compile-time RAII drop(self) + Move semantics OK");
+
+    println("=== DX Upgrade Demo: 5/5 PASSED! ===");
+    return 0;
+}

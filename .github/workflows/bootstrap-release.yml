@@ -133,13 +133,13 @@ jobs:
           ./build/mireliac_stage2 target list
 
           if [ "${{ matrix.target }}" = "aarch64-macos" ]; then
-            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo stdlib_full_demo stdlib_wave2_demo stdlib_enrich_demo async_demo stdlib_wave3_demo stdlib_go_parity_demo stdlib_go_parity2_demo stdlib_go_parity3_demo object_demo nil_optional_demo op_overload_demo private_access_demo; do
+            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo stdlib_full_demo stdlib_wave2_demo stdlib_enrich_demo async_demo stdlib_wave3_demo stdlib_go_parity_demo stdlib_go_parity2_demo stdlib_go_parity3_demo object_demo nil_optional_demo op_overload_demo private_access_demo dx_upgrade_demo; do
               ./build/mireliac_stage2 "examples/${demo}.mirs" \
                 --target aarch64-macos -o "build/${demo}.ll" --build "build/${demo}"
               "./build/${demo}"
             done
           else
-            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo stdlib_full_demo stdlib_wave2_demo stdlib_enrich_demo async_demo stdlib_wave3_demo stdlib_go_parity_demo stdlib_go_parity2_demo stdlib_go_parity3_demo object_demo nil_optional_demo op_overload_demo private_access_demo; do
+            for demo in full_verify closures_generics_demo tier1_syntax_demo tier2_syntax_demo tier3_syntax_demo stdlib_full_demo stdlib_wave2_demo stdlib_enrich_demo async_demo stdlib_wave3_demo stdlib_go_parity_demo stdlib_go_parity2_demo stdlib_go_parity3_demo object_demo nil_optional_demo op_overload_demo private_access_demo dx_upgrade_demo; do
               ./build/mireliac_stage2 "examples/${demo}.mirs" \
                 --target x86_64-linux --backend llvm -o "build/${demo}.ll"
               clang -O2 -fno-builtin -Wno-override-module -c "build/${demo}.ll" -o "build/${demo}.o"

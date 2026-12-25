@@ -80,6 +80,9 @@ var g_const_nptr: i64 = 0;
 var g_const_nlen: i64 = 0;
 var g_const_val: i64 = 0;
 var g_const_exp: i64 = 0;
+var g_const_is_str: i64 = 0;
+var g_const_sptr: i64 = 0;
+var g_const_slen: i64 = 0;
 
 // 全局变量条目: [mod_id, name_ptr, name_len, init_val, exported, sym_ptr, sym_len, is_import]
 var g_glob_count: i64 = 0;
@@ -237,6 +240,11 @@ var g_ll_term: i64 = 0;
 var g_ll_last_slice: i64 = 0;
 var g_ll_cur_ret_tid: i64 = 0;
 var g_ll_has_sret: i64 = 0;
+var g_ll_block_depth: i64 = 0;
+var g_drop_loc: i64 = 0;
+var g_drop_fid: i64 = 0;
+var g_drop_dep: i64 = 0;
+var g_drop_count: i64 = 0;
 
 fn init_tables() -> void {
     g_mod_path_ptr = arr_alloc(128);
@@ -251,6 +259,9 @@ fn init_tables() -> void {
     g_const_nlen = arr_alloc(4096);
     g_const_val = arr_alloc(4096);
     g_const_exp = arr_alloc(4096);
+    g_const_is_str = arr_alloc(4096);
+    g_const_sptr = arr_alloc(4096);
+    g_const_slen = arr_alloc(4096);
 
     g_glob_mod = arr_alloc(1024);
     g_glob_nptr = arr_alloc(1024);
@@ -297,6 +308,9 @@ fn init_tables() -> void {
     g_fn_has_self = arr_alloc(4096);
     g_fn_owner = arr_alloc(4096);
     g_fn_priv = arr_alloc(4096);
+    g_drop_loc = arr_alloc(256);
+    g_drop_fid = arr_alloc(256);
+    g_drop_dep = arr_alloc(256);
     g_fn_ret_tid = arr_alloc(4096);
     g_fn_pstart = arr_alloc(4096);
     g_fn_pcount = arr_alloc(4096);
@@ -530,8 +544,19 @@ fn compile_error(msg: []u8) -> never {
         err.write_i64(cur_line());
         err.write(": ");
     }
-    err.writeln(msg);
+    err.write("error: ");
+    err.write(msg);
+    if g_pos < g_tok_count && cur_len() > 0 && cur_len() <= 48 {
+        err.write(" (near '");
+        err.write_raw(cur_ptr(), cur_len());
+        err.write("')");
+    }
+    err.writeln("");
     rt.exit(1);
+}
+
+fn diag_error(msg: []u8) -> never {
+    compile_error(msg);
 }
 
 fn expect(k: i64) -> void {
@@ -544,10 +569,16 @@ fn expect(k: i64) -> void {
             err.write_i64(cur_line());
             err.write(": ");
         }
-        err.write("Syntax error: expected token ");
-        err.write_i64(k);
+        err.write("syntax error: expected ");
+        err.write(tk.token_name(k));
         err.write(", got ");
-        err.writeln_i64(cur_k());
+        err.write(tk.token_name(cur_k()));
+        if g_pos < g_tok_count && cur_len() > 0 && cur_len() <= 48 {
+            err.write(" ('");
+            err.write_raw(cur_ptr(), cur_len());
+            err.write("')");
+        }
+        err.writeln("");
         rt.exit(1);
     }
     g_pos = g_pos + 1;
@@ -1106,9 +1137,21 @@ fn register_fn_sig(
 
     var eff_lptr: i64 = link_ptr;
     var eff_llen: i64 = link_len;
+    var eff_exp: i64 = exported;
     if is_extern == 1 && eff_llen == 0 {
         eff_lptr = nptr;
         eff_llen = nlen;
+    }
+    if mod_id == 0 && owner_tid < 0 && eff_llen == 0 {
+        if raw_eq(nptr, nlen, "main".ptr as i64, 4) {
+            let mm: []u8 = "mirelia_main";
+            eff_lptr = mm.ptr as i64;
+            eff_llen = 12;
+            eff_exp = 1;
+        } else if exported == 1 {
+            eff_lptr = nptr;
+            eff_llen = nlen;
+        }
     }
 
     let sym_p: i64 = make_mangled_sym(mod_id, owner_tid, nptr, nlen, eff_lptr, eff_llen);
@@ -1120,7 +1163,7 @@ fn register_fn_sig(
     arr_set(g_fn_nlen, fid, nlen);
     arr_set(g_fn_sptr, fid, sym_p);
     arr_set(g_fn_slen, fid, sym_l);
-    arr_set(g_fn_exp, fid, exported);
+    arr_set(g_fn_exp, fid, eff_exp);
     arr_set(g_fn_naked, fid, is_naked);
     arr_set(g_fn_extern, fid, is_extern);
     arr_set(g_fn_static, fid, is_static);
@@ -1234,6 +1277,9 @@ fn load_module(path_cstr: i64) -> i64 {
                     arr_set(g_const_nptr, g_const_count, ap);
                     arr_set(g_const_nlen, g_const_count, al);
                     arr_set(g_const_val, g_const_count, arr_get(g_const_val, ci));
+                    arr_set(g_const_is_str, g_const_count, arr_get(g_const_is_str, ci));
+                    arr_set(g_const_sptr, g_const_count, arr_get(g_const_sptr, ci));
+                    arr_set(g_const_slen, g_const_count, arr_get(g_const_slen, ci));
                     arr_set(g_const_exp, g_const_count, 0);
                     g_const_count = g_const_count + 1;
                 } else {
@@ -1286,6 +1332,64 @@ fn load_module(path_cstr: i64) -> i64 {
 
         if accept(tk.TK_EXPORT) {
             exported = 1;
+            // Re-export all: `export * from "./mod";`
+            if accept(tk.TK_STAR) {
+                expect(tk.TK_FROM);
+                let rp_e: i64 = cur_ptr();
+                let rl_e: i64 = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_SEMI);
+                let dep_path_e: i64 = resolve_import_path(saved_path, plen, rp_e, rl_e);
+                let dep_id_e: i64 = load_module(dep_path_e);
+                // Re-export functions (and unmangle if this is entry module mod_id == 0!)
+                var rfi: i64 = 0;
+                while rfi < g_fn_count {
+                    if arr_get(g_fn_mod, rfi) == dep_id_e && arr_get(g_fn_exp, rfi) == 1 && arr_get(g_fn_owner, rfi) == -1 {
+                        let rnp: i64 = arr_get(g_fn_nptr, rfi);
+                        let rnl: i64 = arr_get(g_fn_nlen, rfi);
+                        if mod_id == 0 {
+                            let new_sym: i64 = make_mangled_sym(0, -1, rnp, rnl, rnp, rnl);
+                            arr_set(g_fn_sptr, rfi, new_sym);
+                            arr_set(g_fn_slen, rfi, cstr_len(new_sym));
+                        }
+                        arr_set(g_fnimp_mod, g_fnimp_count, mod_id);
+                        arr_set(g_fnimp_nptr, g_fnimp_count, rnp);
+                        arr_set(g_fnimp_nlen, g_fnimp_count, rnl);
+                        arr_set(g_fnimp_fid, g_fnimp_count, rfi);
+                        g_fnimp_count = g_fnimp_count + 1;
+                    }
+                    rfi = rfi + 1;
+                }
+                // Re-export constants
+                var rci: i64 = 0;
+                while rci < g_const_count {
+                    if arr_get(g_const_mod, rci) == dep_id_e && arr_get(g_const_exp, rci) == 1 {
+                        arr_set(g_const_mod, g_const_count, mod_id);
+                        arr_set(g_const_nptr, g_const_count, arr_get(g_const_nptr, rci));
+                        arr_set(g_const_nlen, g_const_count, arr_get(g_const_nlen, rci));
+                        arr_set(g_const_val, g_const_count, arr_get(g_const_val, rci));
+                        arr_set(g_const_is_str, g_const_count, arr_get(g_const_is_str, rci));
+                        arr_set(g_const_sptr, g_const_count, arr_get(g_const_sptr, rci));
+                        arr_set(g_const_slen, g_const_count, arr_get(g_const_slen, rci));
+                        arr_set(g_const_exp, g_const_count, 1);
+                        g_const_count = g_const_count + 1;
+                    }
+                    rci = rci + 1;
+                }
+                // Re-export types
+                var rti: i64 = 0;
+                while rti < g_type_count {
+                    if arr_get(g_type_mod, rti) == dep_id_e && arr_get(g_type_exp, rti) == 1 {
+                        arr_set(g_tyimp_mod, g_tyimp_count, mod_id);
+                        arr_set(g_tyimp_nptr, g_tyimp_count, arr_get(g_type_nptr, rti));
+                        arr_set(g_tyimp_nlen, g_tyimp_count, arr_get(g_type_nlen, rti));
+                        arr_set(g_tyimp_tid, g_tyimp_count, rti);
+                        g_tyimp_count = g_tyimp_count + 1;
+                    }
+                    rti = rti + 1;
+                }
+                continue;
+            }
             if accept(tk.TK_LPAREN) {
                 expect(tk.TK_IDENT); // link_name
                 expect(tk.TK_EQ);
@@ -1301,16 +1405,37 @@ fn load_module(path_cstr: i64) -> i64 {
             let cl: i64 = cur_len();
             expect(tk.TK_IDENT);
             expect(tk.TK_COLON);
-            parse_type_ref(mod_id);
+            let ctid: i64 = parse_type_ref(mod_id);
             expect(tk.TK_EQ);
-            let cv: i64 = eval_const_expr(mod_id);
-            expect(tk.TK_SEMI);
-            arr_set(g_const_mod, g_const_count, mod_id);
-            arr_set(g_const_nptr, g_const_count, cp);
-            arr_set(g_const_nlen, g_const_count, cl);
-            arr_set(g_const_val, g_const_count, cv);
-            arr_set(g_const_exp, g_const_count, exported);
-            g_const_count = g_const_count + 1;
+            if ctid == 1 && cur_k() == tk.TK_STRING {
+                let rp_c: i64 = cur_ptr();
+                let rl_c: i64 = cur_len();
+                g_pos = g_pos + 1;
+                expect(tk.TK_SEMI);
+                let dec_b: i64 = arena_alloc(rl_c + 1);
+                let dec_l: i64 = decode_str_to_buf(rp_c, rl_c, dec_b);
+                arr_set(g_const_mod, g_const_count, mod_id);
+                arr_set(g_const_nptr, g_const_count, cp);
+                arr_set(g_const_nlen, g_const_count, cl);
+                arr_set(g_const_val, g_const_count, 0);
+                arr_set(g_const_is_str, g_const_count, 1);
+                arr_set(g_const_sptr, g_const_count, dec_b);
+                arr_set(g_const_slen, g_const_count, dec_l);
+                arr_set(g_const_exp, g_const_count, exported);
+                g_const_count = g_const_count + 1;
+            } else {
+                let cv: i64 = eval_const_expr(mod_id);
+                expect(tk.TK_SEMI);
+                arr_set(g_const_mod, g_const_count, mod_id);
+                arr_set(g_const_nptr, g_const_count, cp);
+                arr_set(g_const_nlen, g_const_count, cl);
+                arr_set(g_const_val, g_const_count, cv);
+                arr_set(g_const_is_str, g_const_count, 0);
+                arr_set(g_const_sptr, g_const_count, 0);
+                arr_set(g_const_slen, g_const_count, 0);
+                arr_set(g_const_exp, g_const_count, exported);
+                g_const_count = g_const_count + 1;
+            }
         } else if accept(tk.TK_VAR) {
             let gp: i64 = cur_ptr();
             let gl: i64 = cur_len();
@@ -1593,6 +1718,24 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
                 let fid: i64 = find_method(tid, mp, ml);
                 if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
                 infer_skip_parens();
+                while res >= 100 && accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                    let cp: i64 = cur_ptr();
+                    let cl: i64 = cur_len();
+                    g_pos = g_pos + 1;
+                    if cur_k() == tk.TK_LPAREN {
+                        let cfid: i64 = find_method(res - 100, cp, cl);
+                        if cfid >= 0 { res = arr_get(g_fn_ret_tid, cfid); } else { res = 0; }
+                        infer_skip_parens();
+                    } else {
+                        let cfi: i64 = find_field(res - 100, cp, cl);
+                        if cfi >= 0 && (arr_get(g_field_priv, cfi) == 0 || g_cur_owner_tid == (res - 100)) {
+                            res = arr_get(g_field_tid, cfi);
+                        } else {
+                            let cop: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                            if cop >= 0 { res = arr_get(g_fn_ret_tid, cop); } else { res = 0; }
+                        }
+                    }
+                }
                 if is_binop_tok(cur_k()) { res = 0; }
                 g_pos = saved_pos;
                 return res;
@@ -1604,6 +1747,24 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
             let fid: i64 = find_fn(mod_id, p1, l1);
             if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
             infer_skip_parens();
+            while res >= 100 && accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                let cp: i64 = cur_ptr();
+                let cl: i64 = cur_len();
+                g_pos = g_pos + 1;
+                if cur_k() == tk.TK_LPAREN {
+                    let cfid: i64 = find_method(res - 100, cp, cl);
+                    if cfid >= 0 { res = arr_get(g_fn_ret_tid, cfid); } else { res = 0; }
+                    infer_skip_parens();
+                } else {
+                    let cfi: i64 = find_field(res - 100, cp, cl);
+                    if cfi >= 0 && (arr_get(g_field_priv, cfi) == 0 || g_cur_owner_tid == (res - 100)) {
+                        res = arr_get(g_field_tid, cfi);
+                    } else {
+                        let cop: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                        if cop >= 0 { res = arr_get(g_fn_ret_tid, cop); } else { res = 0; }
+                    }
+                }
+            }
             if is_binop_tok(cur_k()) { res = 0; }
             g_pos = saved_pos;
             return res;
@@ -1661,7 +1822,15 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
             return res;
         }
 
-        // 5. Global variable (all globals are scalar i64)
+        // 5. Constant (i64 or []u8 string)
+        let ci: i64 = find_const(mod_id, p1, l1);
+        if ci >= 0 {
+            if arr_get(g_const_is_str, ci) == 1 { res = 1; } else { res = 0; }
+            g_pos = saved_pos;
+            return res;
+        }
+
+        // 6. Global variable (all globals are scalar i64)
         let gi: i64 = find_glob(mod_id, p1, l1);
         if gi >= 0 {
             res = 0;
@@ -3463,6 +3632,65 @@ fn ll_load_loc_ptr(li: i64) -> i64 {
     return t;
 }
 
+fn ll_continue_chain(cur_ptr_in: i64, cur_tid_in: i64, dst_kind: i64, dst_id: i64) -> i64 {
+    var cur_p: i64 = cur_ptr_in;
+    var cur_tid: i64 = cur_tid_in;
+    while cur_tid >= 100 && accept(tk.TK_DOT) {
+        let mp: i64 = cur_ptr();
+        let ml: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        if cur_k() == tk.TK_LPAREN {
+            let fid: i64 = find_method(cur_tid - 100, mp, ml);
+            let rtid: i64 = arr_get(g_fn_ret_tid, fid);
+            if rtid >= 100 {
+                return ll_gen_call(fid, 0 - cur_p - 2, dst_kind, dst_id);
+            }
+            return ll_gen_call(fid, 0 - cur_p - 2, 0, 0);
+        }
+        let fi: i64 = find_field(cur_tid - 100, mp, ml);
+        if fi >= 0 && check_field_accessible(cur_tid - 100, fi) {
+            let foff: i64 = arr_get(g_field_off, fi);
+            let ftid: i64 = arr_get(g_field_tid, fi);
+            let fp: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(fp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(cur_p); emit_s(", i64 "); emit_i64(foff); emit_nl();
+            if ftid >= 100 {
+                cur_p = fp;
+                cur_tid = ftid;
+                continue;
+            }
+            let fv: i64 = ll_new_tmp();
+            if ftid == 1 {
+                emit_s("  "); ll_emit_tmp(fv); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
+                g_ll_last_slice = 1;
+            } else {
+                emit_s("  "); ll_emit_tmp(fv); emit_s(" = load i64, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
+                g_ll_last_slice = 0;
+            }
+            return fv;
+        }
+        let op_dot: i64 = find_method(cur_tid - 100, "__op_dot".ptr as i64, 8);
+        if op_dot >= 0 {
+            let rtid_d: i64 = arr_get(g_fn_ret_tid, op_dot);
+            if rtid_d >= 100 {
+                let rsz_d: i64 = type_size_of(rtid_d);
+                let nxt_d: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(nxt_d); emit_s(" = alloca ["); emit_i64(rsz_d); emit_line(" x i8], align 8");
+                ll_emit_op_dot_call(op_dot, 0 - cur_p - 2, mp, ml, 3, nxt_d);
+                cur_p = nxt_d;
+                cur_tid = rtid_d;
+                continue;
+            }
+            return ll_emit_op_dot_call(op_dot, 0 - cur_p - 2, mp, ml, 0, 0);
+        }
+        diag_error("unresolved member in chained access");
+    }
+    if dst_kind > 0 && cur_tid >= 100 {
+        ll_emit_copy_bytes(dst_kind, dst_id, 0, cur_p, type_size_of(cur_tid));
+    }
+    g_ll_last_slice = 0;
+    return 0;
+}
+
 fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     check_fn_accessible(fid);
     expect(tk.TK_LPAREN);
@@ -3473,6 +3701,9 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
         let rp: i64 = ll_load_loc_ptr(recv_loc);
         arg_kinds.push(2);
         arg_ids.push(rp);
+    } else if recv_loc <= -2 {
+        arg_kinds.push(2);
+        arg_ids.push(0 - recv_loc - 2);
     }
 
     let pstart: i64 = arr_get(g_fn_pstart, fid);
@@ -3503,6 +3734,17 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     expect(tk.TK_RPAREN);
 
     let rtid: i64 = arr_get(g_fn_ret_tid, fid);
+    var eff_sret_k: i64 = sret_kind;
+    var eff_sret_id: i64 = sret_id;
+    var chain_tmp: i64 = -1;
+    if rtid >= 100 && cur_k() == tk.TK_DOT {
+        let rsz_c: i64 = type_size_of(rtid);
+        chain_tmp = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(chain_tmp); emit_s(" = alloca ["); emit_i64(rsz_c); emit_line(" x i8], align 8");
+        eff_sret_k = 3;
+        eff_sret_id = chain_tmp;
+    }
+
     var res_tmp: i64 = 0;
     if rtid >= 100 {
         emit_s("  call void ");
@@ -3517,11 +3759,11 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
     emit_ch('(');
 
     var first: i64 = 1;
-    if sret_kind > 0 {
+    if eff_sret_k > 0 {
         emit_s("ptr ");
-        if sret_kind == 1 { emit_s("%__sret"); }
-        else if sret_kind == 2 { emit_s("%v_"); emit_i64(sret_id); }
-        else { ll_emit_tmp(sret_id); }
+        if eff_sret_k == 1 { emit_s("%__sret"); }
+        else if eff_sret_k == 2 { emit_s("%v_"); emit_i64(eff_sret_id); }
+        else { ll_emit_tmp(eff_sret_id); }
         first = 0;
     }
 
@@ -3540,6 +3782,9 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
 
     arg_kinds.destroy();
     arg_ids.destroy();
+    if chain_tmp >= 0 {
+        return ll_continue_chain(chain_tmp, rtid, sret_kind, sret_id);
+    }
     if rtid == 1 { g_ll_last_slice = 1; } else { g_ll_last_slice = 0; }
     return res_tmp;
 }
@@ -3564,9 +3809,20 @@ fn ll_emit_op_dot_call(fid: i64, self_li: i64, kp: i64, kl: i64, dst_kind: i64, 
     emit_s("  "); ll_emit_tmp(s1); emit_s(" = insertvalue { i64, i64 } undef, i64 "); ll_emit_tmp(p); emit_line(", 0");
     emit_s("  "); ll_emit_tmp(s2); emit_s(" = insertvalue { i64, i64 } "); ll_emit_tmp(s1); emit_s(", i64 "); emit_i64(kl); emit_line(", 1");
 
-    let sp: i64 = ll_load_loc_ptr(self_li);
+    var sp: i64 = 0;
+    if self_li >= 0 { sp = ll_load_loc_ptr(self_li); }
+    else { sp = 0 - self_li - 2; }
     let rtid: i64 = arr_get(g_fn_ret_tid, fid);
     if rtid >= 100 {
+        if cur_k() == tk.TK_DOT {
+            let rsz_d: i64 = type_size_of(rtid);
+            let ch_d: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(ch_d); emit_s(" = alloca ["); emit_i64(rsz_d); emit_line(" x i8], align 8");
+            emit_s("  call void "); ll_emit_fn_sym(fid); emit_s("(ptr "); ll_emit_tmp(ch_d);
+            emit_s(", ptr "); ll_emit_tmp(sp);
+            emit_s(", { i64, i64 } "); ll_emit_tmp(s2); emit_line(")");
+            return ll_continue_chain(ch_d, rtid, dst_kind, dst_id);
+        }
         emit_s("  call void "); ll_emit_fn_sym(fid); emit_s("(ptr ");
         if dst_kind == 1 { emit_s("%__sret"); }
         else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
@@ -3614,7 +3870,7 @@ fn check_field_accessible(tid: i64, fi: i64) -> bool {
 
 fn check_fn_accessible(fid: i64) -> void {
     if fid >= 0 && arr_get(g_fn_priv, fid) == 1 && g_cur_owner_tid != arr_get(g_fn_owner, fid) {
-        rt.panic("Access error: cannot call private method outside its class/struct");
+        diag_error("Access error: cannot call private method outside its class/struct");
     }
 }
 
@@ -3627,7 +3883,7 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
         expect(tk.TK_COLON);
         let fi: i64 = find_field(tid, fp, fl);
         if !check_field_accessible(tid, fi) {
-            rt.panic("Access error: cannot initialize private field outside its class/struct");
+            diag_error("Access error: cannot initialize private field outside its class/struct");
         }
         let foff: i64 = arr_get(g_field_off, fi);
         let ftid: i64 = arr_get(g_field_tid, fi);
@@ -3743,7 +3999,8 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
         let p2: i64 = cur_ptr();
         let l2: i64 = cur_len();
         expect(tk.TK_IDENT);
-        if accept(tk.TK_DOT) {
+        if cur_k() == tk.TK_DOT && find_ns(g_cur_mod, p1, l1) >= 0 {
+            g_pos = g_pos + 1;
             let p3: i64 = cur_ptr();
             let l3: i64 = cur_len();
             expect(tk.TK_IDENT);
@@ -3789,6 +4046,10 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
                 let bp_f: i64 = ll_load_loc_ptr(li_f);
                 let sp_f: i64 = ll_new_tmp();
                 emit_s("  "); ll_emit_tmp(sp_f); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp_f); emit_s(", i64 "); emit_i64(foff_f); emit_nl();
+                if ftid_f >= 100 && cur_k() == tk.TK_DOT {
+                    ll_continue_chain(sp_f, ftid_f, dst_kind, dst_id);
+                    return;
+                }
                 ll_emit_copy_bytes(dst_kind, dst_id, 0, sp_f, fsz);
                 return;
             }
@@ -3798,7 +4059,7 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
                 return;
             }
             if fi_f >= 0 {
-                rt.panic("Access error: cannot read private field outside its class/struct");
+                diag_error("Access error: cannot read private field outside its class/struct");
             }
         }
     }
@@ -4233,7 +4494,8 @@ fn ll_gen_primary() -> i64 {
             let l2: i64 = cur_len();
             expect(tk.TK_IDENT);
 
-            if accept(tk.TK_DOT) {
+            if cur_k() == tk.TK_DOT && find_ns(g_cur_mod, p1, l1) >= 0 {
+                g_pos = g_pos + 1;
                 let p3: i64 = cur_ptr();
                 let l3: i64 = cur_len();
                 expect(tk.TK_IDENT);
@@ -4279,8 +4541,11 @@ fn ll_gen_primary() -> i64 {
                         let ftid: i64 = arr_get(g_field_tid, fi);
                         let bp: i64 = ll_load_loc_ptr(li);
                         let fp: i64 = ll_new_tmp();
-                        let fv: i64 = ll_new_tmp();
                         emit_s("  "); ll_emit_tmp(fp); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(bp); emit_s(", i64 "); emit_i64(foff); emit_nl();
+                        if ftid >= 100 && cur_k() == tk.TK_DOT {
+                            return ll_continue_chain(fp, ftid, 0, 0);
+                        }
+                        let fv: i64 = ll_new_tmp();
                         if ftid == 1 {
                             emit_s("  "); ll_emit_tmp(fv); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(fp); emit_line(", align 8");
                             g_ll_last_slice = 1;
@@ -4295,7 +4560,7 @@ fn ll_gen_primary() -> i64 {
                         return ll_emit_op_dot_call(op_dot, li, p2, l2, 0, 0);
                     }
                     if fi >= 0 {
-                        rt.panic("Access error: cannot read private field outside its class/struct");
+                        diag_error("Access error: cannot read private field outside its class/struct");
                     }
                 }
             }
@@ -4311,7 +4576,7 @@ fn ll_gen_primary() -> i64 {
                 let tid: i64 = find_type(g_cur_mod, p1, l1);
                 if tid >= 0 { return ll_imm(arr_get(g_type_size, tid)); }
             }
-            rt.panic("LLVM: unresolved dot access");
+            diag_error("unresolved dot access");
         }
 
         let li: i64 = find_local(p1, l1);
@@ -4378,7 +4643,25 @@ fn ll_gen_primary() -> i64 {
             return r;
         }
         let ci: i64 = find_const(g_cur_mod, p1, l1);
-        if ci >= 0 { return ll_imm(arr_get(g_const_val, ci)); }
+        if ci >= 0 {
+            if arr_get(g_const_is_str, ci) == 1 {
+                let sid_c: i64 = g_str_count;
+                let csp: i64 = arr_get(g_const_sptr, ci);
+                let csl: i64 = arr_get(g_const_slen, ci);
+                arr_set(g_str_ptr, sid_c, csp);
+                arr_set(g_str_len, sid_c, csl);
+                g_str_count = g_str_count + 1;
+                let pc: i64 = ll_new_tmp();
+                let sc1: i64 = ll_new_tmp();
+                let sc2: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(pc); emit_s(" = ptrtoint ptr @L_str_"); emit_i64(sid_c); emit_line(" to i64");
+                emit_s("  "); ll_emit_tmp(sc1); emit_s(" = insertvalue { i64, i64 } undef, i64 "); ll_emit_tmp(pc); emit_line(", 0");
+                emit_s("  "); ll_emit_tmp(sc2); emit_s(" = insertvalue { i64, i64 } "); ll_emit_tmp(sc1); emit_s(", i64 "); emit_i64(csl); emit_line(", 1");
+                g_ll_last_slice = 1;
+                return sc2;
+            }
+            return ll_imm(arr_get(g_const_val, ci));
+        }
         let gi: i64 = find_glob(g_cur_mod, p1, l1);
         if gi >= 0 {
             let r: i64 = ll_new_tmp();
@@ -4397,9 +4680,9 @@ fn ll_gen_primary() -> i64 {
             g_ll_last_slice = 0;
             return r;
         }
-        rt.panic("LLVM: undefined identifier");
+        diag_error("undefined identifier");
     }
-    rt.panic("LLVM: unexpected primary token");
+    diag_error("unexpected token in expression");
 }
 
 fn ll_gen_asm_stmt() -> void {
@@ -4564,8 +4847,35 @@ fn ll_emit_compound_op(op: i64, lhs: i64, rhs: i64) -> i64 {
     return r;
 }
 
+fn ll_register_drop(li: i64, tid: i64) -> void {
+    if li < 0 || tid < 100 || g_drop_count >= 256 { return; }
+    let dfid: i64 = find_method(tid - 100, "drop".ptr as i64, 4);
+    if dfid >= 0 {
+        arr_set(g_drop_loc, g_drop_count, li);
+        arr_set(g_drop_fid, g_drop_count, dfid);
+        arr_set(g_drop_dep, g_drop_count, g_ll_block_depth);
+        g_drop_count = g_drop_count + 1;
+    }
+}
+
+fn ll_emit_drops(min_depth: i64, skip1: i64, skip2: i64) -> void {
+    var i: i64 = g_drop_count - 1;
+    while i >= 0 {
+        if arr_get(g_drop_dep, i) < min_depth { break; }
+        let dli: i64 = arr_get(g_drop_loc, i);
+        if dli != skip1 && dli != skip2 {
+            let dfid: i64 = arr_get(g_drop_fid, i);
+            let dp: i64 = ll_load_loc_ptr(dli);
+            emit_s("  call i64 "); ll_emit_fn_sym(dfid);
+            emit_s("(ptr "); ll_emit_tmp(dp); emit_line(")");
+        }
+        i = i - 1;
+    }
+}
+
 fn ll_gen_block() -> void {
     expect(tk.TK_LBRACE);
+    g_ll_block_depth = g_ll_block_depth + 1;
     while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
         if g_ll_term == 1 {
             // Skip unreachable statements inside block cleanly
@@ -4575,10 +4885,21 @@ fn ll_gen_block() -> void {
         }
         ll_gen_stmt();
     }
+    if g_ll_term == 0 {
+        ll_emit_drops(g_ll_block_depth, -1, -1);
+    }
+    while g_drop_count > 0 && arr_get(g_drop_dep, g_drop_count - 1) >= g_ll_block_depth {
+        g_drop_count = g_drop_count - 1;
+    }
+    g_ll_block_depth = g_ll_block_depth - 1;
     expect(tk.TK_RBRACE);
 }
 
 fn ll_gen_stmt() -> void {
+    if cur_k() == tk.TK_LBRACE {
+        ll_gen_block();
+        return;
+    }
     if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
         g_pos = g_pos + 1;
         if accept(tk.TK_LPAREN) {
@@ -4616,6 +4937,7 @@ fn ll_gen_stmt() -> void {
             if !raw_eq(np1, nl1, "_".ptr as i64, 1) {
                 if t0 >= 100 {
                     ll_emit_copy_bytes(2, li1, 0, tmp_tup, type_size_of(t0));
+                    ll_register_drop(li1, t0);
                 } else if t0 == 1 {
                     let v0: i64 = ll_new_tmp();
                     emit_s("  "); ll_emit_tmp(v0); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(tmp_tup); emit_line(", align 8");
@@ -4632,6 +4954,7 @@ fn ll_gen_stmt() -> void {
                 emit_s("  "); ll_emit_tmp(p1); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(tmp_tup); emit_s(", i64 "); emit_i64(off1); emit_nl();
                 if t1 >= 100 {
                     ll_emit_copy_bytes(2, li2, 0, p1, type_size_of(t1));
+                    ll_register_drop(li2, t1);
                 } else if t1 == 1 {
                     let v1: i64 = ll_new_tmp();
                     emit_s("  "); ll_emit_tmp(v1); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(p1); emit_line(", align 8");
@@ -4658,6 +4981,7 @@ fn ll_gen_stmt() -> void {
         if tid < 0 { tid = arr_get(g_loc_tid, li); }
         if tid >= 100 {
             ll_gen_agg_into(2, li, tid);
+            ll_register_drop(li, tid);
         } else {
             let v: i64 = ll_gen_expr();
             if tid == 1 {
@@ -4681,17 +5005,33 @@ fn ll_gen_stmt() -> void {
 
     if accept(tk.TK_RETURN) {
         if accept(tk.TK_SEMI) {
+            ll_emit_drops(0, -1, -1);
             emit_defers_llvm();
             if g_ll_has_sret == 1 { emit_line("  ret void"); }
             else if g_ll_cur_ret_tid == 1 { emit_line("  ret { i64, i64 } zeroinitializer"); }
             else { emit_line("  ret i64 0"); }
         } else {
             if g_ll_has_sret == 1 {
+                // Detect moved local(s) in `return v;` or `return (v1, v2);` to prevent double-drop
+                var skip1: i64 = -1;
+                var skip2: i64 = -1;
+                if cur_k() == tk.TK_IDENT && peek_k(1) == tk.TK_SEMI {
+                    skip1 = find_local(cur_ptr(), cur_len());
+                } else if cur_k() == tk.TK_LPAREN {
+                    if peek_k(1) == tk.TK_IDENT && peek_k(2) == tk.TK_COMMA {
+                        skip1 = find_local(tok_ptr_at(g_pos + 1), tok_len_at(g_pos + 1));
+                    }
+                    if peek_k(3) == tk.TK_IDENT && peek_k(4) == tk.TK_RPAREN {
+                        skip2 = find_local(tok_ptr_at(g_pos + 3), tok_len_at(g_pos + 3));
+                    }
+                }
                 ll_gen_agg_into(1, 0, g_ll_cur_ret_tid);
+                ll_emit_drops(0, skip1, skip2);
                 emit_defers_llvm();
                 emit_line("  ret void");
             } else {
                 let v: i64 = ll_gen_expr();
+                ll_emit_drops(0, -1, -1);
                 emit_defers_llvm();
                 if g_ll_cur_ret_tid == 1 {
                     emit_s("  ret { i64, i64 } "); ll_emit_tmp(v); emit_nl();
@@ -4893,7 +5233,7 @@ fn ll_gen_stmt() -> void {
         let ltid: i64 = arr_get(g_loc_tid, li);
         let fi: i64 = find_field(ltid - 100, fp_n, fl_n);
         if !check_field_accessible(ltid - 100, fi) {
-            rt.panic("Access error: cannot modify private field outside its class/struct");
+            diag_error("Access error: cannot modify private field outside its class/struct");
         }
         let foff: i64 = arr_get(g_field_off, fi);
         let rhs: i64 = ll_gen_expr();
@@ -4940,7 +5280,7 @@ fn ll_gen_stmt() -> void {
         let ltid: i64 = arr_get(g_loc_tid, li);
         let fi: i64 = find_field(ltid - 100, fp_n, fl_n);
         if !check_field_accessible(ltid - 100, fi) {
-            rt.panic("Access error: cannot modify private field outside its class/struct");
+            diag_error("Access error: cannot modify private field outside its class/struct");
         }
         let foff: i64 = arr_get(g_field_off, fi);
         let ftid: i64 = arr_get(g_field_tid, fi);
@@ -5191,6 +5531,8 @@ fn gen_all_llvm() -> void {
         g_cur_owner_tid = arr_get(g_fn_owner, fi);
         g_loc_count = 0;
         g_defer_count = 0;
+        g_drop_count = 0;
+        g_ll_block_depth = 0;
         if arr_get(g_fn_has_self, fi) == 1 {
             let ow: i64 = arr_get(g_fn_owner, fi);
             add_local("self".ptr as i64, 4, 100 + ow, 0, 8, 1);
@@ -6836,6 +7178,14 @@ fn main() -> i64 {
     }
 
     load_module(input_cstr);
+    // Auto-load platform runtime targets/<triple>/rt.mirs for hosted targets
+    if g_tgt_freestanding == 0 && no_entry == 0 {
+        let rt_spec: []u8 = "target/rt";
+        let rt_path: i64 = resolve_import_path(input_cstr, cstr_len(input_cstr), rt_spec.ptr as i64, rt_spec.len as i64);
+        if Fs.exists_cstr(rt_path) {
+            load_module(rt_path);
+        }
+    }
     if g_backend_llvm == 1 {
         gen_all_llvm();
     } else if g_target_id == 1 {

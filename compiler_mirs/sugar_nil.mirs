@@ -183,6 +183,9 @@ fn has_nil_syntax(src: i64, len: i64) -> bool {
             while i < len && n_is_id_char(load_u8(src + i)) { i += 1; }
             let wl: i64 = i - ws;
             if n_eq_lit(src + ws, wl, "nil") { return true; }
+            if i < len && load_u8(src + i) == '!' && (i + 1 >= len || load_u8(src + i + 1) != '=') {
+                return true;
+            }
             continue;
         }
         i += 1;
@@ -1376,6 +1379,42 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
                         body.append(".val");
                         i += 1;
                         continue;
+                    }
+                } else {
+                    // Non-optional variable reassignment whose RHS uses `?.` or `??`
+                    let eqp2: i64 = n_skip_ws_cmt(src, len, i);
+                    if eqp2 < len && load_u8(src + eqp2) == '=' && (eqp2 + 1 >= len || load_u8(src + eqp2 + 1) != '=') {
+                        let es2: i64 = n_skip_ws_cmt(src, len, eqp2 + 1);
+                        var se2: i64 = es2;
+                        var bd_r: i64 = 0; var pd_r: i64 = 0;
+                        var has_q: bool = false;
+                        while se2 < len {
+                            let ch_r: i64 = load_u8(src + se2);
+                            if ch_r == '"' || ch_r == '\'' { se2 = n_skip_str(src, len, se2); continue; }
+                            if ch_r == '{' { bd_r += 1; }
+                            else if ch_r == '}' { if bd_r > 0 { bd_r -= 1; } }
+                            else if ch_r == '(' || ch_r == '[' { pd_r += 1; }
+                            else if ch_r == ')' || ch_r == ']' { if pd_r > 0 { pd_r -= 1; } }
+                            else if ch_r == '?' && se2 + 1 < len && (load_u8(src + se2 + 1) == '.' || load_u8(src + se2 + 1) == '?') { has_q = true; }
+                            else if ch_r == ';' && bd_r == 0 && pd_r == 0 { break; }
+                            se2 += 1;
+                        }
+                        if has_q && se2 < len {
+                            var ee2: i64 = se2;
+                            while ee2 > es2 && n_is_ws(load_u8(src + ee2 - 1)) { ee2 -= 1; }
+                            var pre2: StringBuilder = StringBuilder.create_with_cap(64);
+                            var ex2: StringBuilder = StringBuilder.create_with_cap(64);
+                            var e_opt2: i64 = 0; var e_tp2: i64 = 0; var e_tl2: i64 = 0;
+                            lower_expr_slice(src + es2, ee2 - es2, pre2, ex2, &e_opt2 as i64, &e_tp2 as i64, &e_tl2 as i64);
+                            body.append(pre2.as_slice());
+                            body.append_raw(src + ws, wl);
+                            body.append(" = ");
+                            body.append(ex2.as_slice());
+                            body.append_byte(';');
+                            pre2.destroy(); ex2.destroy();
+                            i = se2 + 1;
+                            continue;
+                        }
                     }
                 }
 

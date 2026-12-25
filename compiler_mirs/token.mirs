@@ -98,6 +98,54 @@ export const TK_SHLEQ: i64 = 93;
 export const TK_SHREQ: i64 = 94;
 export const TK_PRIVATE: i64 = 95;
 
+export fn token_name(k: i64) -> []u8 {
+    if k == TK_EOF { return "EOF"; }
+    if k == TK_IDENT { return "identifier"; }
+    if k == TK_INT { return "integer"; }
+    if k == TK_STRING { return "string literal"; }
+    if k == TK_FN { return "'fn'"; }
+    if k == TK_LET { return "'let'"; }
+    if k == TK_VAR { return "'var'"; }
+    if k == TK_CONST { return "'const'"; }
+    if k == TK_RETURN { return "'return'"; }
+    if k == TK_IF { return "'if'"; }
+    if k == TK_ELSE { return "'else'"; }
+    if k == TK_WHILE { return "'while'"; }
+    if k == TK_BREAK { return "'break'"; }
+    if k == TK_CONTINUE { return "'continue'"; }
+    if k == TK_IMPORT { return "'import'"; }
+    if k == TK_FROM { return "'from'"; }
+    if k == TK_AS { return "'as'"; }
+    if k == TK_EXPORT { return "'export'"; }
+    if k == TK_STRUCT { return "'struct'"; }
+    if k == TK_CLASS { return "'class'"; }
+    if k == TK_STATIC { return "'static'"; }
+    if k == TK_SELF { return "'self'"; }
+    if k == TK_TRUE { return "'true'"; }
+    if k == TK_FALSE { return "'false'"; }
+    if k == TK_PRIVATE { return "'private'"; }
+    if k == TK_LPAREN { return "'('"; }
+    if k == TK_RPAREN { return "')'"; }
+    if k == TK_LBRACE { return "'{'"; }
+    if k == TK_RBRACE { return "'}'"; }
+    if k == TK_LBRACKET { return "'['"; }
+    if k == TK_RBRACKET { return "']'"; }
+    if k == TK_COMMA { return "','"; }
+    if k == TK_COLON { return "':'"; }
+    if k == TK_SEMI { return "';'"; }
+    if k == TK_DOT { return "'.'"; }
+    if k == TK_ARROW { return "'->'"; }
+    if k == TK_EQ { return "'='"; }
+    if k == TK_EQEQ { return "'=='"; }
+    if k == TK_NEQ { return "'!='"; }
+    if k == TK_PLUS { return "'+'"; }
+    if k == TK_MINUS { return "'-'"; }
+    if k == TK_STAR { return "'*'"; }
+    if k == TK_SLASH { return "'/'"; }
+    if k == TK_QUESTION { return "'?'"; }
+    return "token";
+}
+
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }

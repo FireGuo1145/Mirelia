@@ -59,6 +59,21 @@ export struct JsValue {
         return (make_slice(self.data, self.aux), true);
     }
 
+    fn str_or(self, def: []u8) -> []u8 {
+        if self.kind != VAL_STR { return def; }
+        return make_slice(self.data, self.aux);
+    }
+
+    fn i64_or(self, def: i64) -> i64 {
+        if self.kind != VAL_INT { return def; }
+        return self.data;
+    }
+
+    fn bool_or(self, def: bool) -> bool {
+        if self.kind != VAL_BOOL { return def; }
+        return self.data != 0;
+    }
+
     fn type_name(self) -> []u8 {
         if self.kind == VAL_NULL { return "null"; }
         if self.kind == VAL_BOOL { return "boolean"; }
