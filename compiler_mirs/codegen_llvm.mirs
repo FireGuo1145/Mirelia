@@ -222,13 +222,31 @@ fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
             arg_kinds.push(1);
             arg_ids.push(av);
         } else if ptid >= 100 {
-            let ap: i64 = cur_ptr();
-            let al: i64 = cur_len();
-            expect(tk.TK_IDENT);
-            let li: i64 = find_local(ap, al);
-            let lp: i64 = ll_load_loc_ptr(li);
-            arg_kinds.push(2);
-            arg_ids.push(lp);
+            if cur_k() == tk.TK_IDENT && (peek_k(1) == tk.TK_COMMA || peek_k(1) == tk.TK_RPAREN) {
+                let ap: i64 = cur_ptr();
+                let al: i64 = cur_len();
+                let li: i64 = find_local(ap, al);
+                if li >= 0 {
+                    g_pos = g_pos + 1;
+                    let lp: i64 = ll_load_loc_ptr(li);
+                    arg_kinds.push(2);
+                    arg_ids.push(lp);
+                } else {
+                    let asz: i64 = type_size_of(ptid);
+                    let atmp: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(atmp); emit_s(" = alloca ["); emit_i64(asz); emit_line(" x i8], align 8");
+                    ll_gen_agg_into(3, atmp, ptid);
+                    arg_kinds.push(2);
+                    arg_ids.push(atmp);
+                }
+            } else {
+                let asz: i64 = type_size_of(ptid);
+                let atmp: i64 = ll_new_tmp();
+                emit_s("  "); ll_emit_tmp(atmp); emit_s(" = alloca ["); emit_i64(asz); emit_line(" x i8], align 8");
+                ll_gen_agg_into(3, atmp, ptid);
+                arg_kinds.push(2);
+                arg_ids.push(atmp);
+            }
         } else {
             let av: i64 = ll_gen_expr();
             arg_kinds.push(0);
