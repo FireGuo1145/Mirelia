@@ -1,0 +1,74 @@
+// examples/private_access_demo.mirs
+// 端到端验证 struct / class 的 private 成员访问控制，以及 private 字段与 op . 的协同回落
+
+import * as rt from "std/rt";
+import { print, println } from "std/io";
+import { Str } from "std/str";
+
+class BankAccount {
+    private balance: i64,
+    owner: []u8,
+
+    static fn open(owner: []u8, initial: i64) -> BankAccount {
+        return BankAccount { balance: initial, owner: owner };
+    }
+
+    private fn clamp_positive(self, amount: i64) -> i64 {
+        if amount < 0 { return 0; }
+        return amount;
+    }
+
+    fn deposit(self, amount: i64) -> void {
+        let valid: i64 = self.clamp_positive(amount);
+        self.balance += valid;
+    }
+
+    fn get_balance(self) -> i64 {
+        return self.balance;
+    }
+}
+
+class DynamicBox {
+    private tag: i64,
+
+    static fn create(t: i64) -> DynamicBox {
+        return DynamicBox { tag: t };
+    }
+
+    fn real_tag(self) -> i64 {
+        return self.tag;
+    }
+
+    // 外部访问 box.tag 时，因为 tag 是 private，自动回落到 op .！
+    op .(self, key: []u8) -> i64 {
+        if Str.eq(key, "tag") { return 999; }
+        return -1;
+    }
+}
+
+fn fail(msg: []u8) -> i64 {
+    print("[FAIL] ");
+    println(msg);
+    return 1;
+}
+
+export(link_name = "mirelia_main")
+fn main() -> i64 {
+    // 1. 类内部方法可自由读写 private 字段与调用 private 方法，外部只能访问公有成员
+    var acc: BankAccount = BankAccount.open("Alice", 100);
+    acc.deposit(50);
+    acc.deposit(-999); // 被 private fn clamp_positive 过滤为 0
+    if !Str.eq(acc.owner, "Alice") { return fail("public field owner"); }
+    if acc.get_balance() != 150 { return fail("private balance / private method"); }
+    println("[1/2] private field & private method encapsulation OK");
+
+    // 2. private 字段与 op . 协同：内部 self.tag 返回真实字段 (42)，外部 box.tag 回落到 op . (999)
+    let box: DynamicBox = DynamicBox.create(42);
+    if box.real_tag() != 42 { return fail("internal self.tag"); }
+    if box.tag != 999 { return fail("external box.tag should fallback to op ."); }
+    if box.other != -1 { return fail("external box.other op ."); }
+    println("[2/2] private field + op . fallback OK");
+
+    println("=== private Access Control Demo: 2/2 PASSED! ===");
+    return 0;
+}

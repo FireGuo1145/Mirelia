@@ -96,6 +96,7 @@ export const TK_QUESTION: i64 = 91;
 export const TK_TILDE: i64 = 92;
 export const TK_SHLEQ: i64 = 93;
 export const TK_SHREQ: i64 = 94;
+export const TK_PRIVATE: i64 = 95;
 
 fn is_alpha(c: i64) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -158,6 +159,7 @@ fn classify_ident(ptr: i64, len: i64) -> i64 {
     if match_kw(ptr, len, "case") { return TK_CASE; }
     if match_kw(ptr, len, "default") { return TK_DEFAULT; }
     if match_kw(ptr, len, "defer") { return TK_DEFER; }
+    if match_kw(ptr, len, "private") { return TK_PRIVATE; }
     return TK_IDENT;
 }
 

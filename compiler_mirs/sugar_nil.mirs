@@ -447,6 +447,9 @@ fn scan_decls(src: i64, len: i64) -> void {
                         let fs: i64 = p;
                         while p < len && n_is_id_char(load_u8(src + p)) { p += 1; }
                         let fl: i64 = p - fs;
+                        if n_eq_lit(src + fs, fl, "private") {
+                            continue;
+                        }
                         if n_eq_lit(src + fs, fl, "fn") || n_eq_lit(src + fs, fl, "static") {
                             // Skip method signature until its body '{' (so params aren't treated as fields)
                             while p < len && load_u8(src + p) != '{' && load_u8(src + p) != '}' {

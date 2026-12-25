@@ -122,6 +122,7 @@ var g_field_nptr: i64 = 0;
 var g_field_nlen: i64 = 0;
 var g_field_tid: i64 = 0;
 var g_field_off: i64 = 0;
+var g_field_priv: i64 = 0;
 
 // 函数 / 方法表
 var g_fn_count: i64 = 0;
@@ -136,6 +137,8 @@ var g_fn_extern: i64 = 0;
 var g_fn_static: i64 = 0;
 var g_fn_has_self: i64 = 0;
 var g_fn_owner: i64 = 0;      // -1 for free fn, >=0 for type_id
+var g_fn_priv: i64 = 0;       // 0=public, 1=private
+var g_cur_owner_tid: i64 = -1;
 var g_fn_ret_tid: i64 = 0;
 var g_fn_pstart: i64 = 0;
 var g_fn_pcount: i64 = 0;
@@ -280,6 +283,7 @@ fn init_tables() -> void {
     g_field_nlen = arr_alloc(4096);
     g_field_tid = arr_alloc(4096);
     g_field_off = arr_alloc(4096);
+    g_field_priv = arr_alloc(4096);
 
     g_fn_mod = arr_alloc(4096);
     g_fn_nptr = arr_alloc(4096);
@@ -292,6 +296,7 @@ fn init_tables() -> void {
     g_fn_static = arr_alloc(4096);
     g_fn_has_self = arr_alloc(4096);
     g_fn_owner = arr_alloc(4096);
+    g_fn_priv = arr_alloc(4096);
     g_fn_ret_tid = arr_alloc(4096);
     g_fn_pstart = arr_alloc(4096);
     g_fn_pcount = arr_alloc(4096);
@@ -1363,16 +1368,21 @@ fn load_module(path_cstr: i64) -> i64 {
             var foff: i64 = 0;
             // First collect fields, then methods (both may appear inside braces)
             while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                var is_priv: i64 = 0;
+                if accept(tk.TK_PRIVATE) { is_priv = 1; }
                 if cur_k() == tk.TK_STATIC || cur_k() == tk.TK_FN {
                     var is_st: i64 = 0;
                     if accept(tk.TK_STATIC) { is_st = 1; }
+                    if accept(tk.TK_PRIVATE) { is_priv = 1; }
                     expect(tk.TK_FN);
                     // Finalize type size before methods parse their signatures
                     if foff == 0 { arr_set(g_type_size, tid, 8); }
                     else { arr_set(g_type_size, tid, foff); }
                     arr_set(g_type_fstart, tid, fstart);
                     arr_set(g_type_fcount, tid, g_field_count - fstart);
+                    let m_fid: i64 = g_fn_count;
                     register_fn_sig(mod_id, exported, 0, 0, is_st, tid, 0, 0);
+                    arr_set(g_fn_priv, m_fid, is_priv);
                 } else {
                     let fp: i64 = cur_ptr();
                     let fl: i64 = cur_len();
@@ -1385,6 +1395,7 @@ fn load_module(path_cstr: i64) -> i64 {
                     arr_set(g_field_nlen, g_field_count, fl);
                     arr_set(g_field_tid, g_field_count, ftid);
                     arr_set(g_field_off, g_field_count, foff);
+                    arr_set(g_field_priv, g_field_count, is_priv);
                     g_field_count = g_field_count + 1;
                     foff = foff + fsz;
                 }
@@ -1613,7 +1624,7 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
                         infer_skip_parens();
                     } else {
                         let fi: i64 = find_field(res - 100, mp, ml);
-                        if fi >= 0 {
+                        if fi >= 0 && (arr_get(g_field_priv, fi) == 0 || g_cur_owner_tid == (res - 100)) {
                             res = arr_get(g_field_tid, fi);
                         } else {
                             let op_dot: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
@@ -3453,6 +3464,7 @@ fn ll_load_loc_ptr(li: i64) -> i64 {
 }
 
 fn ll_gen_call(fid: i64, recv_loc: i64, sret_kind: i64, sret_id: i64) -> i64 {
+    check_fn_accessible(fid);
     expect(tk.TK_LPAREN);
     var arg_kinds: Vec = Vec.create(16); // 0=i64, 1=slice, 2=ptr(tmp)
     var arg_ids: Vec = Vec.create(16);
@@ -3596,6 +3608,16 @@ fn ll_emit_op_bin_call(fid: i64, lhs_li: i64, rhs_li: i64, dst_kind: i64, dst_id
     return res;
 }
 
+fn check_field_accessible(tid: i64, fi: i64) -> bool {
+    return arr_get(g_field_priv, fi) == 0 || g_cur_owner_tid == tid;
+}
+
+fn check_fn_accessible(fid: i64) -> void {
+    if fid >= 0 && arr_get(g_fn_priv, fid) == 1 && g_cur_owner_tid != arr_get(g_fn_owner, fid) {
+        rt.panic("Access error: cannot call private method outside its class/struct");
+    }
+}
+
 fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
     expect(tk.TK_LBRACE);
     while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
@@ -3604,6 +3626,9 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
         expect(tk.TK_IDENT);
         expect(tk.TK_COLON);
         let fi: i64 = find_field(tid, fp, fl);
+        if !check_field_accessible(tid, fi) {
+            rt.panic("Access error: cannot initialize private field outside its class/struct");
+        }
         let foff: i64 = arr_get(g_field_off, fi);
         let ftid: i64 = arr_get(g_field_tid, fi);
         let dp: i64 = ll_new_tmp();
@@ -3757,7 +3782,7 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
         if li_f >= 0 {
             let ltid_f: i64 = arr_get(g_loc_tid, li_f);
             let fi_f: i64 = find_field(ltid_f - 100, p2, l2);
-            if fi_f >= 0 {
+            if fi_f >= 0 && check_field_accessible(ltid_f - 100, fi_f) {
                 let foff_f: i64 = arr_get(g_field_off, fi_f);
                 let ftid_f: i64 = arr_get(g_field_tid, fi_f);
                 let fsz: i64 = type_size_of(ftid_f);
@@ -3771,6 +3796,9 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
             if op_dot >= 0 {
                 ll_emit_op_dot_call(op_dot, li_f, p2, l2, dst_kind, dst_id);
                 return;
+            }
+            if fi_f >= 0 {
+                rt.panic("Access error: cannot read private field outside its class/struct");
             }
         }
     }
@@ -4246,7 +4274,7 @@ fn ll_gen_primary() -> i64 {
                 }
                 if ltid >= 100 {
                     let fi: i64 = find_field(ltid - 100, p2, l2);
-                    if fi >= 0 {
+                    if fi >= 0 && check_field_accessible(ltid - 100, fi) {
                         let foff: i64 = arr_get(g_field_off, fi);
                         let ftid: i64 = arr_get(g_field_tid, fi);
                         let bp: i64 = ll_load_loc_ptr(li);
@@ -4265,6 +4293,9 @@ fn ll_gen_primary() -> i64 {
                     let op_dot: i64 = find_method(ltid - 100, "__op_dot".ptr as i64, 8);
                     if op_dot >= 0 {
                         return ll_emit_op_dot_call(op_dot, li, p2, l2, 0, 0);
+                    }
+                    if fi >= 0 {
+                        rt.panic("Access error: cannot read private field outside its class/struct");
                     }
                 }
             }
@@ -4861,6 +4892,9 @@ fn ll_gen_stmt() -> void {
         let li: i64 = find_local(tp, tl);
         let ltid: i64 = arr_get(g_loc_tid, li);
         let fi: i64 = find_field(ltid - 100, fp_n, fl_n);
+        if !check_field_accessible(ltid - 100, fi) {
+            rt.panic("Access error: cannot modify private field outside its class/struct");
+        }
         let foff: i64 = arr_get(g_field_off, fi);
         let rhs: i64 = ll_gen_expr();
         let bp: i64 = ll_load_loc_ptr(li);
@@ -4905,6 +4939,9 @@ fn ll_gen_stmt() -> void {
         let li: i64 = find_local(tp, tl);
         let ltid: i64 = arr_get(g_loc_tid, li);
         let fi: i64 = find_field(ltid - 100, fp_n, fl_n);
+        if !check_field_accessible(ltid - 100, fi) {
+            rt.panic("Access error: cannot modify private field outside its class/struct");
+        }
         let foff: i64 = arr_get(g_field_off, fi);
         let ftid: i64 = arr_get(g_field_tid, fi);
         let v: i64 = ll_gen_expr();
@@ -5151,6 +5188,7 @@ fn gen_all_llvm() -> void {
         emit_line("entry:");
 
         // Collect all locals for entry allocas
+        g_cur_owner_tid = arr_get(g_fn_owner, fi);
         g_loc_count = 0;
         g_defer_count = 0;
         if arr_get(g_fn_has_self, fi) == 1 {

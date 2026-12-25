@@ -244,7 +244,7 @@ export class JsArray {
         return load_u64(self.hdr + 8);
     }
 
-    fn _ensure_slot(self) -> void {
+    private fn _ensure_slot(self) -> void {
         let ilen: i64 = load_u64(self.hdr + 8);
         let icap: i64 = load_u64(self.hdr + 16);
         if ilen < icap { return; }
@@ -259,7 +259,7 @@ export class JsArray {
         store_u64(self.hdr + 24, new_b);
     }
 
-    fn _push_raw(self, kind: i64, data: i64, aux: i64) -> void {
+    private fn _push_raw(self, kind: i64, data: i64, aux: i64) -> void {
         self._ensure_slot();
         let items: i64 = load_u64(self.hdr + 0);
         let ilen: i64 = load_u64(self.hdr + 8);
@@ -380,7 +380,7 @@ export class JsObject {
         return load_u64(self.hdr + 8);
     }
 
-    fn _find_slot(self, key: []u8) -> i64 {
+    private fn _find_slot(self, key: []u8) -> i64 {
         let entries: i64 = load_u64(self.hdr + 0);
         let elen: i64 = load_u64(self.hdr + 8);
         let sbuf: i64 = load_u64(self.hdr + 32);
@@ -399,7 +399,7 @@ export class JsObject {
         return -1;
     }
 
-    fn _ensure_slot(self) -> void {
+    private fn _ensure_slot(self) -> void {
         let elen: i64 = load_u64(self.hdr + 8);
         let ecap: i64 = load_u64(self.hdr + 16);
         if elen < ecap { return; }
@@ -414,7 +414,7 @@ export class JsObject {
         store_u64(self.hdr + 24, new_b);
     }
 
-    fn _set_raw(self, key: []u8, kind: i64, data: i64, aux: i64) -> void {
+    private fn _set_raw(self, key: []u8, kind: i64, data: i64, aux: i64) -> void {
         let idx: i64 = self._find_slot(key);
         if idx >= 0 {
             let entries: i64 = load_u64(self.hdr + 0);
