@@ -191,6 +191,10 @@ export class HttpRequest {
             self.raw_cap = 0;
         }
     }
+
+    fn drop(self) -> void {
+        self.destroy();
+    }
 }
 
 export class HttpResponse {
@@ -369,6 +373,147 @@ export class HttpResponse {
     }
 }
 
+// =============================================================================
+// Gin 风格 RAII HttpContext（自动关闭连接 & 释放请求缓冲 + 路由参数匹配 :param / *）
+// =============================================================================
+export class HttpContext {
+    fd: i64,
+    req: HttpRequest,
+    pcnt: i64,
+    p0_kp: i64, p0_kl: i64, p0_vp: i64, p0_vl: i64,
+    p1_kp: i64, p1_kl: i64, p1_vp: i64, p1_vl: i64,
+    p2_kp: i64, p2_kl: i64, p2_vp: i64, p2_vl: i64,
+    p3_kp: i64, p3_kl: i64, p3_vp: i64, p3_vl: i64,
+
+    static fn empty() -> HttpContext {
+        return HttpContext { fd: -1 };
+    }
+
+    static fn of(fd: i64, req: HttpRequest) -> HttpContext {
+        return HttpContext { fd: fd, req: req };
+    }
+
+    fn method(self) -> []u8 { return self.req.method(); }
+    fn path(self) -> []u8 { return self.req.path(); }
+    fn body(self) -> []u8 { return self.req.body(); }
+
+    fn query(self, key: []u8) -> ([]u8, bool) {
+        return self.req.query_param(key);
+    }
+
+    fn query_i64(self, key: []u8) -> (i64, bool, Error) {
+        let (v, ok): ([]u8, bool) = self.req.query_param(key);
+        if !ok { return (0, false, Error.ok()); }
+        let (n, err): (i64, Error) = Str.parse_i64(v);
+        return (n, true, err);
+    }
+
+    fn set_param(self, kp: i64, kl: i64, vp: i64, vl: i64) -> void {
+        if self.pcnt == 0 {
+            self.p0_kp = kp; self.p0_kl = kl; self.p0_vp = vp; self.p0_vl = vl;
+            self.pcnt = 1;
+        } else if self.pcnt == 1 {
+            self.p1_kp = kp; self.p1_kl = kl; self.p1_vp = vp; self.p1_vl = vl;
+            self.pcnt = 2;
+        } else if self.pcnt == 2 {
+            self.p2_kp = kp; self.p2_kl = kl; self.p2_vp = vp; self.p2_vl = vl;
+            self.pcnt = 3;
+        } else if self.pcnt == 3 {
+            self.p3_kp = kp; self.p3_kl = kl; self.p3_vp = vp; self.p3_vl = vl;
+            self.pcnt = 4;
+        }
+    }
+
+    fn param(self, name: []u8) -> []u8 {
+        let np: i64 = name.ptr as i64;
+        let nl: i64 = name.len as i64;
+        if self.pcnt >= 1 && raw_eq(self.p0_kp, self.p0_kl, np, nl) { return make_slice(self.p0_vp, self.p0_vl); }
+        if self.pcnt >= 2 && raw_eq(self.p1_kp, self.p1_kl, np, nl) { return make_slice(self.p1_vp, self.p1_vl); }
+        if self.pcnt >= 3 && raw_eq(self.p2_kp, self.p2_kl, np, nl) { return make_slice(self.p2_vp, self.p2_vl); }
+        if self.pcnt >= 4 && raw_eq(self.p3_kp, self.p3_kl, np, nl) { return make_slice(self.p3_vp, self.p3_vl); }
+        return "";
+    }
+
+    // 路由匹配：支持精确路径、参数段（/api/curriculum/:id/:action）及尾通配符（/assets/*）
+    fn match_route(self, method: []u8, pattern: []u8) -> bool {
+        let cur_m: []u8 = self.method();
+        if !Str.eq(cur_m, method) { return false; }
+        let p: []u8 = self.path();
+        let pp: i64 = p.ptr as i64;
+        let pl: i64 = p.len as i64;
+        let tp: i64 = pattern.ptr as i64;
+        let tl: i64 = pattern.len as i64;
+        self.pcnt = 0;
+
+        var pi: i64 = 0;
+        var ti: i64 = 0;
+        while ti < tl && pi < pl {
+            if load_u8(tp + ti) == '/' && load_u8(pp + pi) == '/' {
+                ti += 1; pi += 1;
+                if ti < tl && load_u8(tp + ti) == '*' {
+                    self.set_param(tp + ti, 1, pp + pi, pl - pi);
+                    return true;
+                }
+                continue;
+            }
+            var te: i64 = ti;
+            while te < tl && load_u8(tp + te) != '/' { te += 1; }
+            var pe: i64 = pi;
+            while pe < pl && load_u8(pp + pe) != '/' { pe += 1; }
+            if ti < te && load_u8(tp + ti) == ':' {
+                if pe <= pi { self.pcnt = 0; return false; }
+                self.set_param(tp + ti + 1, te - ti - 1, pp + pi, pe - pi);
+            } else {
+                if !raw_eq(tp + ti, te - ti, pp + pi, pe - pi) {
+                    self.pcnt = 0;
+                    return false;
+                }
+            }
+            ti = te;
+            pi = pe;
+        }
+        if ti == tl && pi == pl { return true; }
+        self.pcnt = 0;
+        return false;
+    }
+
+    fn json(self, status: i64, body: []u8) -> void {
+        HttpResponse.json(self.fd, status, body);
+    }
+
+    fn json_no_store(self, status: i64, body: []u8) -> void {
+        HttpResponse.json_no_store(self.fd, status, body);
+    }
+
+    fn fail(self, status: i64, detail: []u8) -> void {
+        HttpResponse.fail_json(self.fd, status, detail);
+    }
+
+    fn file(self, path: []u8, data: []u8) -> void {
+        HttpResponse.file(self.fd, path, data);
+    }
+
+    fn send(self, status: i64, content_type: []u8, extra_headers: []u8, body: []u8) -> void {
+        HttpResponse.send(self.fd, status, content_type, extra_headers, body);
+    }
+
+    fn not_found(self, body: []u8) -> void {
+        HttpResponse.not_found(self.fd, body);
+    }
+
+    fn close(self) -> void {
+        self.drop();
+    }
+
+    fn drop(self) -> void {
+        self.req.destroy();
+        if self.fd >= 0 {
+            pal_sock_close(self.fd);
+            self.fd = -1;
+        }
+    }
+}
+
 export class HttpServer {
     listener_fd: i64,
     port: i64,
@@ -439,6 +584,19 @@ export class HttpServer {
             total = hdr_end + content_len;
         }
         return (HttpRequest.parse_with_cap(buf, total, cap), Error.ok());
+    }
+
+    fn accept_ctx(self) -> (HttpContext, Error) {
+        let (cfd, aerr): (i64, Error) = self.accept_fd();
+        if aerr.is_err() {
+            return (HttpContext.empty(), aerr);
+        }
+        let (req, rerr): (HttpRequest, Error) = self.read_request(cfd);
+        if rerr.is_err() {
+            pal_sock_close(cfd);
+            return (HttpContext.empty(), rerr);
+        }
+        return (HttpContext { fd: cfd, req: req }, Error.ok());
     }
 
     fn close(self) -> i64 {

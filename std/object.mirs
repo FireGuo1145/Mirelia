@@ -6,7 +6,7 @@ import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
 import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
 import { StringBuilder, String, Str, make_slice, raw_eq } from "std/str";
 import { Error, ERR_INVALID } from "std/err";
-import { TypeInfo, FieldInfo, Reflect, KIND_I64, KIND_SLICE, KIND_BOOL } from "std/reflect";
+import { TypeInfo, FieldInfo, Reflect, KIND_I64, KIND_SLICE, KIND_BOOL, KIND_STRING } from "std/reflect";
 
 export const VAL_NULL: i64 = 0;
 export const VAL_BOOL: i64 = 1;
@@ -925,15 +925,23 @@ export class JsonDoc {
         return JsObject { hdr: self.hdr };
     }
 
-    // 编译期反射零开销结构体序列化：JsonDoc.marshal(type_info<T>(), &val)
+    // 编译期反射零开销结构体序列化：JsonDoc.marshal(type_info<T>(), &val as i64)
+    // 支持 i64 / bool / []u8 / String 及 `json:custom_name`、`json:-` / `ignore` 标签
     static fn marshal(info: TypeInfo, obj_ptr: i64) -> String {
         var sb: StringBuilder = StringBuilder.create_with_cap(128);
         sb.append_byte('{');
+        var emitted: i64 = 0;
         var i: i64 = 0;
         while i < info.field_count {
-            if i > 0 { sb.append_byte(','); }
             let f: FieldInfo = info.field(i);
-            let fname: []u8 = f.name;
+            let (jtag, has_jtag): ([]u8, bool) = f.tag_val("json");
+            if f.has_tag("ignore") || (has_jtag && Str.eq(jtag, "-")) {
+                i += 1;
+                continue;
+            }
+            var fname: []u8 = f.name;
+            if has_jtag && (jtag.len as i64) > 0 { fname = jtag; }
+            if emitted > 0 { sb.append_byte(','); }
             json_append_escaped(sb, fname.ptr as i64, fname.len as i64);
             sb.append_byte(':');
             if f.kind == KIND_I64 {
@@ -944,13 +952,48 @@ export class JsonDoc {
             } else if f.kind == KIND_SLICE {
                 let sl: []u8 = Reflect.read_str(obj_ptr, f.offset);
                 json_append_escaped(sb, sl.ptr as i64, sl.len as i64);
+            } else if f.kind == KIND_STRING {
+                let sl: []u8 = Reflect.read_string(obj_ptr, f.offset);
+                json_append_escaped(sb, sl.ptr as i64, sl.len as i64);
             } else {
                 sb.append("null");
             }
+            emitted += 1;
             i += 1;
         }
         sb.append_byte('}');
         return String.from_sb(sb);
+    }
+
+    // 编译期反射反序列化：JsonDoc.unmarshal(type_info<T>(), &dst as i64, json_bytes)
+    static fn unmarshal(info: TypeInfo, dst_ptr: i64, src: []u8) -> Error {
+        let (doc, perr): (JsonDoc, Error) = JsonDoc.parse(src);
+        if perr.is_err() { return perr; }
+        let root: JsObject = doc.root();
+        var i: i64 = 0;
+        while i < info.field_count {
+            let f: FieldInfo = info.field(i);
+            let (jtag, has_jtag): ([]u8, bool) = f.tag_val("json");
+            if f.has_tag("ignore") || (has_jtag && Str.eq(jtag, "-")) {
+                i += 1;
+                continue;
+            }
+            var fname: []u8 = f.name;
+            if has_jtag && (jtag.len as i64) > 0 { fname = jtag; }
+            if root.has(fname) {
+                if f.kind == KIND_I64 {
+                    Reflect.write_i64(dst_ptr, f.offset, root.get_i64_or(fname, 0));
+                } else if f.kind == KIND_BOOL {
+                    Reflect.write_bool(dst_ptr, f.offset, root.get_bool_or(fname, false));
+                } else if f.kind == KIND_STRING {
+                    Reflect.write_string(dst_ptr, f.offset, root.get_str_or(fname, ""));
+                } else if f.kind == KIND_SLICE {
+                    Reflect.write_str(dst_ptr, f.offset, root.get_str_or(fname, ""));
+                }
+            }
+            i += 1;
+        }
+        return Error.ok();
     }
 
     fn has(self, key: []u8) -> bool {

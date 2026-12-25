@@ -1201,7 +1201,9 @@ fn lower_templates(src: i64, len: i64) -> StringBuilder {
                             let ac: i64 = skip_ws_cmt(src, pe - 1, pk);
                             if ac < pe - 1 && load_u8(src + ac) == ':' {
                                 let ts: i64 = skip_ws_cmt(src, pe - 1, ac + 1);
-                                if ts + 4 <= pe - 1 && raw_eq(src + ts, 4, "[]u8".ptr as i64, 4) {
+                                if (ts + 4 <= pe - 1 && raw_eq(src + ts, 4, "[]u8".ptr as i64, 4)) ||
+                                   (ts + 6 <= pe - 1 && raw_eq(src + ts, 6, "String".ptr as i64, 6) && (ts + 6 == pe - 1 || !is_id_char(load_u8(src + ts + 6)))) ||
+                                   (ts + 13 <= pe - 1 && raw_eq(src + ts, 13, "StringBuilder".ptr as i64, 13)) {
                                     add_str_var(src + pns, pnl);
                                 }
                             }
@@ -1246,7 +1248,9 @@ fn lower_templates(src: i64, len: i64) -> StringBuilder {
                     if ne > ns && an < len {
                         if load_u8(src + an) == ':' {
                             let ts: i64 = skip_ws_cmt(src, len, an + 1);
-                            if ts + 4 <= len && raw_eq(src + ts, 4, "[]u8".ptr as i64, 4) {
+                            if (ts + 4 <= len && raw_eq(src + ts, 4, "[]u8".ptr as i64, 4)) ||
+                               (ts + 6 <= len && raw_eq(src + ts, 6, "String".ptr as i64, 6) && (ts + 6 == len || !is_id_char(load_u8(src + ts + 6)))) ||
+                               (ts + 13 <= len && raw_eq(src + ts, 13, "StringBuilder".ptr as i64, 13)) {
                                 add_str_var(src + ns, ne - ns);
                             }
                         } else if load_u8(src + an) == '=' {
@@ -1334,7 +1338,32 @@ fn lower_templates(src: i64, len: i64) -> StringBuilder {
                             pre_sb.append("\");\n");
                         }
                         if k < semi && load_u8(src + k) == '`' { k += 1; }
-                        st_sb.append("__tpl_"); st_sb.append_i64(tid); st_sb.append(".as_slice()");
+                        // If RHS of `let/var x: String = `...`;`, transfer ownership directly via String.from_sb
+                        var is_owned_str_decl: bool = false;
+                        if k == semi {
+                            let st_s: i64 = skip_ws_cmt(src, semi, i);
+                            if (st_s + 3 < semi && (raw_eq(src + st_s, 3, "let".ptr as i64, 3) || raw_eq(src + st_s, 3, "var".ptr as i64, 3))) {
+                                var scan_t: i64 = st_s + 3;
+                                while scan_t < semi && load_u8(src + scan_t) != ':' && load_u8(src + scan_t) != '=' { scan_t += 1; }
+                                if scan_t < semi && load_u8(src + scan_t) == ':' {
+                                    let ty_s: i64 = skip_ws_cmt(src, semi, scan_t + 1);
+                                    if ty_s + 6 < semi && raw_eq(src + ty_s, 6, "String".ptr as i64, 6) && !is_id_char(load_u8(src + ty_s + 6)) {
+                                        let eq_s: i64 = skip_ws_cmt(src, semi, ty_s + 6);
+                                        if eq_s < semi && load_u8(src + eq_s) == '=' {
+                                            let rhs_s: i64 = skip_ws_cmt(src, semi, eq_s + 1);
+                                            if rhs_s < semi && load_u8(src + rhs_s) == '`' {
+                                                is_owned_str_decl = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if is_owned_str_decl {
+                            st_sb.append("String.from_sb(__tpl_"); st_sb.append_i64(tid); st_sb.append(")");
+                        } else {
+                            st_sb.append("__tpl_"); st_sb.append_i64(tid); st_sb.append(".as_slice()");
+                        }
                         continue;
                     }
                     st_sb.append_byte(ch);

@@ -6,12 +6,14 @@
 //   - 通过字段编译期偏移量直接读写结构体内存，性能等价手写代码！
 
 import { load_u8, load_u64, store_u64 } from "std/cpu";
-import { Str, make_slice, raw_eq } from "std/str";
+import { free_pages } from "std/mem";
+import { Str, String, make_slice, raw_eq } from "std/str";
 
 export const KIND_I64: i64    = 0;
 export const KIND_SLICE: i64  = 1;  // []u8
 export const KIND_BOOL: i64   = 2;
 export const KIND_STRUCT: i64 = 3;
+export const KIND_STRING: i64 = 4;  // owned RAII String { buf, len, cap }
 
 // 编译期字段元数据（56 字节 = 7 x i64，与 LLVM .rodata 布局严格对齐）
 export struct FieldInfo {
@@ -137,5 +139,28 @@ export class Reflect {
     static fn write_str(obj_ptr: i64, offset: i64, s: []u8) -> void {
         store_u64(obj_ptr + offset, s.ptr as i64);
         store_u64(obj_ptr + offset + 8, s.len as i64);
+    }
+
+    static fn read_string(obj_ptr: i64, offset: i64) -> []u8 {
+        let p: i64 = load_u64(obj_ptr + offset);
+        let l: i64 = load_u64(obj_ptr + offset + 8);
+        if p == 0 || l <= 0 { return ""; }
+        return make_slice(p, l);
+    }
+
+    static fn write_string(obj_ptr: i64, offset: i64, s: []u8) -> void {
+        let old_p: i64 = load_u64(obj_ptr + offset);
+        let old_c: i64 = load_u64(obj_ptr + offset + 16);
+        if old_p != 0 && old_c > 0 {
+            free_pages(old_p, old_c);
+        }
+        var owned: String = String.of(s);
+        store_u64(obj_ptr + offset, owned.buf);
+        store_u64(obj_ptr + offset + 8, owned.len);
+        store_u64(obj_ptr + offset + 16, owned.cap);
+        // Prevent owned.drop() from freeing the transferred buffer
+        owned.buf = 0;
+        owned.len = 0;
+        owned.cap = 0;
     }
 }

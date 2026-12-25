@@ -446,6 +446,19 @@ fn check_fn_accessible(fid: i64) -> void {
 
 fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
     expect(tk.TK_LBRACE);
+    // Default zero-initialize all fields (Go-style `T {}` / partial struct literal)
+    let zsz: i64 = arr_get(g_type_size, tid);
+    var zoff: i64 = 0;
+    while zoff < zsz {
+        let zp: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(zp); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); }
+        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+        else { ll_emit_tmp(dst_id); }
+        emit_s(", i64 "); emit_i64(zoff); emit_nl();
+        emit_s("  store i64 0, ptr "); ll_emit_tmp(zp); emit_line(", align 8");
+        zoff = zoff + 8;
+    }
     while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
         let fp: i64 = cur_ptr();
         let fl: i64 = cur_len();
@@ -2443,7 +2456,12 @@ export fn gen_all_llvm() -> void {
                 let fsz: i64 = type_size_of(ftid);
                 var fkind: i64 = 0;
                 if ftid == 1 { fkind = 1; }
-                else if ftid >= 100 { fkind = 3; }
+                else if ftid >= 100 {
+                    let ftnp: i64 = arr_get(g_type_nptr, ftid - 100);
+                    let ftnl: i64 = arr_get(g_type_nlen, ftid - 100);
+                    if raw_eq(ftnp, ftnl, "String".ptr as i64, 6) { fkind = 4; }
+                    else { fkind = 3; }
+                }
                 else if arr_get(g_field_is_bool, fidx) == 1 { fkind = 2; }
 
                 let n_sid: i64 = ll_intern_str(fnp, fnl);
