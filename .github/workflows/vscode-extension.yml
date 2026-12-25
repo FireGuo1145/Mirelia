@@ -1,0 +1,79 @@
+name: Build & Package VS Code Extension
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "vscode-mirelia/**"
+      - ".github/workflows/vscode-extension.yml"
+    tags:
+      - "v*"
+      - "vscode-v*"
+  pull_request:
+    paths:
+      - "vscode-mirelia/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-vsix:
+    name: Package Mirelia VS Code Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: vscode-mirelia/package-lock.json
+
+      - name: Install dependencies & compile TypeScript
+        working-directory: vscode-mirelia
+        run: |
+          npm ci
+          npm run compile
+
+      - name: Package .vsix
+        working-directory: vscode-mirelia
+        run: |
+          npx --yes @vscode/vsce package --out mirelia-vscode.vsix
+          ls -lh mirelia-vscode.vsix
+
+      - name: Upload .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirelia-vscode-extension
+          path: vscode-mirelia/mirelia-vscode.vsix
+          retention-days: 30
+
+      - name: Publish VS Code Extension Release
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" vscode-mirelia/mirelia-vscode.vsix --clobber
+            else
+              gh release create "${TAG}" vscode-mirelia/mirelia-vscode.vsix \
+                --title "Mirelia VS Code Extension ${TAG}" \
+                --notes "Built automatically from \`${GITHUB_SHA}\`."
+            fi
+          else
+            TAG="vscode-ext-latest"
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" vscode-mirelia/mirelia-vscode.vsix --clobber
+            else
+              gh release create "${TAG}" vscode-mirelia/mirelia-vscode.vsix \
+                --prerelease \
+                --title "Mirelia VS Code Extension (Latest Dev - ${SHORT_SHA})" \
+                --notes "Auto-built VS Code extension (\`.vsix\`) with auto-discovery for \`mireliac lsp\` (\`~/.mirelia\`, \`\$MIRELIA_HOME\`, workspace, and \`PATH\`)."
+            fi
+          fi

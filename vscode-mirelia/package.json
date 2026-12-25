@@ -2,7 +2,7 @@
   "name": "mirelia",
   "displayName": "Mirelia Language Support",
   "description": "Syntax highlighting and built-in Language Server (mireliac lsp) support for the Mirelia systems programming language (.mirs).",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "mirelia",
   "license": "MIT",
   "repository": {

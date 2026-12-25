@@ -93,6 +93,14 @@ var g_cmt_len: i64 = 0;
 var g_cmt_end_line: i64 = 0;
 var g_cmt_n: i64 = 0;
 
+// 局部变量/参数类型映射表 (支持 obj.method() / obj.field 跨文件定义跳转)
+const MAX_LSP_VARS: i64 = 1024;
+var g_var_np: i64 = 0;
+var g_var_nl: i64 = 0;
+var g_var_tp: i64 = 0;
+var g_var_tl: i64 = 0;
+var g_var_n: i64 = 0;
+
 fn arr_get(base: i64, idx: i64) -> i64 {
     return load_u64(base + idx * 8);
 }
@@ -157,6 +165,31 @@ fn lsp_init_buffers() -> void {
     g_cmt_ptr = alloc_i64_arr(MAX_DOCS_COMMENTS);
     g_cmt_len = alloc_i64_arr(MAX_DOCS_COMMENTS);
     g_cmt_end_line = alloc_i64_arr(MAX_DOCS_COMMENTS);
+
+    g_var_np = alloc_i64_arr(MAX_LSP_VARS);
+    g_var_nl = alloc_i64_arr(MAX_LSP_VARS);
+    g_var_tp = alloc_i64_arr(MAX_LSP_VARS);
+    g_var_tl = alloc_i64_arr(MAX_LSP_VARS);
+}
+
+fn push_var_type(np: i64, nl: i64, tp: i64, tl: i64) -> void {
+    if g_var_n >= MAX_LSP_VARS || nl <= 0 || tl <= 0 { return; }
+    arr_set(g_var_np, g_var_n, np);
+    arr_set(g_var_nl, g_var_n, nl);
+    arr_set(g_var_tp, g_var_n, tp);
+    arr_set(g_var_tl, g_var_n, tl);
+    g_var_n = g_var_n + 1;
+}
+
+fn find_var_type_idx(np: i64, nl: i64) -> i64 {
+    var i: i64 = g_var_n - 1;
+    while i >= 0 {
+        if arr_get(g_var_nl, i) == nl && raw_eq(arr_get(g_var_np, i), nl, np, nl) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
 }
 
 // =============================================================================
@@ -501,7 +534,14 @@ fn resolve_import_fs_path(cur_uri_p: i64, cur_uri_l: i64, imp_p: i64, imp_l: i64
             step = step + 1;
         }
         if !found_root {
-            root_sb.append(".");
+            // Check active ctmd toolchain directory (~/.mirelia/toolchains/<default>)
+            var tc_dir: StringBuilder = pkg.active_toolchain_dir();
+            if tc_dir.len > 0 {
+                root_sb.append_raw(tc_dir.buf, tc_dir.len);
+            } else {
+                root_sb.append(".");
+            }
+            tc_dir.destroy();
         }
     }
     cur_path.destroy();
@@ -535,6 +575,37 @@ fn resolve_import_fs_path(cur_uri_p: i64, cur_uri_l: i64, imp_p: i64, imp_l: i64
     }
     if !has_suffix(imp_p, imp_l, ".mirs") {
         out_sb.append(".mirs");
+    }
+    // Fallback for standalone user projects: if std/ or target/ isn't in workspace root, check ~/.mirelia active toolchain
+    if (has_prefix(imp_p, imp_l, "std/") || has_prefix(imp_p, imp_l, "target/")) && !Fs.exists_cstr(out_sb.to_cstr()) {
+        var tc_dir2: StringBuilder = pkg.active_toolchain_dir();
+        if tc_dir2.len > 0 {
+            var fb: StringBuilder = StringBuilder.create();
+            fb.append_raw(tc_dir2.buf, tc_dir2.len);
+            if load_u8(fb.buf + fb.len - 1) != '/' { fb.append_byte('/'); }
+            if has_prefix(imp_p, imp_l, "target/") {
+                fb.append_raw(g_lsp_tgt_dir_ptr, g_lsp_tgt_dir_len);
+                fb.append_byte('/');
+                fb.append_raw(g_lsp_tgt_name_ptr, g_lsp_tgt_name_len);
+                fb.append_byte('/');
+                fb.append_raw(imp_p + 7, imp_l - 7);
+            } else {
+                fb.append_raw(g_lsp_std_ptr, g_lsp_std_len);
+                fb.append_byte('/');
+                fb.append_raw(imp_p + 4, imp_l - 4);
+            }
+            if !has_suffix(imp_p, imp_l, ".mirs") {
+                fb.append(".mirs");
+            }
+            tc_dir2.destroy();
+            if Fs.exists_cstr(fb.to_cstr()) {
+                out_sb.destroy();
+                return fb;
+            }
+            fb.destroy();
+        } else {
+            tc_dir2.destroy();
+        }
     }
     return out_sb;
 }
@@ -847,6 +918,7 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
     g_imp_n = 0;
     g_diag_n = 0;
     g_cmt_n = 0;
+    g_var_n = 0;
 
     var i: i64 = 0;
     var line: i64 = 0;
@@ -1073,7 +1145,7 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
                 if uri_p != 0 && uri_l > 0 {
                     var resolved: StringBuilder = resolve_import_fs_path(uri_p, uri_l, pp, pl);
                     if !Fs.exists_cstr(resolved.to_cstr()) {
-                        push_diag(pline, pcol, pcol + pl + 2, 2, "Import target module not found on disk");
+                        push_diag(pline, pcol, pcol + pl + 2, 1, "Import target module not found on disk");
                     }
                     resolved.destroy();
                 }
@@ -1114,7 +1186,7 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
                     if uri_p != 0 && uri_l > 0 {
                         var resolved2: StringBuilder = resolve_import_fs_path(uri_p, uri_l, pp2, pl2);
                         if !Fs.exists_cstr(resolved2.to_cstr()) {
-                            push_diag(pline2, pcol2, pcol2 + pl2 + 2, 2, "Import target module not found on disk");
+                            push_diag(pline2, pcol2, pcol2 + pl2 + 2, 1, "Import target module not found on disk");
                         }
                         resolved2.destroy();
                     }
@@ -1122,6 +1194,22 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
                     continue;
                 }
             }
+        }
+        // export * from "./mod"
+        if k == tk.TK_EXPORT && ti + 3 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_STAR && arr_get(g_tok_k, ti + 2) == tk.TK_FROM && arr_get(g_tok_k, ti + 3) == tk.TK_STRING {
+            let epp: i64 = arr_get(g_tok_p, ti + 3);
+            let epl: i64 = arr_get(g_tok_l, ti + 3);
+            let epline: i64 = arr_get(g_tok_line, ti + 3);
+            let epcol: i64 = arr_get(g_tok_col, ti + 3);
+            if uri_p != 0 && uri_l > 0 {
+                var eres: StringBuilder = resolve_import_fs_path(uri_p, uri_l, epp, epl);
+                if !Fs.exists_cstr(eres.to_cstr()) {
+                    push_diag(epline, epcol, epcol + epl + 2, 1, "Re-export target module not found on disk");
+                }
+                eres.destroy();
+            }
+            ti = ti + 4;
+            continue;
         }
         // struct / class / enum
         if (k == tk.TK_STRUCT || k == tk.TK_CLASS || k == tk.TK_ENUM) && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
@@ -1132,6 +1220,9 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
             let nl: i64 = arr_get(g_tok_l, ti + 1);
             let sl: i64 = arr_get(g_tok_line, ti + 1);
             let sc: i64 = arr_get(g_tok_col, ti + 1);
+            if find_sym_by_name(np, nl) >= 0 {
+                push_diag(sl, sc, sc + nl, 2, "Duplicate type declaration");
+            }
             let sig: LineSlice = extract_sig_line(src, len, np);
             push_sym_full(skind, np, nl, sl, sc, sig.ptr, sig.len, 0, 0);
             in_type_depth = brace_depth;
@@ -1140,7 +1231,21 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
             ti = ti + 2;
             continue;
         }
-        // fn / method
+        // struct / class field: `[private] field: Type`
+        if in_type_depth >= 0 && brace_depth == in_type_depth + 1 && k == tk.TK_IDENT && ti + 2 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_COLON {
+            let fnp: i64 = arr_get(g_tok_p, ti);
+            let fnl: i64 = arr_get(g_tok_l, ti);
+            let fsl: i64 = arr_get(g_tok_line, ti);
+            let fsc: i64 = arr_get(g_tok_col, ti);
+            let fsig: LineSlice = extract_sig_line(src, len, fnp);
+            push_sym_full(8, fnp, fnl, fsl, fsc, fsig.ptr, fsig.len, cur_owner_p, cur_owner_l);
+            if arr_get(g_tok_k, ti + 2) == tk.TK_IDENT {
+                push_var_type(fnp, fnl, arr_get(g_tok_p, ti + 2), arr_get(g_tok_l, ti + 2));
+            }
+            ti = ti + 2;
+            continue;
+        }
+        // fn / method + parameter type tracking
         if k == tk.TK_FN && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
             var fkind: i64 = 12;
             var op: i64 = 0;
@@ -1154,12 +1259,27 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
             let nl2: i64 = arr_get(g_tok_l, ti + 1);
             let sl2: i64 = arr_get(g_tok_line, ti + 1);
             let sc2: i64 = arr_get(g_tok_col, ti + 1);
+            if op == 0 && find_sym_by_name(np2, nl2) >= 0 {
+                push_diag(sl2, sc2, sc2 + nl2, 2, "Duplicate function declaration");
+            }
             let sig2: LineSlice = extract_sig_line(src, len, np2);
             push_sym_full(fkind, np2, nl2, sl2, sc2, sig2.ptr, sig2.len, op, ol);
+            // Record parameter types `(p: Type, ...)`
+            if ti + 2 < g_tok_n && arr_get(g_tok_k, ti + 2) == tk.TK_LPAREN {
+                var pk: i64 = ti + 3;
+                while pk < g_tok_n && arr_get(g_tok_k, pk) != tk.TK_RPAREN {
+                    if arr_get(g_tok_k, pk) == tk.TK_IDENT && pk + 2 < g_tok_n && arr_get(g_tok_k, pk + 1) == tk.TK_COLON && arr_get(g_tok_k, pk + 2) == tk.TK_IDENT {
+                        push_var_type(arr_get(g_tok_p, pk), arr_get(g_tok_l, pk), arr_get(g_tok_p, pk + 2), arr_get(g_tok_l, pk + 2));
+                        pk = pk + 3;
+                        continue;
+                    }
+                    pk = pk + 1;
+                }
+            }
             ti = ti + 2;
             continue;
         }
-        // const / var / let
+        // const / var / let + local variable type tracking
         if (k == tk.TK_CONST || k == tk.TK_VAR || k == tk.TK_LET) && ti + 1 < g_tok_n && arr_get(g_tok_k, ti + 1) == tk.TK_IDENT {
             var vkind: i64 = 13;
             if k == tk.TK_CONST { vkind = 14; }
@@ -1169,6 +1289,16 @@ fn analyze_document(src: i64, len: i64, uri_p: i64, uri_l: i64) -> void {
             let sc3: i64 = arr_get(g_tok_col, ti + 1);
             let sig3: LineSlice = extract_sig_line(src, len, np3);
             push_sym_full(vkind, np3, nl3, sl3, sc3, sig3.ptr, sig3.len, 0, 0);
+            if ti + 3 < g_tok_n && arr_get(g_tok_k, ti + 2) == tk.TK_COLON && arr_get(g_tok_k, ti + 3) == tk.TK_IDENT {
+                push_var_type(np3, nl3, arr_get(g_tok_p, ti + 3), arr_get(g_tok_l, ti + 3));
+            } else if ti + 3 < g_tok_n && arr_get(g_tok_k, ti + 2) == tk.TK_EQ && arr_get(g_tok_k, ti + 3) == tk.TK_IDENT {
+                // `let x = Type.create(...)` or `let x = Type { ... }`
+                let r0p: i64 = arr_get(g_tok_p, ti + 3);
+                let r0l: i64 = arr_get(g_tok_l, ti + 3);
+                if r0l > 0 && load_u8(r0p) >= 'A' && load_u8(r0p) <= 'Z' {
+                    push_var_type(np3, nl3, r0p, r0l);
+                }
+            }
             ti = ti + 2;
             continue;
         }
@@ -1547,12 +1677,36 @@ fn send_definition(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, line
         return;
     }
 
-    // Check `Prefix.sym`
+    // Check `Prefix.sym` (supports Type.method, ns.fn, local_var.method, AND self.member!)
     var prev_p: i64 = 0;
     var prev_l: i64 = 0;
-    if ti >= 2 && arr_get(g_tok_k, ti - 1) == tk.TK_DOT && arr_get(g_tok_k, ti - 2) == tk.TK_IDENT {
-        prev_p = arr_get(g_tok_p, ti - 2);
-        prev_l = arr_get(g_tok_l, ti - 2);
+    if ti >= 2 && arr_get(g_tok_k, ti - 1) == tk.TK_DOT {
+        let pk: i64 = arr_get(g_tok_k, ti - 2);
+        if pk == tk.TK_IDENT {
+            prev_p = arr_get(g_tok_p, ti - 2);
+            prev_l = arr_get(g_tok_l, ti - 2);
+            // If `prev` is a typed local variable (e.g. `sb.append`), map to its Type (`StringBuilder`)!
+            let vi: i64 = find_var_type_idx(prev_p, prev_l);
+            if vi >= 0 {
+                prev_p = arr_get(g_var_tp, vi);
+                prev_l = arr_get(g_var_tl, vi);
+            }
+        } else if pk == tk.TK_SELF {
+            // Find the nearest enclosing struct/class before `line`
+            var best_si: i64 = -1;
+            var sj: i64 = 0;
+            while sj < g_sym_n {
+                let sk: i64 = arr_get(g_sym_kind, sj);
+                if (sk == 5 || sk == 23) && arr_get(g_sym_line, sj) <= line {
+                    best_si = sj;
+                }
+                sj = sj + 1;
+            }
+            if best_si >= 0 {
+                prev_p = arr_get(g_sym_np, best_si);
+                prev_l = arr_get(g_sym_nl, best_si);
+            }
+        }
     }
 
     // Case B: Same-file symbol

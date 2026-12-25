@@ -4,6 +4,7 @@
   "scopeName": "source.mirelia",
   "patterns": [
     { "include": "#comments" },
+    { "include": "#template-strings" },
     { "include": "#strings" },
     { "include": "#chars" },
     { "include": "#keywords" },
@@ -46,6 +47,25 @@
         }
       ]
     },
+    "template-strings": {
+      "name": "string.template.mirelia",
+      "begin": "`",
+      "end": "`",
+      "patterns": [
+        {
+          "name": "constant.character.escape.mirelia",
+          "match": "\\\\."
+        },
+        {
+          "name": "meta.template.expression.mirelia",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "patterns": [
+            { "include": "$self" }
+          ]
+        }
+      ]
+    },
     "strings": {
       "name": "string.quoted.double.mirelia",
       "begin": "\"",
@@ -65,19 +85,19 @@
       "patterns": [
         {
           "name": "keyword.control.mirelia",
-          "match": "\\b(if|else|while|for|in|switch|case|default|return|break|continue|await|defer|import|export|from|as)\\b"
+          "match": "\\b(if|else|while|for|in|switch|case|default|match|return|break|continue|await|defer|import|export|from|as|is)\\b"
         },
         {
           "name": "keyword.other.mirelia",
-          "match": "\\b(fn|naked|static|extern|struct|class|enum|let|var|const|mut|asm|volatile)\\b"
+          "match": "\\b(fn|op|private|naked|static|extern|struct|class|enum|interface|type|let|var|const|mut|asm|volatile)\\b"
         },
         {
           "name": "variable.language.mirelia",
           "match": "\\b(self)\\b"
         },
         {
-          "name": "constant.language.boolean.mirelia",
-          "match": "\\b(true|false)\\b"
+          "name": "constant.language.mirelia",
+          "match": "\\b(true|false|nil)\\b"
         }
       ]
     },
@@ -125,7 +145,7 @@
       "patterns": [
         {
           "name": "keyword.operator.mirelia",
-          "match": "(=>|->|\\.\\.|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^!<>]=?|=)"
+          "match": "(=>|->|\\.\\.=?|\\?\\.|\\?\\?|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^!<>]=?|[=?])"
         }
       ]
     }
