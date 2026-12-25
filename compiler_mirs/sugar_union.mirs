@@ -1,0 +1,907 @@
+// compiler_mirs/sugar_union.mirs
+// 零运行时多类型联合返回值与类型收窄降糖器 (Compile-Time Tagged Union Lowering Pass)：
+//   1. 联合类型语法：i64 | []u8、i64 | []u8 | User、i64 | []u8 | nil
+//      -> 自动单态化为栈上结构体 `export struct __Union_... { tag: i64, v0: T0, v1: T1, ... }`（零堆分配、零 RTTI）
+//   2. 自动装箱：`fn f(...) -> i64 | []u8` 中的 `return 42;` / `return "ok";` 与 `let v: i64 | []u8 = ...;`
+//   3. `is` 流式类型收窄：`if v is i64 { ... } else if v is []u8 { ... }` 块内自动将 `v` 收窄为对应具体类型
+//   注：二元 `T | nil` 保持原样交由 sugar_nil.mirs 处理以保留 `?.` / `??` 能力。
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, raw_eq } from "std/str";
+
+const MAX_UNIONS: i64 = 64;
+const MAX_U_MEM: i64 = 6;
+const MAX_U_FNS: i64 = 128;
+const MAX_U_LOCS: i64 = 256;
+const MAX_U_SF: i64 = 256;
+
+var g_u_inited: i64 = 0;
+
+// Union registry: up to 64 distinct unions, each with up to 6 member types
+var g_u_mp: i64 = 0;     // mangled struct name ptr
+var g_u_ml: i64 = 0;     // mangled struct name len
+var g_u_cnt: i64 = 0;    // member count
+var g_u_tp: i64 = 0;     // [uid * 6 + k] member type ptr
+var g_u_tl: i64 = 0;     // [uid * 6 + k] member type len
+var g_u_n: i64 = 0;
+
+// Struct field table (for zero-init of struct union members)
+var g_usf_sp: i64 = 0;
+var g_usf_sl: i64 = 0;
+var g_usf_fp: i64 = 0;
+var g_usf_fl: i64 = 0;
+var g_usf_tp: i64 = 0;
+var g_usf_tl: i64 = 0;
+var g_usf_n: i64 = 0;
+
+// Functions returning a union: (fn_name -> uid)
+var g_ufn_np: i64 = 0;
+var g_ufn_nl: i64 = 0;
+var g_ufn_uid: i64 = 0;
+var g_ufn_n: i64 = 0;
+
+// Per-function local variable types: (name -> type_ptr, type_len, union_uid or -1)
+var g_ulv_np: i64 = 0;
+var g_ulv_nl: i64 = 0;
+var g_ulv_tp: i64 = 0;
+var g_ulv_tl: i64 = 0;
+var g_ulv_uid: i64 = 0;
+var g_ulv_n: i64 = 0;
+
+// Active `is` narrowed stack: (orig_name -> alias_name, depth)
+var g_unw_op: i64 = 0;
+var g_unw_ol: i64 = 0;
+var g_unw_ap: i64 = 0;
+var g_unw_al: i64 = 0;
+var g_unw_dep: i64 = 0;
+var g_unw_n: i64 = 0;
+
+var g_u_seq: i64 = 0;
+var g_u_pool: i64 = 0;
+var g_u_plen: i64 = 0;
+var g_u_pcap: i64 = 0;
+
+fn u_get(b: i64, i: i64) -> i64 { return load_u64(b + i * 8); }
+fn u_set(b: i64, i: i64, v: i64) -> void { store_u64(b + i * 8, v); }
+
+fn u_alloc(cnt: i64) -> i64 {
+    let bytes: i64 = ((cnt * 8 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let p: i64 = alloc_pages(bytes);
+    memset(p, 0, bytes);
+    return p;
+}
+
+fn u_init() -> void {
+    if g_u_inited == 0 {
+        g_u_mp = u_alloc(MAX_UNIONS); g_u_ml = u_alloc(MAX_UNIONS);
+        g_u_cnt = u_alloc(MAX_UNIONS);
+        g_u_tp = u_alloc(MAX_UNIONS * MAX_U_MEM);
+        g_u_tl = u_alloc(MAX_UNIONS * MAX_U_MEM);
+        g_usf_sp = u_alloc(MAX_U_SF); g_usf_sl = u_alloc(MAX_U_SF);
+        g_usf_fp = u_alloc(MAX_U_SF); g_usf_fl = u_alloc(MAX_U_SF);
+        g_usf_tp = u_alloc(MAX_U_SF); g_usf_tl = u_alloc(MAX_U_SF);
+        g_ufn_np = u_alloc(MAX_U_FNS); g_ufn_nl = u_alloc(MAX_U_FNS);
+        g_ufn_uid = u_alloc(MAX_U_FNS);
+        g_ulv_np = u_alloc(MAX_U_LOCS); g_ulv_nl = u_alloc(MAX_U_LOCS);
+        g_ulv_tp = u_alloc(MAX_U_LOCS); g_ulv_tl = u_alloc(MAX_U_LOCS);
+        g_ulv_uid = u_alloc(MAX_U_LOCS);
+        g_unw_op = u_alloc(64); g_unw_ol = u_alloc(64);
+        g_unw_ap = u_alloc(64); g_unw_al = u_alloc(64);
+        g_unw_dep = u_alloc(64);
+        g_u_pcap = PAGE_SIZE * 4;
+        g_u_pool = alloc_pages(g_u_pcap);
+        g_u_inited = 1;
+    }
+    g_u_n = 0; g_usf_n = 0; g_ufn_n = 0; g_ulv_n = 0; g_unw_n = 0;
+    g_u_seq = 0; g_u_plen = 0;
+}
+
+fn u_pool_copy(p: i64, l: i64) -> i64 {
+    if g_u_plen + l + 2 > g_u_pcap { return p; }
+    let dst: i64 = g_u_pool + g_u_plen;
+    var i: i64 = 0;
+    while i < l { store_u8(dst + i, load_u8(p + i)); i += 1; }
+    store_u8(dst + l, 0);
+    g_u_plen += l + 1;
+    return dst;
+}
+
+fn u_is_ws(c: i64) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+fn u_is_id_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+fn u_is_id_char(c: i64) -> bool { return u_is_id_start(c) || (c >= '0' && c <= '9'); }
+fn u_eq_lit(p: i64, l: i64, lit: []u8) -> bool { return raw_eq(p, l, lit.ptr as i64, lit.len as i64); }
+
+fn u_skip_str(src: i64, len: i64, pos: i64) -> i64 {
+    let q: i64 = load_u8(src + pos);
+    var i: i64 = pos + 1;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '\\' && i + 1 < len { i += 2; continue; }
+        if c == q { return i + 1; }
+        i += 1;
+    }
+    return len;
+}
+
+fn u_skip_ws_cmt(src: i64, len: i64, pos: i64) -> i64 {
+    var i: i64 = pos;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if u_is_ws(c) { i += 1; continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+fn u_parse_one_type(src: i64, len: i64, pos: i64) -> (i64, i64) {
+    var p: i64 = u_skip_ws_cmt(src, len, pos);
+    let s: i64 = p;
+    if p + 3 < len && load_u8(src + p) == '[' && load_u8(src + p + 1) == ']' {
+        p += 2;
+        while p < len && u_is_id_char(load_u8(src + p)) { p += 1; }
+    } else {
+        while p < len && u_is_id_char(load_u8(src + p)) { p += 1; }
+    }
+    return (s, p);
+}
+
+// Try to parse a multi-type union `T0 | T1 [| T2 ...]` at pos.
+// Skips 2-member `T | nil` / `nil | T` (reserved for sugar_nil).
+// Returns (uid or -1, end_pos).
+fn u_try_parse_union(src: i64, len: i64, pos: i64) -> (i64, i64) {
+    var tps: i64 = u_alloc(MAX_U_MEM);
+    var tls: i64 = u_alloc(MAX_U_MEM);
+    var cnt: i64 = 0;
+    var p: i64 = pos;
+
+    while cnt < MAX_U_MEM {
+        let (ts, te): (i64, i64) = u_parse_one_type(src, len, p);
+        if te <= ts { break; }
+        u_set(tps, cnt, src + ts);
+        u_set(tls, cnt, te - ts);
+        cnt += 1;
+        p = te;
+        let nxt: i64 = u_skip_ws_cmt(src, len, p);
+        if nxt < len && load_u8(src + nxt) == '|' && (nxt + 1 >= len || load_u8(src + nxt + 1) != '|') {
+            p = nxt + 1;
+            continue;
+        }
+        break;
+    }
+
+    var res_uid: i64 = -1;
+    var res_end: i64 = pos;
+    if cnt >= 2 {
+        // Leave 2-member `T | nil` or `nil | T` for sugar_nil.mirs!
+        var is_opt_nil: bool = false;
+        if cnt == 2 {
+            if u_eq_lit(u_get(tps, 0), u_get(tls, 0), "nil") || u_eq_lit(u_get(tps, 1), u_get(tls, 1), "nil") {
+                is_opt_nil = true;
+            }
+        }
+        if !is_opt_nil {
+            res_uid = u_register_union(tps, tls, cnt);
+            res_end = p;
+        }
+    }
+    free_pages(tps, PAGE_SIZE);
+    free_pages(tls, PAGE_SIZE);
+    return (res_uid, res_end);
+}
+
+fn u_register_union(tps: i64, tls: i64, cnt: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_u_n {
+        if u_get(g_u_cnt, i) == cnt {
+            var same: bool = true;
+            var k: i64 = 0;
+            while k < cnt {
+                if !raw_eq(u_get(g_u_tp, i * MAX_U_MEM + k), u_get(g_u_tl, i * MAX_U_MEM + k),
+                           u_get(tps, k), u_get(tls, k)) {
+                    same = false; break;
+                }
+                k += 1;
+            }
+            if same { return i; }
+        }
+        i += 1;
+    }
+    if g_u_n >= MAX_UNIONS { return 0; }
+    let uid: i64 = g_u_n;
+    g_u_n += 1;
+    u_set(g_u_cnt, uid, cnt);
+
+    var msb: StringBuilder = StringBuilder.create_with_cap(64);
+    msb.append("__Union");
+    var k: i64 = 0;
+    while k < cnt {
+        let tp: i64 = u_get(tps, k);
+        let tl: i64 = u_get(tls, k);
+        u_set(g_u_tp, uid * MAX_U_MEM + k, u_pool_copy(tp, tl));
+        u_set(g_u_tl, uid * MAX_U_MEM + k, tl);
+        msb.append_byte('_');
+        if u_eq_lit(tp, tl, "[]u8") { msb.append("slice_u8"); }
+        else { msb.append_raw(tp, tl); }
+        k += 1;
+    }
+    u_set(g_u_mp, uid, u_pool_copy(msb.buf, msb.len));
+    u_set(g_u_ml, uid, msb.len);
+    msb.destroy();
+    return uid;
+}
+
+fn u_find_member(uid: i64, tp: i64, tl: i64) -> i64 {
+    let cnt: i64 = u_get(g_u_cnt, uid);
+    var k: i64 = 0;
+    while k < cnt {
+        if raw_eq(u_get(g_u_tp, uid * MAX_U_MEM + k), u_get(g_u_tl, uid * MAX_U_MEM + k), tp, tl) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn u_emit_zero(mut out: StringBuilder, tp: i64, tl: i64) -> void {
+    if u_eq_lit(tp, tl, "i64") || u_eq_lit(tp, tl, "u8") || u_eq_lit(tp, tl, "i32") || u_eq_lit(tp, tl, "nil") {
+        out.append_byte('0'); return;
+    }
+    if u_eq_lit(tp, tl, "bool") { out.append("false"); return; }
+    if u_eq_lit(tp, tl, "[]u8") { out.append("\"\""); return; }
+    var found: bool = false;
+    var i: i64 = 0;
+    while i < g_usf_n {
+        if raw_eq(u_get(g_usf_sp, i), u_get(g_usf_sl, i), tp, tl) { found = true; break; }
+        i += 1;
+    }
+    if found {
+        out.append_raw(tp, tl); out.append(" { ");
+        var first: bool = true;
+        i = 0;
+        while i < g_usf_n {
+            if raw_eq(u_get(g_usf_sp, i), u_get(g_usf_sl, i), tp, tl) {
+                if !first { out.append(", "); }
+                first = false;
+                out.append_raw(u_get(g_usf_fp, i), u_get(g_usf_fl, i));
+                out.append(": ");
+                u_emit_zero(out, u_get(g_usf_tp, i), u_get(g_usf_tl, i));
+            }
+            i += 1;
+        }
+        out.append(" }");
+        return;
+    }
+    out.append_byte('0');
+}
+
+fn u_add_loc(np: i64, nl: i64, tp: i64, tl: i64, uid: i64) -> void {
+    var i: i64 = 0;
+    while i < g_ulv_n {
+        if raw_eq(u_get(g_ulv_np, i), u_get(g_ulv_nl, i), np, nl) {
+            u_set(g_ulv_tp, i, u_pool_copy(tp, tl));
+            u_set(g_ulv_tl, i, tl);
+            u_set(g_ulv_uid, i, uid);
+            return;
+        }
+        i += 1;
+    }
+    if g_ulv_n >= MAX_U_LOCS { return; }
+    let idx: i64 = g_ulv_n;
+    g_ulv_n += 1;
+    u_set(g_ulv_np, idx, u_pool_copy(np, nl));
+    u_set(g_ulv_nl, idx, nl);
+    u_set(g_ulv_tp, idx, u_pool_copy(tp, tl));
+    u_set(g_ulv_tl, idx, tl);
+    u_set(g_ulv_uid, idx, uid);
+}
+
+fn u_find_loc(np: i64, nl: i64) -> i64 {
+    var i: i64 = g_ulv_n - 1;
+    while i >= 0 {
+        if raw_eq(u_get(g_ulv_np, i), u_get(g_ulv_nl, i), np, nl) { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn u_find_fn(np: i64, nl: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_ufn_n {
+        if raw_eq(u_get(g_ufn_np, i), u_get(g_ufn_nl, i), np, nl) { return u_get(g_ufn_uid, i); }
+        i += 1;
+    }
+    return -1;
+}
+
+fn u_find_nw(np: i64, nl: i64) -> i64 {
+    var i: i64 = g_unw_n - 1;
+    while i >= 0 {
+        if raw_eq(u_get(g_unw_op, i), u_get(g_unw_ol, i), np, nl) { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+// Infer which union member index an expression `ep..el` belongs to
+fn u_infer_variant(uid: i64, ep: i64, el: i64) -> i64 {
+    var s: i64 = 0;
+    var e: i64 = el;
+    while s < e && u_is_ws(load_u8(ep + s)) { s += 1; }
+    while e > s && u_is_ws(load_u8(ep + e - 1)) { e -= 1; }
+    let p: i64 = ep + s;
+    let l: i64 = e - s;
+    if l <= 0 { return 0; }
+
+    let c0: i64 = load_u8(p);
+    if c0 == '"' || c0 == '`' {
+        let k: i64 = u_find_member(uid, "[]u8".ptr as i64, 4);
+        if k >= 0 { return k; }
+    }
+    if u_eq_lit(p, l, "true") || u_eq_lit(p, l, "false") {
+        let k: i64 = u_find_member(uid, "bool".ptr as i64, 4);
+        if k >= 0 { return k; }
+    }
+    if u_eq_lit(p, l, "nil") {
+        let k: i64 = u_find_member(uid, "nil".ptr as i64, 3);
+        if k >= 0 { return k; }
+    }
+    if u_is_id_start(c0) {
+        var we: i64 = 0;
+        while we < l && u_is_id_char(load_u8(p + we)) { we += 1; }
+        let nxt: i64 = u_skip_ws_cmt(p, l, we);
+        // Struct literal `TypeName { ... }`
+        if nxt < l && load_u8(p + nxt) == '{' {
+            let k: i64 = u_find_member(uid, p, we);
+            if k >= 0 { return k; }
+        }
+        // Single local variable
+        if we == l {
+            let li: i64 = u_find_loc(p, l);
+            if li >= 0 {
+                let k: i64 = u_find_member(uid, u_get(g_ulv_tp, li), u_get(g_ulv_tl, li));
+                if k >= 0 { return k; }
+            }
+        }
+    }
+    let ki: i64 = u_find_member(uid, "i64".ptr as i64, 3);
+    if ki >= 0 { return ki; }
+    return 0;
+}
+
+fn u_emit_wrapped(mut out: StringBuilder, uid: i64, ep: i64, el: i64) -> void {
+    let k: i64 = u_infer_variant(uid, ep, el);
+    let cnt: i64 = u_get(g_u_cnt, uid);
+    out.append_raw(u_get(g_u_mp, uid), u_get(g_u_ml, uid));
+    out.append(" { tag: ");
+    out.append_i64(k);
+    var m: i64 = 0;
+    while m < cnt {
+        out.append(", v"); out.append_i64(m); out.append(": ");
+        let mtp: i64 = u_get(g_u_tp, uid * MAX_U_MEM + m);
+        let mtl: i64 = u_get(g_u_tl, uid * MAX_U_MEM + m);
+        if m == k && !u_eq_lit(mtp, mtl, "nil") {
+            out.append_raw(ep, el);
+        } else {
+            u_emit_zero(out, mtp, mtl);
+        }
+        m += 1;
+    }
+    out.append(" }");
+}
+
+fn has_union_syntax(src: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' { i = u_skip_str(src, len, i); continue; }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            continue;
+        }
+        // Check `is` keyword or `-> ... | ...`
+        if u_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && u_is_id_char(load_u8(src + i)) { i += 1; }
+            if u_eq_lit(src + ws, i - ws, "is") { return true; }
+            continue;
+        }
+        if c == '-' && i + 1 < len && load_u8(src + i + 1) == '>' {
+            var k: i64 = i + 2;
+            while k < len && load_u8(src + k) != '{' && load_u8(src + k) != ';' && load_u8(src + k) != '\n' {
+                if load_u8(src + k) == '|' && (k + 1 >= len || load_u8(src + k + 1) != '|') {
+                    return true;
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn u_scan_decls(src: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        i = u_skip_ws_cmt(src, len, i);
+        if i >= len { break; }
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' { i = u_skip_str(src, len, i); continue; }
+        if !u_is_id_start(c) { i += 1; continue; }
+        let ws: i64 = i;
+        while i < len && u_is_id_char(load_u8(src + i)) { i += 1; }
+        let wl: i64 = i - ws;
+
+        if u_eq_lit(src + ws, wl, "struct") || u_eq_lit(src + ws, wl, "class") {
+            let ns: i64 = u_skip_ws_cmt(src, len, i);
+            var ne: i64 = ns;
+            while ne < len && u_is_id_char(load_u8(src + ne)) { ne += 1; }
+            let lb: i64 = u_skip_ws_cmt(src, len, ne);
+            if ne > ns && lb < len && load_u8(src + lb) == '{' {
+                var p: i64 = lb + 1;
+                var dep: i64 = 1;
+                while p < len && dep > 0 {
+                    p = u_skip_ws_cmt(src, len, p);
+                    if p >= len { break; }
+                    let ch: i64 = load_u8(src + p);
+                    if ch == '"' || ch == '\'' { p = u_skip_str(src, len, p); continue; }
+                    if ch == '{' { dep += 1; p += 1; continue; }
+                    if ch == '}' { dep -= 1; p += 1; continue; }
+                    if dep == 1 && u_is_id_start(ch) {
+                        let fs: i64 = p;
+                        while p < len && u_is_id_char(load_u8(src + p)) { p += 1; }
+                        let fl: i64 = p - fs;
+                        if u_eq_lit(src + fs, fl, "private") { continue; }
+                        if u_eq_lit(src + fs, fl, "fn") || u_eq_lit(src + fs, fl, "static") {
+                            while p < len && load_u8(src + p) != '{' && load_u8(src + p) != '}' { p += 1; }
+                            continue;
+                        }
+                        let col: i64 = u_skip_ws_cmt(src, len, p);
+                        if col < len && load_u8(src + col) == ':' {
+                            let (ts, te): (i64, i64) = u_parse_one_type(src, len, col + 1);
+                            if g_usf_n < MAX_U_SF && te > ts {
+                                u_set(g_usf_sp, g_usf_n, src + ns);
+                                u_set(g_usf_sl, g_usf_n, ne - ns);
+                                u_set(g_usf_fp, g_usf_n, src + fs);
+                                u_set(g_usf_fl, g_usf_n, fl);
+                                u_set(g_usf_tp, g_usf_n, src + ts);
+                                u_set(g_usf_tl, g_usf_n, te - ts);
+                                g_usf_n += 1;
+                            }
+                            p = te;
+                            continue;
+                        }
+                    } else { p += 1; }
+                }
+                i = p;
+                continue;
+            }
+        }
+
+        if u_eq_lit(src + ws, wl, "fn") {
+            let ns: i64 = u_skip_ws_cmt(src, len, i);
+            var ne: i64 = ns;
+            while ne < len && u_is_id_char(load_u8(src + ne)) { ne += 1; }
+            var p: i64 = u_skip_ws_cmt(src, len, ne);
+            if ne > ns && p < len && load_u8(src + p) == '(' {
+                var pd: i64 = 1; p += 1;
+                while p < len && pd > 0 {
+                    let ch: i64 = load_u8(src + p);
+                    if ch == '(' { pd += 1; } else if ch == ')' { pd -= 1; }
+                    p += 1;
+                }
+                p = u_skip_ws_cmt(src, len, p);
+                if p + 1 < len && load_u8(src + p) == '-' && load_u8(src + p + 1) == '>' {
+                    let (uid, tend): (i64, i64) = u_try_parse_union(src, len, p + 2);
+                    if uid >= 0 && g_ufn_n < MAX_U_FNS {
+                        u_set(g_ufn_np, g_ufn_n, src + ns);
+                        u_set(g_ufn_nl, g_ufn_n, ne - ns);
+                        u_set(g_ufn_uid, g_ufn_n, uid);
+                        g_ufn_n += 1;
+                    }
+                    i = tend;
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+export fn lower_unions(src: i64, len: i64) -> StringBuilder {
+    if !has_union_syntax(src, len) {
+        var copy: StringBuilder = StringBuilder.create_with_cap(len + 1);
+        copy.append_raw(src, len);
+        return copy;
+    }
+
+    u_init();
+    u_scan_decls(src, len);
+    if g_u_n == 0 {
+        // Check if any local `let x: A | B` exists; if not, fast exit
+        var has_u: bool = false;
+        var sc: i64 = 0;
+        while sc < len {
+            let c: i64 = load_u8(src + sc);
+            if c == '"' || c == '\'' { sc = u_skip_str(src, len, sc); continue; }
+            if c == ':' {
+                let (uid_t, _): (i64, i64) = u_try_parse_union(src, len, sc + 1);
+                if uid_t >= 0 { has_u = true; break; }
+            }
+            sc += 1;
+        }
+        if !has_u {
+            var copy2: StringBuilder = StringBuilder.create_with_cap(len + 1);
+            copy2.append_raw(src, len);
+            return copy2;
+        }
+    }
+
+    var body: StringBuilder = StringBuilder.create_with_cap(len + 512);
+    var cur_fn_uid: i64 = -1;
+    var brace_depth: i64 = 0;
+    var i: i64 = 0;
+
+    while i < len {
+        let c: i64 = load_u8(src + i);
+        if c == '"' || c == '\'' {
+            let es: i64 = u_skip_str(src, len, i);
+            body.append_raw(src + i, es - i);
+            i = es;
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '/' {
+            let cs: i64 = i;
+            while i < len && load_u8(src + i) != '\n' { i += 1; }
+            body.append_raw(src + cs, i - cs);
+            continue;
+        }
+        if c == '/' && i + 1 < len && load_u8(src + i + 1) == '*' {
+            let cs: i64 = i;
+            i += 2;
+            while i + 1 < len && !(load_u8(src + i) == '*' && load_u8(src + i + 1) == '/') { i += 1; }
+            if i + 1 < len { i += 2; }
+            body.append_raw(src + cs, i - cs);
+            continue;
+        }
+        if c == '{' { brace_depth += 1; body.append_byte('{'); i += 1; continue; }
+        if c == '}' {
+            while g_unw_n > 0 && u_get(g_unw_dep, g_unw_n - 1) >= brace_depth { g_unw_n -= 1; }
+            if brace_depth > 0 { brace_depth -= 1; }
+            if brace_depth == 0 { cur_fn_uid = -1; g_ulv_n = 0; g_unw_n = 0; }
+            body.append_byte('}');
+            i += 1;
+            continue;
+        }
+
+        if u_is_id_start(c) {
+            let ws: i64 = i;
+            while i < len && u_is_id_char(load_u8(src + i)) { i += 1; }
+            let wl: i64 = i - ws;
+
+            // 1. `fn name(params...) -> UnionType`
+            if u_eq_lit(src + ws, wl, "fn") {
+                g_ulv_n = 0; g_unw_n = 0; cur_fn_uid = -1;
+                body.append("fn");
+                let ns: i64 = u_skip_ws_cmt(src, len, i);
+                var ne: i64 = ns;
+                while ne < len && u_is_id_char(load_u8(src + ne)) { ne += 1; }
+                let lp: i64 = u_skip_ws_cmt(src, len, ne);
+                if lp < len && load_u8(src + lp) == '(' {
+                    body.append_raw(src + i, lp + 1 - i);
+                    var p: i64 = lp + 1;
+                    while p < len && load_u8(src + p) != ')' {
+                        let p0: i64 = u_skip_ws_cmt(src, len, p);
+                        body.append_raw(src + p, p0 - p);
+                        p = p0;
+                        if p >= len || load_u8(src + p) == ')' { break; }
+                        let pns: i64 = p;
+                        while p < len && u_is_id_char(load_u8(src + p)) { p += 1; }
+                        let pnl: i64 = p - pns;
+                        body.append_raw(src + pns, pnl);
+                        let pcol: i64 = u_skip_ws_cmt(src, len, p);
+                        if pcol < len && load_u8(src + pcol) == ':' {
+                            let (uid, tend): (i64, i64) = u_try_parse_union(src, len, pcol + 1);
+                            if uid >= 0 {
+                                u_add_loc(src + pns, pnl, u_get(g_u_mp, uid), u_get(g_u_ml, uid), uid);
+                                body.append(": ");
+                                body.append_raw(u_get(g_u_mp, uid), u_get(g_u_ml, uid));
+                                p = tend;
+                            } else {
+                                let (ts, te): (i64, i64) = u_parse_one_type(src, len, pcol + 1);
+                                if te > ts { u_add_loc(src + pns, pnl, src + ts, te - ts, -1); }
+                                body.append_raw(src + p, te - p);
+                                p = te;
+                            }
+                        }
+                        while p < len && load_u8(src + p) != ',' && load_u8(src + p) != ')' {
+                            body.append_byte(load_u8(src + p)); p += 1;
+                        }
+                        if p < len && load_u8(src + p) == ',' { body.append_byte(','); p += 1; }
+                    }
+                    if p < len && load_u8(src + p) == ')' { body.append_byte(')'); p += 1; }
+                    let arr_p: i64 = u_skip_ws_cmt(src, len, p);
+                    if arr_p + 1 < len && load_u8(src + arr_p) == '-' && load_u8(src + arr_p + 1) == '>' {
+                        let (uid, tend): (i64, i64) = u_try_parse_union(src, len, arr_p + 2);
+                        if uid >= 0 {
+                            cur_fn_uid = uid;
+                            body.append(" -> ");
+                            body.append_raw(u_get(g_u_mp, uid), u_get(g_u_ml, uid));
+                            i = tend;
+                            continue;
+                        }
+                    }
+                    i = p;
+                    continue;
+                }
+                continue;
+            }
+
+            // 2. `if v is Type {` -> flow-sensitive narrowing!
+            if brace_depth > 0 && u_eq_lit(src + ws, wl, "if") {
+                let p1: i64 = u_skip_ws_cmt(src, len, i);
+                var ve: i64 = p1;
+                while ve < len && u_is_id_char(load_u8(src + ve)) { ve += 1; }
+                let vl: i64 = ve - p1;
+                let li: i64 = u_find_loc(src + p1, vl);
+                if li >= 0 && u_get(g_ulv_uid, li) >= 0 {
+                    let uid: i64 = u_get(g_ulv_uid, li);
+                    let is_p: i64 = u_skip_ws_cmt(src, len, ve);
+                    if is_p + 2 < len && u_eq_lit(src + is_p, 2, "is") && !u_is_id_char(load_u8(src + is_p + 2)) {
+                        let (ts, te): (i64, i64) = u_parse_one_type(src, len, is_p + 2);
+                        let lb: i64 = u_skip_ws_cmt(src, len, te);
+                        let k: i64 = u_find_member(uid, src + ts, te - ts);
+                        if k >= 0 && lb < len && load_u8(src + lb) == '{' {
+                            body.append("if (");
+                            body.append_raw(src + p1, vl);
+                            body.append(".tag == "); body.append_i64(k);
+                            body.append(") {");
+                            brace_depth += 1;
+                            if !u_eq_lit(src + ts, te - ts, "nil") {
+                                let seq: i64 = g_u_seq; g_u_seq += 1;
+                                var asb: StringBuilder = StringBuilder.create_with_cap(16);
+                                asb.append("__unw_"); asb.append_i64(seq);
+                                let ap: i64 = u_pool_copy(asb.buf, asb.len);
+                                let al: i64 = asb.len;
+                                asb.destroy();
+
+                                body.append("\n    let "); body.append_raw(ap, al);
+                                body.append(": "); body.append_raw(src + ts, te - ts);
+                                body.append(" = "); body.append_raw(src + p1, vl);
+                                body.append(".v"); body.append_i64(k); body.append(";\n");
+
+                                if g_unw_n < 64 {
+                                    u_set(g_unw_op, g_unw_n, u_pool_copy(src + p1, vl));
+                                    u_set(g_unw_ol, g_unw_n, vl);
+                                    u_set(g_unw_ap, g_unw_n, ap);
+                                    u_set(g_unw_al, g_unw_n, al);
+                                    u_set(g_unw_dep, g_unw_n, brace_depth);
+                                    g_unw_n += 1;
+                                }
+                            }
+                            i = lb + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 3. `let/var x[: UnionType] = expr;`
+            if brace_depth > 0 && (u_eq_lit(src + ws, wl, "let") || u_eq_lit(src + ws, wl, "var")) {
+                let is_var: bool = u_eq_lit(src + ws, wl, "var");
+                let ns: i64 = u_skip_ws_cmt(src, len, i);
+                if ns < len && u_is_id_start(load_u8(src + ns)) {
+                    var ne: i64 = ns;
+                    while ne < len && u_is_id_char(load_u8(src + ne)) { ne += 1; }
+                    let nl: i64 = ne - ns;
+                    var p: i64 = u_skip_ws_cmt(src, len, ne);
+                    if p < len && load_u8(src + p) == ':' {
+                        let (uid, tend): (i64, i64) = u_try_parse_union(src, len, p + 1);
+                        if uid >= 0 {
+                            let eqp: i64 = u_skip_ws_cmt(src, len, tend);
+                            if eqp < len && load_u8(src + eqp) == '=' && load_u8(src + eqp + 1) != '=' {
+                                let es: i64 = u_skip_ws_cmt(src, len, eqp + 1);
+                                var se: i64 = es; var bd2: i64 = 0; var pd2: i64 = 0;
+                                while se < len {
+                                    let c2: i64 = load_u8(src + se);
+                                    if c2 == '"' || c2 == '\'' { se = u_skip_str(src, len, se); continue; }
+                                    if c2 == '{' { bd2 += 1; } else if c2 == '}' { if bd2 > 0 { bd2 -= 1; } }
+                                    else if c2 == '(' || c2 == '[' { pd2 += 1; } else if c2 == ')' || c2 == ']' { if pd2 > 0 { pd2 -= 1; } }
+                                    else if c2 == ';' && bd2 == 0 && pd2 == 0 { break; }
+                                    se += 1;
+                                }
+                                var ee: i64 = se;
+                                while ee > es && u_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+                                u_add_loc(src + ns, nl, u_get(g_u_mp, uid), u_get(g_u_ml, uid), uid);
+                                if is_var { body.append("var "); } else { body.append("let "); }
+                                body.append_raw(src + ns, nl); body.append(": ");
+                                body.append_raw(u_get(g_u_mp, uid), u_get(g_u_ml, uid));
+                                body.append(" = ");
+                                // Check if RHS is already a call returning this union
+                                var fwe: i64 = es;
+                                while fwe < ee && u_is_id_char(load_u8(src + fwe)) { fwe += 1; }
+                                if fwe < ee && load_u8(src + fwe) == '(' && u_find_fn(src + es, fwe - es) == uid {
+                                    body.append_raw(src + es, ee - es);
+                                } else {
+                                    u_emit_wrapped(body, uid, src + es, ee - es);
+                                }
+                                body.append_byte(';');
+                                i = se + 1;
+                                continue;
+                            }
+                        } else {
+                            // Record regular local type so `return x;` inside union fn knows x's type!
+                            let (ts, te): (i64, i64) = u_parse_one_type(src, len, p + 1);
+                            if te > ts { u_add_loc(src + ns, nl, src + ts, te - ts, -1); }
+                        }
+                    } else if p < len && load_u8(src + p) == '=' && load_u8(src + p + 1) != '=' {
+                        // Type-inferred `let v = parse_val(...);` where parse_val returns a union!
+                        let es: i64 = u_skip_ws_cmt(src, len, p + 1);
+                        var fwe: i64 = es;
+                        while fwe < len && u_is_id_char(load_u8(src + fwe)) { fwe += 1; }
+                        if fwe > es && fwe < len && load_u8(src + fwe) == '(' {
+                            let fuid: i64 = u_find_fn(src + es, fwe - es);
+                            if fuid >= 0 {
+                                u_add_loc(src + ns, nl, u_get(g_u_mp, fuid), u_get(g_u_ml, fuid), fuid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. `return expr;` inside union-returning function
+            if brace_depth > 0 && cur_fn_uid >= 0 && u_eq_lit(src + ws, wl, "return") {
+                let es: i64 = u_skip_ws_cmt(src, len, i);
+                var se: i64 = es; var bd2: i64 = 0; var pd2: i64 = 0;
+                while se < len {
+                    let c2: i64 = load_u8(src + se);
+                    if c2 == '"' || c2 == '\'' { se = u_skip_str(src, len, se); continue; }
+                    if c2 == '{' { bd2 += 1; } else if c2 == '}' { if bd2 > 0 { bd2 -= 1; } }
+                    else if c2 == '(' || c2 == '[' { pd2 += 1; } else if c2 == ')' || c2 == ']' { if pd2 > 0 { pd2 -= 1; } }
+                    else if c2 == ';' && bd2 == 0 && pd2 == 0 { break; }
+                    se += 1;
+                }
+                if se < len && se > es {
+                    var ee: i64 = se;
+                    while ee > es && u_is_ws(load_u8(src + ee - 1)) { ee -= 1; }
+                    body.append("return ");
+                    let li_r: i64 = u_find_loc(src + es, ee - es);
+                    if li_r >= 0 && u_get(g_ulv_uid, li_r) == cur_fn_uid {
+                        body.append_raw(src + es, ee - es);
+                    } else {
+                        u_emit_wrapped(body, cur_fn_uid, src + es, ee - es);
+                    }
+                    body.append_byte(';');
+                    i = se + 1;
+                    continue;
+                }
+            }
+
+            // 5. Inline `v is Type` (outside `if v is Type {`)
+            if brace_depth > 0 {
+                let li_i: i64 = u_find_loc(src + ws, wl);
+                if li_i >= 0 && u_get(g_ulv_uid, li_i) >= 0 {
+                    let is_p: i64 = u_skip_ws_cmt(src, len, i);
+                    if is_p + 2 < len && u_eq_lit(src + is_p, 2, "is") && !u_is_id_char(load_u8(src + is_p + 2)) {
+                        let (ts, te): (i64, i64) = u_parse_one_type(src, len, is_p + 2);
+                        let k: i64 = u_find_member(u_get(g_ulv_uid, li_i), src + ts, te - ts);
+                        if k >= 0 {
+                            body.append_byte('('); body.append_raw(src + ws, wl);
+                            body.append(".tag == "); body.append_i64(k); body.append_byte(')');
+                            i = te;
+                            continue;
+                        }
+                    }
+                }
+
+                // 6. Narrowed variable substitution inside `if v is T { ... }`
+                var prev_dot: bool = ws > 0 && load_u8(src + ws - 1) == '.';
+                if !prev_dot {
+                    let nw: i64 = u_find_nw(src + ws, wl);
+                    if nw >= 0 {
+                        body.append_raw(u_get(g_unw_ap, nw), u_get(g_unw_al, nw));
+                        continue;
+                    }
+                }
+            }
+
+            body.append_raw(src + ws, wl);
+            continue;
+        }
+        body.append_byte(c);
+        i += 1;
+    }
+
+    if g_u_n == 0 { return body; }
+
+    // Inject `export struct __Union_... { tag: i64, v0: T0, v1: T1, ... }` right before first fn!
+    let bp: i64 = body.buf;
+    let bl: i64 = body.len;
+    var insert_pos: i64 = 0;
+    var k: i64 = 0;
+    var dep: i64 = 0;
+    while k < bl {
+        k = u_skip_ws_cmt(bp, bl, k);
+        if k >= bl { break; }
+        let ch: i64 = load_u8(bp + k);
+        if ch == '"' || ch == '\'' { k = u_skip_str(bp, bl, k); continue; }
+        if ch == '{' { dep += 1; k += 1; continue; }
+        if ch == '}' { if dep > 0 { dep -= 1; } k += 1; continue; }
+        if dep == 0 && u_is_id_start(ch) {
+            let ws2: i64 = k;
+            while k < bl && u_is_id_char(load_u8(bp + k)) { k += 1; }
+            let wl2: i64 = k - ws2;
+            if u_eq_lit(bp + ws2, wl2, "import") || u_eq_lit(bp + ws2, wl2, "const") {
+                while k < bl && load_u8(bp + k) != ';' { k += 1; }
+                if k < bl { k += 1; }
+                insert_pos = k;
+                continue;
+            }
+            if u_eq_lit(bp + ws2, wl2, "struct") || u_eq_lit(bp + ws2, wl2, "class") {
+                while k < bl && load_u8(bp + k) != '{' { k += 1; }
+                if k < bl {
+                    var sd: i64 = 1; k += 1;
+                    while k < bl && sd > 0 {
+                        let c3: i64 = load_u8(bp + k);
+                        if c3 == '"' || c3 == '\'' { k = u_skip_str(bp, bl, k); continue; }
+                        if c3 == '{' { sd += 1; } else if c3 == '}' { sd -= 1; }
+                        k += 1;
+                    }
+                    insert_pos = k;
+                }
+                continue;
+            }
+            if u_eq_lit(bp + ws2, wl2, "export") {
+                let nxt: i64 = u_skip_ws_cmt(bp, bl, k);
+                if nxt < bl && (u_eq_lit(bp + nxt, 6, "struct") || u_eq_lit(bp + nxt, 5, "class") || u_eq_lit(bp + nxt, 5, "const")) {
+                    continue;
+                }
+                break;
+            }
+            if u_eq_lit(bp + ws2, wl2, "fn") { break; }
+            continue;
+        }
+        k += 1;
+    }
+
+    var out: StringBuilder = StringBuilder.create_with_cap(bl + 512);
+    out.append_raw(bp, insert_pos);
+    var ui: i64 = 0;
+    while ui < g_u_n {
+        out.append("\nexport struct ");
+        out.append_raw(u_get(g_u_mp, ui), u_get(g_u_ml, ui));
+        out.append(" { tag: i64");
+        let cnt: i64 = u_get(g_u_cnt, ui);
+        var m: i64 = 0;
+        while m < cnt {
+            let mtp: i64 = u_get(g_u_tp, ui * MAX_U_MEM + m);
+            let mtl: i64 = u_get(g_u_tl, ui * MAX_U_MEM + m);
+            out.append(", v"); out.append_i64(m); out.append(": ");
+            if u_eq_lit(mtp, mtl, "nil") { out.append("i64"); }
+            else { out.append_raw(mtp, mtl); }
+            m += 1;
+        }
+        out.append(" }\n");
+        ui += 1;
+    }
+    out.append_raw(bp + insert_pos, bl - insert_pos);
+    body.destroy();
+    return out;
+}

@@ -911,7 +911,7 @@ fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_l
     return out_p;
 }
 
-fn make_tuple_type(t1: i64, t2: i64) -> i64 {
+fn make_tuple_type_n(tids: Vec) -> i64 {
     let tid: i64 = g_type_count;
     g_type_count = g_type_count + 1;
     arr_set(g_type_mod, tid, -1);
@@ -920,34 +920,52 @@ fn make_tuple_type(t1: i64, t2: i64) -> i64 {
     arr_set(g_type_exp, tid, 1);
 
     let fstart: i64 = g_field_count;
-    let s1: i64 = type_size_of(t1);
-    let s2: i64 = type_size_of(t2);
+    var off: i64 = 0;
+    var i: i64 = 0;
+    while i < tids.len {
+        let ti: i64 = tids.get(i);
+        let sz: i64 = type_size_of(ti);
+        arr_set(g_field_nptr, g_field_count, "_0".ptr as i64);
+        arr_set(g_field_nlen, g_field_count, 2);
+        arr_set(g_field_tid, g_field_count, ti);
+        arr_set(g_field_off, g_field_count, off);
+        arr_set(g_field_priv, g_field_count, 0);
+        g_field_count = g_field_count + 1;
+        off = off + sz;
+        i = i + 1;
+    }
 
-    arr_set(g_field_nptr, g_field_count, "_0".ptr as i64);
-    arr_set(g_field_nlen, g_field_count, 2);
-    arr_set(g_field_tid, g_field_count, t1);
-    arr_set(g_field_off, g_field_count, 0);
-    g_field_count = g_field_count + 1;
-
-    arr_set(g_field_nptr, g_field_count, "_1".ptr as i64);
-    arr_set(g_field_nlen, g_field_count, 2);
-    arr_set(g_field_tid, g_field_count, t2);
-    arr_set(g_field_off, g_field_count, s1);
-    g_field_count = g_field_count + 1;
-
-    arr_set(g_type_size, tid, s1 + s2);
+    arr_set(g_type_size, tid, off);
     arr_set(g_type_fstart, tid, fstart);
-    arr_set(g_type_fcount, tid, 2);
+    arr_set(g_type_fcount, tid, tids.len);
     return 100 + tid;
+}
+
+fn make_tuple_type(t1: i64, t2: i64) -> i64 {
+    var tids: Vec = Vec.create(4);
+    tids.push(t1);
+    tids.push(t2);
+    let r: i64 = make_tuple_type_n(tids);
+    tids.destroy();
+    return r;
 }
 
 fn parse_type_ref(mod_id: i64) -> i64 {
     if accept(tk.TK_LPAREN) {
-        let t1: i64 = parse_type_ref(mod_id);
-        expect(tk.TK_COMMA);
-        let t2: i64 = parse_type_ref(mod_id);
+        var tids: Vec = Vec.create(8);
+        while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+            tids.push(parse_type_ref(mod_id));
+            if !accept(tk.TK_COMMA) { break; }
+        }
         expect(tk.TK_RPAREN);
-        return make_tuple_type(t1, t2);
+        if tids.len == 1 {
+            let t0: i64 = tids.get(0);
+            tids.destroy();
+            return t0;
+        }
+        let res: i64 = make_tuple_type_n(tids);
+        tids.destroy();
+        return res;
     }
     if accept(tk.TK_LBRACKET) {
         if accept(tk.TK_STAR) {
@@ -1125,6 +1143,8 @@ fn register_fn_sig(
     var rtid: i64 = 0;
     if accept(tk.TK_ARROW) {
         rtid = parse_type_ref(mod_id);
+    } else if is_extern == 0 && is_naked == 0 {
+        rtid = -2; // Pending automatic return type inference
     }
 
     var body_tok: i64 = -1;
@@ -1636,6 +1656,37 @@ fn infer_expr_tid(mod_id: i64) -> i64 {
         g_pos = saved_pos;
         return res;
     }
+    if accept(tk.TK_LPAREN) {
+        // Tuple literal `(e1, e2, ..., eN)` inference
+        var tids: Vec = Vec.create(8);
+        var has_comma: i64 = 0;
+        while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+            tids.push(infer_expr_tid(mod_id));
+            // Skip to next top-level ',' or ')'
+            var pd2: i64 = 0;
+            var bd2: i64 = 0;
+            while cur_k() != tk.TK_EOF {
+                let tk2: i64 = cur_k();
+                if tk2 == tk.TK_LPAREN || tk2 == tk.TK_LBRACKET { pd2 = pd2 + 1; }
+                else if tk2 == tk.TK_RPAREN || tk2 == tk.TK_RBRACKET {
+                    if pd2 == 0 { break; }
+                    pd2 = pd2 - 1;
+                } else if tk2 == tk.TK_LBRACE { bd2 = bd2 + 1; }
+                else if tk2 == tk.TK_RBRACE { if bd2 > 0 { bd2 = bd2 - 1; } }
+                else if tk2 == tk.TK_COMMA && pd2 == 0 && bd2 == 0 { break; }
+                g_pos = g_pos + 1;
+            }
+            if accept(tk.TK_COMMA) { has_comma = 1; } else { break; }
+        }
+        if has_comma == 1 && tids.len >= 2 {
+            res = make_tuple_type_n(tids);
+        } else if tids.len == 1 {
+            res = tids.get(0);
+        }
+        tids.destroy();
+        g_pos = saved_pos;
+        return res;
+    }
     if cur_k() == tk.TK_AWAIT {
         let el_tid: i64 = find_type(mod_id, "EventLoop".ptr as i64, 9);
         if el_tid >= 0 {
@@ -1867,37 +1918,56 @@ fn prescan_locals(mod_id: i64, start_tok: i64, start_off: i64) -> i64 {
         } else if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
             g_pos = g_pos + 1;
             if accept(tk.TK_LPAREN) {
-                let np1: i64 = cur_ptr();
-                let nl1: i64 = cur_len();
-                expect(tk.TK_IDENT);
-                expect(tk.TK_COMMA);
-                let np2: i64 = cur_ptr();
-                let nl2: i64 = cur_len();
-                expect(tk.TK_IDENT);
+                var nps: Vec = Vec.create(8);
+                var nls: Vec = Vec.create(8);
+                while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+                    nps.push(cur_ptr());
+                    nls.push(cur_len());
+                    expect(tk.TK_IDENT);
+                    if !accept(tk.TK_COMMA) { break; }
+                }
                 expect(tk.TK_RPAREN);
-                var t1: i64 = 0;
-                var t2: i64 = 0;
+                var elem_tids: Vec = Vec.create(8);
                 if accept(tk.TK_COLON) {
                     expect(tk.TK_LPAREN);
-                    t1 = parse_type_ref(mod_id);
-                    expect(tk.TK_COMMA);
-                    t2 = parse_type_ref(mod_id);
+                    while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+                        elem_tids.push(parse_type_ref(mod_id));
+                        if !accept(tk.TK_COMMA) { break; }
+                    }
                     expect(tk.TK_RPAREN);
                 } else {
                     expect(tk.TK_EQ);
                     let tup_tid: i64 = infer_expr_tid(mod_id);
                     if tup_tid >= 100 {
                         let fstart: i64 = arr_get(g_type_fstart, tup_tid - 100);
-                        t1 = arr_get(g_field_tid, fstart);
-                        t2 = arr_get(g_field_tid, fstart + 1);
+                        let fcnt: i64 = arr_get(g_type_fcount, tup_tid - 100);
+                        var k: i64 = 0;
+                        while k < fcnt {
+                            elem_tids.push(arr_get(g_field_tid, fstart + k));
+                            k = k + 1;
+                        }
                     }
                 }
-                let s1: i64 = type_size_of(t1);
-                let s2: i64 = type_size_of(t2);
-                off = off + s1 + s2;
-                // Place first variable at lowest addr [fp - off], second at [fp - (off - s1)]
-                add_local(np1, nl1, t1, off, s1, 0);
-                add_local(np2, nl2, t2, off - s1, s2, 0);
+                while elem_tids.len < nps.len { elem_tids.push(0); }
+                var tot_sz: i64 = 0;
+                var k: i64 = 0;
+                while k < nps.len {
+                    tot_sz = tot_sz + type_size_of(elem_tids.get(k));
+                    k = k + 1;
+                }
+                off = off + tot_sz;
+                var cur_off: i64 = off;
+                k = 0;
+                while k < nps.len {
+                    let tk_i: i64 = elem_tids.get(k);
+                    let sz_i: i64 = type_size_of(tk_i);
+                    add_local(nps.get(k), nls.get(k), tk_i, cur_off, sz_i, 0);
+                    cur_off = cur_off - sz_i;
+                    k = k + 1;
+                }
+                nps.destroy();
+                nls.destroy();
+                elem_tids.destroy();
             } else {
                 let np: i64 = cur_ptr();
                 let nl: i64 = cur_len();
@@ -3932,50 +4002,33 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
         return;
     }
 
-    // Tuple literal (e1, e2)
+    // Tuple literal (e1, e2, ..., eN)
     if accept(tk.TK_LPAREN) {
         let tid: i64 = expected_tid - 100;
         let fstart: i64 = arr_get(g_type_fstart, tid);
-        let t0: i64 = arr_get(g_field_tid, fstart);
-        let t1: i64 = arr_get(g_field_tid, fstart + 1);
-        let off1: i64 = arr_get(g_field_off, fstart + 1);
-
-        let p0: i64 = ll_new_tmp();
-        emit_s("  "); ll_emit_tmp(p0); emit_s(" = getelementptr i8, ptr ");
-        if dst_kind == 1 { emit_s("%__sret"); }
-        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
-        else { ll_emit_tmp(dst_id); }
-        emit_line(", i64 0");
-
-        if t0 >= 100 {
-            ll_gen_agg_into(3, p0, t0);
-        } else {
-            let v0: i64 = ll_gen_expr();
-            if t0 == 1 {
-                emit_s("  store { i64, i64 } "); ll_emit_tmp(v0); emit_s(", ptr "); ll_emit_tmp(p0); emit_line(", align 8");
+        let fcnt: i64 = arr_get(g_type_fcount, tid);
+        var ti_idx: i64 = 0;
+        while ti_idx < fcnt {
+            if ti_idx > 0 { expect(tk.TK_COMMA); }
+            let et: i64 = arr_get(g_field_tid, fstart + ti_idx);
+            let eoff: i64 = arr_get(g_field_off, fstart + ti_idx);
+            let ep: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(ep); emit_s(" = getelementptr i8, ptr ");
+            if dst_kind == 1 { emit_s("%__sret"); }
+            else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
+            else { ll_emit_tmp(dst_id); }
+            emit_s(", i64 "); emit_i64(eoff); emit_nl();
+            if et >= 100 {
+                ll_gen_agg_into(3, ep, et);
             } else {
-                emit_s("  store i64 "); ll_emit_tmp(v0); emit_s(", ptr "); ll_emit_tmp(p0); emit_line(", align 8");
+                let ev: i64 = ll_gen_expr();
+                if et == 1 {
+                    emit_s("  store { i64, i64 } "); ll_emit_tmp(ev); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 8");
+                } else {
+                    emit_s("  store i64 "); ll_emit_tmp(ev); emit_s(", ptr "); ll_emit_tmp(ep); emit_line(", align 8");
+                }
             }
-        }
-
-        expect(tk.TK_COMMA);
-
-        let p1: i64 = ll_new_tmp();
-        emit_s("  "); ll_emit_tmp(p1); emit_s(" = getelementptr i8, ptr ");
-        if dst_kind == 1 { emit_s("%__sret"); }
-        else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); }
-        else { ll_emit_tmp(dst_id); }
-        emit_s(", i64 "); emit_i64(off1); emit_nl();
-
-        if t1 >= 100 {
-            ll_gen_agg_into(3, p1, t1);
-        } else {
-            let v1: i64 = ll_gen_expr();
-            if t1 == 1 {
-                emit_s("  store { i64, i64 } "); ll_emit_tmp(v1); emit_s(", ptr "); ll_emit_tmp(p1); emit_line(", align 8");
-            } else {
-                emit_s("  store i64 "); ll_emit_tmp(v1); emit_s(", ptr "); ll_emit_tmp(p1); emit_line(", align 8");
-            }
+            ti_idx = ti_idx + 1;
         }
         expect(tk.TK_RPAREN);
         return;
@@ -4903,13 +4956,14 @@ fn ll_gen_stmt() -> void {
     if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
         g_pos = g_pos + 1;
         if accept(tk.TK_LPAREN) {
-            let np1: i64 = cur_ptr();
-            let nl1: i64 = cur_len();
-            expect(tk.TK_IDENT);
-            expect(tk.TK_COMMA);
-            let np2: i64 = cur_ptr();
-            let nl2: i64 = cur_len();
-            expect(tk.TK_IDENT);
+            var nps: Vec = Vec.create(8);
+            var nls: Vec = Vec.create(8);
+            while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+                nps.push(cur_ptr());
+                nls.push(cur_len());
+                expect(tk.TK_IDENT);
+                if !accept(tk.TK_COMMA) { break; }
+            }
             expect(tk.TK_RPAREN);
             var tup_tid: i64 = 0;
             if accept(tk.TK_COLON) {
@@ -4923,49 +4977,39 @@ fn ll_gen_stmt() -> void {
             let tid: i64 = tup_tid - 100;
             let tsz: i64 = arr_get(g_type_size, tid);
             let fstart: i64 = arr_get(g_type_fstart, tid);
-            let t0: i64 = arr_get(g_field_tid, fstart);
-            let t1: i64 = arr_get(g_field_tid, fstart + 1);
-            let off1: i64 = arr_get(g_field_off, fstart + 1);
+            let fcnt: i64 = arr_get(g_type_fcount, tid);
 
             let tmp_tup: i64 = ll_new_tmp();
             emit_s("  "); ll_emit_tmp(tmp_tup); emit_s(" = alloca ["); emit_i64(tsz); emit_line(" x i8], align 8");
             ll_gen_agg_into(3, tmp_tup, tup_tid);
 
-            let li1: i64 = find_local(np1, nl1);
-            let li2: i64 = find_local(np2, nl2);
-
-            if !raw_eq(np1, nl1, "_".ptr as i64, 1) {
-                if t0 >= 100 {
-                    ll_emit_copy_bytes(2, li1, 0, tmp_tup, type_size_of(t0));
-                    ll_register_drop(li1, t0);
-                } else if t0 == 1 {
-                    let v0: i64 = ll_new_tmp();
-                    emit_s("  "); ll_emit_tmp(v0); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(tmp_tup); emit_line(", align 8");
-                    emit_s("  store { i64, i64 } "); ll_emit_tmp(v0); emit_s(", ptr %v_"); emit_i64(li1); emit_line(", align 8");
-                } else {
-                    let v0: i64 = ll_new_tmp();
-                    emit_s("  "); ll_emit_tmp(v0); emit_s(" = load i64, ptr "); ll_emit_tmp(tmp_tup); emit_line(", align 8");
-                    emit_s("  store i64 "); ll_emit_tmp(v0); emit_s(", ptr %v_"); emit_i64(li1); emit_line(", align 8");
+            var ti_k: i64 = 0;
+            while ti_k < nps.len && ti_k < fcnt {
+                let np_k: i64 = nps.get(ti_k);
+                let nl_k: i64 = nls.get(ti_k);
+                if !raw_eq(np_k, nl_k, "_".ptr as i64, 1) {
+                    let li_k: i64 = find_local(np_k, nl_k);
+                    let tk_k: i64 = arr_get(g_field_tid, fstart + ti_k);
+                    let off_k: i64 = arr_get(g_field_off, fstart + ti_k);
+                    let pk: i64 = ll_new_tmp();
+                    emit_s("  "); ll_emit_tmp(pk); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(tmp_tup); emit_s(", i64 "); emit_i64(off_k); emit_nl();
+                    if tk_k >= 100 {
+                        ll_emit_copy_bytes(2, li_k, 0, pk, type_size_of(tk_k));
+                        ll_register_drop(li_k, tk_k);
+                    } else if tk_k == 1 {
+                        let vk: i64 = ll_new_tmp();
+                        emit_s("  "); ll_emit_tmp(vk); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(pk); emit_line(", align 8");
+                        emit_s("  store { i64, i64 } "); ll_emit_tmp(vk); emit_s(", ptr %v_"); emit_i64(li_k); emit_line(", align 8");
+                    } else {
+                        let vk: i64 = ll_new_tmp();
+                        emit_s("  "); ll_emit_tmp(vk); emit_s(" = load i64, ptr "); ll_emit_tmp(pk); emit_line(", align 8");
+                        emit_s("  store i64 "); ll_emit_tmp(vk); emit_s(", ptr %v_"); emit_i64(li_k); emit_line(", align 8");
+                    }
                 }
+                ti_k = ti_k + 1;
             }
-
-            if !raw_eq(np2, nl2, "_".ptr as i64, 1) {
-                let p1: i64 = ll_new_tmp();
-                emit_s("  "); ll_emit_tmp(p1); emit_s(" = getelementptr i8, ptr "); ll_emit_tmp(tmp_tup); emit_s(", i64 "); emit_i64(off1); emit_nl();
-                if t1 >= 100 {
-                    ll_emit_copy_bytes(2, li2, 0, p1, type_size_of(t1));
-                    ll_register_drop(li2, t1);
-                } else if t1 == 1 {
-                    let v1: i64 = ll_new_tmp();
-                    emit_s("  "); ll_emit_tmp(v1); emit_s(" = load { i64, i64 }, ptr "); ll_emit_tmp(p1); emit_line(", align 8");
-                    emit_s("  store { i64, i64 } "); ll_emit_tmp(v1); emit_s(", ptr %v_"); emit_i64(li2); emit_line(", align 8");
-                } else {
-                    let v1: i64 = ll_new_tmp();
-                    emit_s("  "); ll_emit_tmp(v1); emit_s(" = load i64, ptr "); ll_emit_tmp(p1); emit_line(", align 8");
-                    emit_s("  store i64 "); ll_emit_tmp(v1); emit_s(", ptr %v_"); emit_i64(li2); emit_line(", align 8");
-                }
-            }
-
+            nps.destroy();
+            nls.destroy();
             expect(tk.TK_SEMI);
             return;
         }
@@ -5370,6 +5414,78 @@ fn ll_gen_stmt() -> void {
 
     ll_gen_expr();
     expect(tk.TK_SEMI);
+}
+
+fn infer_all_fn_returns() -> void {
+    var pass: i64 = 0;
+    while pass < 3 {
+        var fi: i64 = 0;
+        while fi < g_fn_count {
+            if arr_get(g_fn_ret_tid, fi) == -2 && arr_get(g_fn_body_tok, fi) >= 0 {
+                let mid: i64 = arr_get(g_fn_mod, fi);
+                g_cur_mod = mid;
+                g_tok_data = arr_get(g_mod_tok_data, mid);
+                g_tok_count = arr_get(g_mod_tok_count, mid);
+                g_pos = arr_get(g_fn_body_tok, fi);
+                g_cur_owner_tid = arr_get(g_fn_owner, fi);
+
+                // Populate locals for inference
+                g_loc_count = 0;
+                if arr_get(g_fn_has_self, fi) == 1 {
+                    add_local("self".ptr as i64, 4, 100 + arr_get(g_fn_owner, fi), 0, 8, 1);
+                }
+                let pstart: i64 = arr_get(g_fn_pstart, fi);
+                let pcount: i64 = arr_get(g_fn_pcount, fi);
+                var pi: i64 = 0;
+                while pi < pcount {
+                    let ptid: i64 = arr_get(g_param_tid, pstart + pi);
+                    add_local(arr_get(g_param_nptr, pstart + pi), arr_get(g_param_nlen, pstart + pi), ptid, 0, type_size_of(ptid), 0);
+                    pi = pi + 1;
+                }
+                prescan_locals(mid, g_pos, 0);
+
+                // Scan function body for `return <expr>;`
+                var found_tid: i64 = -2;
+                var depth: i64 = 0;
+                if cur_k() == tk.TK_LBRACE {
+                    depth = 1;
+                    g_pos = g_pos + 1;
+                }
+                while g_pos < g_tok_count && depth > 0 {
+                    let k: i64 = cur_k();
+                    if k == tk.TK_LBRACE { depth = depth + 1; g_pos = g_pos + 1; }
+                    else if k == tk.TK_RBRACE { depth = depth - 1; g_pos = g_pos + 1; }
+                    else if k == tk.TK_RETURN {
+                        g_pos = g_pos + 1;
+                        if cur_k() == tk.TK_SEMI {
+                            if found_tid == -2 { found_tid = 0; }
+                        } else {
+                            let rt: i64 = infer_expr_tid(mid);
+                            if rt >= 0 {
+                                found_tid = rt;
+                                break;
+                            }
+                        }
+                    } else {
+                        g_pos = g_pos + 1;
+                    }
+                }
+                if found_tid >= 0 {
+                    arr_set(g_fn_ret_tid, fi, found_tid);
+                }
+            }
+            fi = fi + 1;
+        }
+        pass = pass + 1;
+    }
+    // Any remaining unresolved (void functions without return) -> 0
+    var fi2: i64 = 0;
+    while fi2 < g_fn_count {
+        if arr_get(g_fn_ret_tid, fi2) == -2 {
+            arr_set(g_fn_ret_tid, fi2, 0);
+        }
+        fi2 = fi2 + 1;
+    }
 }
 
 fn gen_all_llvm() -> void {
@@ -7186,6 +7302,7 @@ fn main() -> i64 {
             load_module(rt_path);
         }
     }
+    infer_all_fn_returns();
     if g_backend_llvm == 1 {
         gen_all_llvm();
     } else if g_target_id == 1 {
