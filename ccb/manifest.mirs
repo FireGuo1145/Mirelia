@@ -73,6 +73,13 @@ var g_clib_p: i64 = 0;
 var g_clib_l: i64 = 0;
 var g_clib_n: i64 = 0;
 
+// Embed static assets metadata (mirelia.json "embed" section)
+var g_emb_out_p: i64 = 0;
+var g_emb_out_l: i64 = 0;
+var g_emb_inc_p: i64 = 0;
+var g_emb_inc_l: i64 = 0;
+var g_emb_inc_n: i64 = 0;
+
 export fn reset_manifest(name_p: i64, name_l: i64) -> void {
     pkg_init_tables();
     g_mod_name_p = p_dup(name_p, name_l); g_mod_name_l = name_l;
@@ -231,6 +238,9 @@ export fn pkg_init_tables() -> void {
     g_cflg_l = p_alloc_arr(MAX_PKGS);
     g_clib_p = p_alloc_arr(MAX_PKGS);
     g_clib_l = p_alloc_arr(MAX_PKGS);
+
+    g_emb_inc_p = p_alloc_arr(MAX_PKGS);
+    g_emb_inc_l = p_alloc_arr(MAX_PKGS);
 }
 
 fn is_ws(c: i64) -> bool {
@@ -608,6 +618,41 @@ export fn cflg_len(i: i64) -> i64 { return p_get(g_cflg_l, i); }
 export fn clib_count() -> i64 { return g_clib_n; }
 export fn clib_ptr(i: i64) -> i64 { return p_get(g_clib_p, i); }
 export fn clib_len(i: i64) -> i64 { return p_get(g_clib_l, i); }
+
+export fn emb_out_p() -> i64 { return g_emb_out_p; }
+export fn emb_out_l() -> i64 { return g_emb_out_l; }
+export fn emb_inc_count() -> i64 { return g_emb_inc_n; }
+export fn emb_inc_ptr(i: i64) -> i64 { return p_get(g_emb_inc_p, i); }
+export fn emb_inc_len(i: i64) -> i64 { return p_get(g_emb_inc_l, i); }
+
+export fn collect_embed_config() -> void {
+    pkg_init_tables();
+    g_emb_out_p = p_dup_lit("src/assets.mirs");
+    g_emb_out_l = 15;
+    g_emb_inc_n = 0;
+
+    let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(p_dup_lit("mirelia.json"));
+    if rerr.is_err() || rd.buf == 0 { return; }
+    defer Fs.free_read_result(rd);
+    let b: i64 = rd.buf;
+    let e: i64 = rd.len;
+
+    let epos: i64 = find_obj_key(b, 0, e, "embed");
+    if epos < 0 || load_u8(b + epos) != '{' { return; }
+    let eend: i64 = skip_json_val(b, e, epos);
+
+    let opos: i64 = find_obj_key(b, epos, eend, "out");
+    if opos >= 0 {
+        let os: JsonSpan = read_json_str(b, eend, opos);
+        if os.ptr != 0 && os.len > 0 {
+            g_emb_out_p = p_dup(os.ptr, os.len);
+            g_emb_out_l = os.len;
+        }
+    }
+
+    let ipos: i64 = find_obj_key(b, epos, eend, "include");
+    g_emb_inc_n = read_native_str_arr(b, eend, ipos, g_emb_inc_p, g_emb_inc_l, g_emb_inc_n, 0, 0);
+}
 
 fn native_push_path(arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64, rel_p: i64, rel_l: i64) -> i64 {
     if cnt >= MAX_PKGS { return cnt; }

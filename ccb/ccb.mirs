@@ -8,7 +8,7 @@ import { Args, Env } from "std/env";
 import { Fs, ReadResult } from "std/fs";
 import { Process } from "std/proc";
 import { Vec } from "std/vec";
-import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { StringBuilder, raw_eq, cstr_len, make_slice } from "std/str";
 import { load_u8 } from "std/cpu";
 import { Error } from "std/err";
 import { Time } from "std/time";
@@ -694,6 +694,261 @@ fn str_contains(hp: i64, hl: i64, needle: []u8) -> bool {
     return false;
 }
 
+fn hex_digit_upper(v: i64) -> i64 {
+    let n: i64 = v & 15;
+    if n < 10 { return '0' + n; }
+    return 'A' + (n - 10);
+}
+
+fn append_llvm_escaped_bytes(mut sb: StringBuilder, buf: i64, len: i64) -> void {
+    var i: i64 = 0;
+    while i < len {
+        let c: i64 = load_u8(buf + i);
+        if c >= 32 && c <= 126 && c != '"' && c != '\\' {
+            sb.append_byte(c);
+        } else {
+            sb.append_byte('\\');
+            sb.append_byte(hex_digit_upper(c >> 4));
+            sb.append_byte(hex_digit_upper(c));
+        }
+        i += 1;
+    }
+}
+
+fn append_mirs_escaped_str(mut sb: StringBuilder, p: i64, l: i64) -> void {
+    sb.append_byte('"');
+    var i: i64 = 0;
+    while i < l {
+        let c: i64 = load_u8(p + i);
+        if c == '"' { sb.append("\\\""); }
+        else if c == '\\' { sb.append("\\\\"); }
+        else { sb.append_byte(c); }
+        i += 1;
+    }
+    sb.append_byte('"');
+}
+
+// 构建期静态资源内嵌：生成 build/embed_blobs.ll -> build/embed_blobs.o + <embed.out> (.mirs)
+// 零编译器改动、零新语法糖、零 libc 依赖！
+fn process_embed_assets(out: File, err: File, mut extra_links: Vec) -> i64 {
+    mf.collect_embed_config();
+    if mf.emb_inc_count() == 0 { return 0; }
+
+    var file_ps: Vec = Vec.create(64);
+    var file_ls: Vec = Vec.create(64);
+    defer file_ps.destroy();
+    defer file_ls.destroy();
+
+    // 1. 展开所有文件与目录（目录通过 `find <dir> -type f | LC_ALL=C sort` 保证确定性顺序）
+    var ii: i64 = 0;
+    while ii < mf.emb_inc_count() {
+        let ip: i64 = mf.emb_inc_ptr(ii);
+        let il: i64 = mf.emb_inc_len(ii);
+        let islice: []u8 = make_slice(ip, il);
+        if Fs.is_dir(islice) {
+            var cmd: StringBuilder = StringBuilder.create();
+            cmd.append("find '");
+            cmd.append_raw(ip, il);
+            cmd.append("' -type f | LC_ALL=C sort > build/_embed_list.txt");
+            var sh_argv: Vec = Vec.create(8);
+            sh_argv.push(mf.p_dup_lit("/bin/sh"));
+            sh_argv.push(mf.p_dup_lit("-c"));
+            sh_argv.push(cmd.to_cstr());
+            sh_argv.push(0);
+            let (frc, ferr): (i64, Error) = Process.run_argv(mf.p_dup_lit("/bin/sh"), sh_argv.data);
+            sh_argv.destroy();
+            cmd.destroy();
+            if ferr.is_err() || frc != 0 {
+                ui_error(err, "embed: failed to scan directory.");
+                return 1;
+            }
+            let (lrd, lerr): (ReadResult, Error) = Fs.read_file("build/_embed_list.txt");
+            let (_, _): (i64, Error) = Fs.remove("build/_embed_list.txt");
+            if !lerr.is_err() && lrd.buf != 0 {
+                var pos: i64 = 0;
+                while pos < lrd.len {
+                    let s: i64 = pos;
+                    while pos < lrd.len && load_u8(lrd.buf + pos) != '\n' && load_u8(lrd.buf + pos) != '\r' {
+                        pos += 1;
+                    }
+                    var ln_s: i64 = s;
+                    var ln_l: i64 = pos - s;
+                    if ln_l >= 2 && load_u8(lrd.buf + ln_s) == '.' && load_u8(lrd.buf + ln_s + 1) == '/' {
+                        ln_s += 2; ln_l -= 2;
+                    }
+                    if ln_l > 0 {
+                        var norm: StringBuilder = StringBuilder.create();
+                        var k: i64 = 0;
+                        while k < ln_l {
+                            let ch: i64 = load_u8(lrd.buf + ln_s + k);
+                            if !(ch == '/' && norm.len > 0 && load_u8(norm.buf + norm.len - 1) == '/') {
+                                norm.append_byte(ch);
+                            }
+                            k += 1;
+                        }
+                        file_ps.push(mf.p_dup(norm.buf, norm.len));
+                        file_ls.push(norm.len);
+                        norm.destroy();
+                    }
+                    while pos < lrd.len && (load_u8(lrd.buf + pos) == '\n' || load_u8(lrd.buf + pos) == '\r') {
+                        pos += 1;
+                    }
+                }
+                Fs.free_read_result(lrd);
+            }
+        } else if Fs.exists_cstr(ip) {
+            file_ps.push(ip);
+            file_ls.push(il);
+        } else {
+            err.write("[ccb] Error: embed path not found: ");
+            err.write_raw(ip, il); err.writeln("");
+            return 1;
+        }
+        ii += 1;
+    }
+
+    // 2. 生成 build/embed_blobs.ll（纯 LLVM IR .rodata 常量 + 地址获取函数）
+    var ll_sb: StringBuilder = StringBuilder.create_with_cap(4096);
+    defer ll_sb.destroy();
+    ll_sb.append("; Auto-generated by ccb embed (zero-libc .rodata blobs)\n\n");
+
+    var sizes: Vec = Vec.create(file_ps.len + 1);
+    defer sizes.destroy();
+
+    var fi: i64 = 0;
+    while fi < file_ps.len {
+        let fp: i64 = file_ps.get(fi);
+        let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(fp);
+        if rerr.is_err() {
+            err.write("[ccb] Error: failed to read embed file: ");
+            err.write_raw(fp, file_ls.get(fi)); err.writeln("");
+            return 1;
+        }
+        sizes.push(rd.len);
+        if rd.len > 0 {
+            ll_sb.append("@__mir_emb_data_"); ll_sb.append_i64(fi);
+            ll_sb.append(" = private unnamed_addr constant ["); ll_sb.append_i64(rd.len);
+            ll_sb.append(" x i8] c\"");
+            append_llvm_escaped_bytes(ll_sb, rd.buf, rd.len);
+            ll_sb.append("\", align 1\n");
+            ll_sb.append("define i64 @mir_emb_ptr_"); ll_sb.append_i64(fi);
+            ll_sb.append("() nounwind {\n  %p = ptrtoint ptr @__mir_emb_data_"); ll_sb.append_i64(fi);
+            ll_sb.append(" to i64\n  ret i64 %p\n}\n\n");
+        } else {
+            ll_sb.append("define i64 @mir_emb_ptr_"); ll_sb.append_i64(fi);
+            ll_sb.append("() nounwind {\n  ret i64 0\n}\n\n");
+        }
+        Fs.free_read_result(rd);
+        fi += 1;
+    }
+
+    let (_, wll_err): (i64, Error) = Fs.write_all_cstr(mf.p_dup_lit("build/embed_blobs.ll"), ll_sb.buf, ll_sb.len);
+    if wll_err.is_err() {
+        ui_error(err, "embed: failed to write build/embed_blobs.ll.");
+        return 1;
+    }
+
+    // 3. 编译 build/embed_blobs.ll -> build/embed_blobs.o
+    var emsg: StringBuilder = StringBuilder.create();
+    emsg.append_i64(file_ps.len);
+    emsg.append(" asset(s) -> ");
+    emsg.append_raw(mf.emb_out_p(), mf.emb_out_l());
+    ui_status_raw(out, "1;35", "Embedding", emsg.buf, emsg.len);
+    emsg.destroy();
+
+    var cc_p: i64 = mf.p_dup_lit("/usr/bin/clang");
+    if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/usr/local/bin/clang"); }
+    if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/opt/homebrew/bin/clang"); }
+    if !Fs.exists_cstr(cc_p) { cc_p = mf.p_dup_lit("/usr/bin/cc"); }
+
+    var ea: Vec = Vec.create(16);
+    ea.push(cc_p);
+    ea.push(mf.p_dup_lit("-c"));
+    ea.push(mf.p_dup_lit("-O2"));
+    ea.push(mf.p_dup_lit("-Wno-override-module"));
+    ea.push(mf.p_dup_lit("-x"));
+    ea.push(mf.p_dup_lit("ir"));
+    ea.push(mf.p_dup_lit("build/embed_blobs.ll"));
+    ea.push(mf.p_dup_lit("-o"));
+    ea.push(mf.p_dup_lit("build/embed_blobs.o"));
+    ea.push(0);
+    let (erc, eerr): (i64, Error) = Process.run_argv(cc_p, ea.data);
+    ea.destroy();
+    if eerr.is_err() || erc != 0 {
+        ui_error(err, "embed: failed to compile build/embed_blobs.ll.");
+        return 1;
+    }
+    extra_links.push(mf.p_dup_lit("build/embed_blobs.o"));
+
+    // 4. 生成 <embed.out> (.mirs) 索引模块
+    var msb: StringBuilder = StringBuilder.create_with_cap(2048);
+    defer msb.destroy();
+    msb.append("// Auto-generated by `ccb` (mirelia.json \"embed\"). DO NOT EDIT.\n");
+    msb.append("import { Str, make_slice } from \"std/str\";\n\n");
+
+    fi = 0;
+    while fi < file_ps.len {
+        msb.append("extern \"C\" fn mir_emb_ptr_"); msb.append_i64(fi); msb.append("() -> i64;\n");
+        fi += 1;
+    }
+
+    msb.append("\nexport class Embed {\n");
+    msb.append("    static fn count() -> i64 { return "); msb.append_i64(file_ps.len); msb.append("; }\n\n");
+
+    msb.append("    static fn path_at(idx: i64) -> []u8 {\n");
+    fi = 0;
+    while fi < file_ps.len {
+        msb.append("        if idx == "); msb.append_i64(fi); msb.append(" { return ");
+        append_mirs_escaped_str(msb, file_ps.get(fi), file_ls.get(fi));
+        msb.append("; }\n");
+        fi += 1;
+    }
+    msb.append("        return \"\";\n    }\n\n");
+
+    msb.append("    static fn data_at(idx: i64) -> []u8 {\n");
+    fi = 0;
+    while fi < file_ps.len {
+        msb.append("        if idx == "); msb.append_i64(fi); msb.append(" { return make_slice(mir_emb_ptr_");
+        msb.append_i64(fi); msb.append("(), "); msb.append_i64(sizes.get(fi)); msb.append("); }\n");
+        fi += 1;
+    }
+    msb.append("        return \"\";\n    }\n\n");
+
+    msb.append("    static fn has(path: []u8) -> bool {\n");
+    fi = 0;
+    while fi < file_ps.len {
+        msb.append("        if Str.eq(path, ");
+        append_mirs_escaped_str(msb, file_ps.get(fi), file_ls.get(fi));
+        msb.append(") { return true; }\n");
+        fi += 1;
+    }
+    msb.append("        return false;\n    }\n\n");
+
+    msb.append("    static fn get(path: []u8) -> ([]u8, bool) {\n");
+    fi = 0;
+    while fi < file_ps.len {
+        msb.append("        if Str.eq(path, ");
+        append_mirs_escaped_str(msb, file_ps.get(fi), file_ls.get(fi));
+        msb.append(") { return (make_slice(mir_emb_ptr_"); msb.append_i64(fi);
+        msb.append("(), "); msb.append_i64(sizes.get(fi)); msb.append("), true); }\n");
+        fi += 1;
+    }
+    msb.append("        return (\"\", false);\n    }\n\n");
+
+    msb.append("    static fn get_or(path: []u8, def: []u8) -> []u8 {\n");
+    msb.append("        let (d, ok): ([]u8, bool) = Embed.get(path);\n");
+    msb.append("        if ok { return d; }\n");
+    msb.append("        return def;\n    }\n");
+    msb.append("}\n");
+
+    let (_, wm_err): (i64, Error) = Fs.write_all_cstr(mf.emb_out_p(), msb.buf, msb.len);
+    if wm_err.is_err() {
+        ui_error(err, "embed: failed to write generated .mirs module.");
+        return 1;
+    }
+    return 0;
+}
+
 fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []u8) -> i64 {
     let out: File = File.stdout();
     let err: File = File.stderr();
@@ -833,6 +1088,11 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     ir_sb.append_raw(bn_p, bn_l);
     if suffix.len > 0 { ir_sb.append(suffix); }
     ir_sb.append(".ll");
+
+    // 3.4 Embed: Package static assets into build/embed_blobs.o + generated .mirs module (zero-libc!)
+    if process_embed_assets(out, err, extra_links) != 0 {
+        return 1;
+    }
 
     // 3.5 Native C: Compile any C sources declared in root or dependency mirelia.json "native" section
     mf.collect_all_native();
