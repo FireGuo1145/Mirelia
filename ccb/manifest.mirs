@@ -59,7 +59,7 @@ var g_lk_up: i64 = 0;
 var g_lk_ul: i64 = 0;
 var g_lk_n: i64 = 0;
 
-// CGO native C build metadata (collected from root + dependency mirelia.json)
+// Native C build metadata (collected from root + dependency mirelia.json "native" section)
 var g_csrc_p: i64 = 0;
 var g_csrc_l: i64 = 0;
 var g_csrc_n: i64 = 0;
@@ -609,7 +609,7 @@ export fn clib_count() -> i64 { return g_clib_n; }
 export fn clib_ptr(i: i64) -> i64 { return p_get(g_clib_p, i); }
 export fn clib_len(i: i64) -> i64 { return p_get(g_clib_l, i); }
 
-fn cgo_push_path(arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64, rel_p: i64, rel_l: i64) -> i64 {
+fn native_push_path(arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64, rel_p: i64, rel_l: i64) -> i64 {
     if cnt >= MAX_PKGS { return cnt; }
     if base_l > 0 && (rel_l == 0 || load_u8(rel_p) != '/') {
         var sb: StringBuilder = StringBuilder.create();
@@ -626,7 +626,7 @@ fn cgo_push_path(arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64, rel
     return cnt + 1;
 }
 
-fn read_cgo_str_arr(b: i64, end: i64, apos: i64, arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64) -> i64 {
+fn read_native_str_arr(b: i64, end: i64, apos: i64, arr_p: i64, arr_l: i64, cnt: i64, base_p: i64, base_l: i64) -> i64 {
     if apos < 0 || load_u8(b + apos) != '[' { return cnt; }
     let aend: i64 = skip_json_val(b, end, apos);
     var cur: i64 = cnt;
@@ -636,44 +636,44 @@ fn read_cgo_str_arr(b: i64, end: i64, apos: i64, arr_p: i64, arr_l: i64, cnt: i6
         if i >= aend || load_u8(b + i) == ']' { break; }
         let s: JsonSpan = read_json_str(b, aend, i);
         if s.ptr == 0 { break; }
-        cur = cgo_push_path(arr_p, arr_l, cur, base_p, base_l, s.ptr, s.len);
+        cur = native_push_path(arr_p, arr_l, cur, base_p, base_l, s.ptr, s.len);
         i = skip_ws(b, aend, s.next);
         if i < aend && load_u8(b + i) == ',' { i += 1; }
     }
     return cur;
 }
 
-fn read_cgo_from_manifest(mf_path: i64, base_p: i64, base_l: i64) -> void {
+fn read_native_from_manifest(mf_path: i64, base_p: i64, base_l: i64) -> void {
     let (rd, rerr): (ReadResult, Error) = Fs.read_all_cstr(mf_path);
     if rerr.is_err() || rd.buf == 0 { return; }
     defer Fs.free_read_result(rd);
     let b: i64 = rd.buf;
     let e: i64 = rd.len;
-    let cpos: i64 = find_obj_key(b, 0, e, "cgo");
+    let cpos: i64 = find_obj_key(b, 0, e, "native");
     if cpos < 0 || load_u8(b + cpos) != '{' { return; }
     let cend: i64 = skip_json_val(b, e, cpos);
 
     let spos: i64 = find_obj_key(b, cpos, cend, "sources");
-    g_csrc_n = read_cgo_str_arr(b, cend, spos, g_csrc_p, g_csrc_l, g_csrc_n, base_p, base_l);
+    g_csrc_n = read_native_str_arr(b, cend, spos, g_csrc_p, g_csrc_l, g_csrc_n, base_p, base_l);
 
     let ipos: i64 = find_obj_key(b, cpos, cend, "include_dirs");
-    g_cinc_n = read_cgo_str_arr(b, cend, ipos, g_cinc_p, g_cinc_l, g_cinc_n, base_p, base_l);
+    g_cinc_n = read_native_str_arr(b, cend, ipos, g_cinc_p, g_cinc_l, g_cinc_n, base_p, base_l);
 
     let fpos: i64 = find_obj_key(b, cpos, cend, "cflags");
-    g_cflg_n = read_cgo_str_arr(b, cend, fpos, g_cflg_p, g_cflg_l, g_cflg_n, 0, 0);
+    g_cflg_n = read_native_str_arr(b, cend, fpos, g_cflg_p, g_cflg_l, g_cflg_n, 0, 0);
 
     let lpos: i64 = find_obj_key(b, cpos, cend, "libs");
-    g_clib_n = read_cgo_str_arr(b, cend, lpos, g_clib_p, g_clib_l, g_clib_n, 0, 0);
+    g_clib_n = read_native_str_arr(b, cend, lpos, g_clib_p, g_clib_l, g_clib_n, 0, 0);
 }
 
-// 收集当前项目及所有依赖包（replace / 全局缓存）中的 CGO 配置
-export fn collect_all_cgo() -> void {
+// 收集当前项目及所有依赖包（replace / 全局缓存）中的 native C 编译配置
+export fn collect_all_native() -> void {
     pkg_init_tables();
     g_csrc_n = 0; g_cinc_n = 0; g_cflg_n = 0; g_clib_n = 0;
 
-    read_cgo_from_manifest(p_dup_lit("mirelia.json"), 0, 0);
+    read_native_from_manifest(p_dup_lit("mirelia.json"), 0, 0);
 
-    // 1. replace 本地依赖包中的 cgo 配置
+    // 1. replace 本地依赖包中的 native 配置
     var ri: i64 = 0;
     while ri < g_rep_n {
         let rp: i64 = p_get(g_rep_pp, ri);
@@ -681,12 +681,12 @@ export fn collect_all_cgo() -> void {
         var mfp: StringBuilder = StringBuilder.create();
         mfp.append_raw(rp, rl);
         mfp.append("/mirelia.json");
-        read_cgo_from_manifest(mfp.to_cstr(), rp, rl);
+        read_native_from_manifest(mfp.to_cstr(), rp, rl);
         mfp.destroy();
         ri += 1;
     }
 
-    // 2. dependencies 缓存依赖包中的 cgo 配置（跳过已被 replace 覆盖的包）
+    // 2. dependencies 缓存依赖包中的 native 配置（跳过已被 replace 覆盖的包）
     var di: i64 = 0;
     while di < g_dep_n {
         let dnp: i64 = p_get(g_dep_np, di);
@@ -706,7 +706,7 @@ export fn collect_all_cgo() -> void {
             var mfp2: StringBuilder = StringBuilder.create();
             mfp2.append_raw(cdir.buf, cdir.len);
             mfp2.append("/mirelia.json");
-            read_cgo_from_manifest(mfp2.to_cstr(), cdir.buf, cdir.len);
+            read_native_from_manifest(mfp2.to_cstr(), cdir.buf, cdir.len);
             mfp2.destroy();
             cdir.destroy();
         }

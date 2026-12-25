@@ -466,7 +466,7 @@ fn main() -> i64 {
     var linker_script_cstr: i64 = 0;
     var emit_obj: i64 = 0;
     var no_entry: i64 = 0;
-    var use_cgo: i64 = 0;
+    var use_link_c: i64 = 0;
     var opt_flag: i64 = make_cstr("-O2");
     var extra_links: Vec = Vec.create(16);
 
@@ -563,8 +563,8 @@ fn main() -> i64 {
             else if args.eq(i + 1, "O3") { opt_flag = make_cstr("-O3"); }
             else { opt_flag = make_cstr("-O2"); }
             i = i + 2;
-        } else if args.eq(i, "--cgo") {
-            use_cgo = 1;
+        } else if args.eq(i, "--link-c") {
+            use_link_c = 1;
             i = i + 1;
         } else if args.eq(i, "--link") && i + 1 < args.count() {
             extra_links.push(args.get_cstr(i + 1));
@@ -698,7 +698,7 @@ fn main() -> i64 {
                 }
             }
 
-            if use_cgo == 1 {
+            if use_link_c == 1 {
                 var cc_p: i64 = resolve_tool(exe_argv0, "clang");
                 if cc_p == 0 { cc_p = make_cstr("/usr/bin/cc"); }
                 var cga: Vec = Vec.create(32);
@@ -719,10 +719,10 @@ fn main() -> i64 {
                 let (lrc_c, lerr_c): (i64, Error) = Process.run_argv(cc_p, cga.data);
                 cga.destroy();
                 if lerr_c.is_err() || lrc_c != 0 {
-                    err.writeln("[mireliac-mirs] Linux CGO linker failed");
+                    err.writeln("[mireliac-mirs] Linux native-C linker failed");
                     return 1;
                 }
-                out.write("[mireliac-mirs] Built CGO executable -> ");
+                out.write("[mireliac-mirs] Built native-C executable -> ");
                 out.write_raw(build_cstr, cstr_len(build_cstr));
                 out.write(" ("); out.write_raw(g_target_name_ptr, g_target_name_len); out.writeln(")");
             } else {

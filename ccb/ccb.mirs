@@ -834,11 +834,11 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
     if suffix.len > 0 { ir_sb.append(suffix); }
     ir_sb.append(".ll");
 
-    // 3.5 CGO: Compile any C sources declared in root or dependency mirelia.json
-    mf.collect_all_cgo();
-    var use_cgo: i64 = 0;
+    // 3.5 Native C: Compile any C sources declared in root or dependency mirelia.json "native" section
+    mf.collect_all_native();
+    var use_native_c: i64 = 0;
     if mf.csrc_count() > 0 || mf.clib_count() > 0 {
-        use_cgo = 1;
+        use_native_c = 1;
     }
     if mf.csrc_count() > 0 {
         let cobj_dir: []u8 = "build/cobj";
@@ -859,12 +859,12 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
             obj_sb.append(".o");
             let obj_cstr: i64 = mf.p_dup(obj_sb.buf, obj_sb.len);
 
-            var cgo_msg: StringBuilder = StringBuilder.create();
-            cgo_msg.append_raw(sp, sl);
-            cgo_msg.append(" -> ");
-            cgo_msg.append_raw(obj_sb.buf, obj_sb.len);
-            ui_status_raw(out, "1;36", "Compiling C", cgo_msg.buf, cgo_msg.len);
-            cgo_msg.destroy();
+            var nat_msg: StringBuilder = StringBuilder.create();
+            nat_msg.append_raw(sp, sl);
+            nat_msg.append(" -> ");
+            nat_msg.append_raw(obj_sb.buf, obj_sb.len);
+            ui_status_raw(out, "1;36", "Compiling C", nat_msg.buf, nat_msg.len);
+            nat_msg.destroy();
             obj_sb.destroy();
 
             var cc_argv: Vec = Vec.create(48);
@@ -893,7 +893,7 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
             let (crc, cerr): (i64, Error) = Process.run_argv(cc_p, cc_argv.data);
             cc_argv.destroy();
             if cerr.is_err() || crc != 0 {
-                ui_error(err, "C compilation failed (cgo).");
+                ui_error(err, "native C compilation failed.");
                 return 1;
             }
             extra_links.push(obj_cstr);
@@ -938,8 +938,8 @@ fn do_build(args: Args, entry_override_p: i64, entry_override_l: i64, suffix: []
         cargv.push(mf.p_dup_lit("-T"));
         cargv.push(mf.p_dup(lscript_p, lscript_l));
     }
-    if use_cgo == 1 {
-        cargv.push(mf.p_dup_lit("--cgo"));
+    if use_native_c == 1 {
+        cargv.push(mf.p_dup_lit("--link-c"));
     }
     var li: i64 = 0;
     while li < extra_links.len {
