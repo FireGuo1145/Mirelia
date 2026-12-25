@@ -4,14 +4,18 @@
 import { fork, execve, wait4, exit } from "./sys";
 import { load_u64, store_u64, store_u8 } from "./cpu";
 import { pal_alloc_pages, pal_free_pages, PAGE_SIZE } from "./pal_mem";
+import { envp as rt_envp } from "./rt";
 
 export fn pal_spawn_wait(path_cstr: i64, argv_ptr: i64) -> i64 {
     let pid: i64 = fork();
     if pid < 0 { return pid; }
     if pid == 0 {
-        let envp: i64 = pal_alloc_pages(PAGE_SIZE);
-        store_u64(envp, 0);
-        execve(path_cstr, argv_ptr, envp);
+        var env: i64 = rt_envp();
+        if env == 0 {
+            env = pal_alloc_pages(PAGE_SIZE);
+            store_u64(env, 0);
+        }
+        execve(path_cstr, argv_ptr, env);
         exit(127);
     }
     let st_buf: i64 = pal_alloc_pages(PAGE_SIZE);

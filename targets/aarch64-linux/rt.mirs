@@ -17,6 +17,10 @@ fn rt_init(argc_val: i64, argv_val: i64) -> void {
 
 export fn argc() -> i64 { return g_argc; }
 export fn argv() -> i64 { return g_argv; }
+export fn envp() -> i64 {
+    if g_argv == 0 { return 0; }
+    return g_argv + (g_argc + 1) * 8;
+}
 export fn rt_abi_version() -> i64 { return g_rt_magic; }
 export fn host_target() -> []u8 { return "aarch64-linux"; }
 export fn is_windows() -> bool { return false; }

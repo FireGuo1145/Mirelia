@@ -520,9 +520,9 @@ fn cmd_add(args: Args) -> i64 {
         let serr: Error = mf.save_manifest_file("mirelia.json");
         if serr.is_err() { err.writeln(serr.msg); return 1; }
         var lmsg: StringBuilder = StringBuilder.create();
-        defer lmsg.destroy();
         lmsg.append_raw(lp, ll); lmsg.append(" -> "); lmsg.append_raw(dp, dl);
         ui_status_raw(out, "1;32", "Linked", lmsg.buf, lmsg.len);
+        lmsg.destroy();
         return 0;
     }
 
