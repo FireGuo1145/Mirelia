@@ -13,7 +13,8 @@ import {
     find_enum_val, find_const, find_glob, find_type, find_own_type, find_fn, find_own_fn, find_method,
     find_field, find_local, type_size_of, g_mod_tok_data, g_mod_tok_count, g_const_val, g_const_is_str, g_const_sptr,
     g_const_slen, g_glob_count, g_glob_init, g_glob_exp, g_glob_sptr, g_glob_slen, g_glob_is_imp, g_type_size,
-    g_type_fstart, g_type_fcount, g_field_tid, g_field_off, g_field_priv, g_fn_count, g_fn_mod, g_fn_sptr,
+    g_type_fstart, g_type_fcount, g_type_nptr, g_type_nlen, g_field_nptr, g_field_nlen, g_field_tid, g_field_off, g_field_priv,
+    g_field_tag_p, g_field_tag_l, g_field_is_bool, g_tinfo_count, g_tinfo_tid, g_fn_count, g_fn_mod, g_fn_sptr,
     g_fn_slen, g_fn_exp, g_fn_naked, g_fn_extern, g_fn_has_self, g_fn_owner, g_fn_priv, g_cur_owner_tid,
     g_fn_ret_tid, g_fn_pstart, g_fn_pcount, g_fn_body_tok, g_param_nptr, g_param_nlen, g_param_tid, g_param_is_mut,
     g_defer_toks, g_defer_count, g_enum_val, g_str_count, g_str_ptr, g_str_len, g_loc_count, g_loc_tid,
@@ -410,6 +411,26 @@ fn ll_gen_struct_init(tid: i64, dst_kind: i64, dst_id: i64) -> void {
     expect(tk.TK_RBRACE);
 }
 
+fn ll_register_tinfo(tid: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_tinfo_count {
+        if arr_get(g_tinfo_tid, i) == tid { return i; }
+        i = i + 1;
+    }
+    let idx: i64 = g_tinfo_count;
+    arr_set(g_tinfo_tid, idx, tid);
+    g_tinfo_count = g_tinfo_count + 1;
+    return idx;
+}
+
+fn ll_intern_str(sp: i64, sl: i64) -> i64 {
+    let sid: i64 = g_str_count;
+    arr_set(g_str_ptr, sid, sp);
+    arr_set(g_str_len, sid, sl);
+    g_str_count = g_str_count + 1;
+    return sid;
+}
+
 fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
     // Zero-initialized aggregate literal `0` (used by sugar_union / sugar_nil for inactive struct slots)
     if cur_k() == tk.TK_INT && cur_ival() == 0 {
@@ -487,6 +508,67 @@ fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
     let p1: i64 = cur_ptr();
     let l1: i64 = cur_len();
     g_pos = g_pos + 1;
+
+    // Compile-time reflection: type_info<T>() -> static .rodata TypeInfo (zero runtime overhead!)
+    if raw_eq(p1, l1, "type_info".ptr as i64, 9) && accept(tk.TK_LT) {
+        let tp: i64 = cur_ptr();
+        let tl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_GT);
+        expect(tk.TK_LPAREN);
+        expect(tk.TK_RPAREN);
+        let rtid: i64 = find_type(g_cur_mod, tp, tl);
+        if rtid < 0 {
+            diag_error("type_info<T>: unknown struct or class type");
+        }
+        let ri: i64 = ll_register_tinfo(rtid);
+        let tnp: i64 = arr_get(g_type_nptr, rtid);
+        let tnl: i64 = arr_get(g_type_nlen, rtid);
+        let tsz: i64 = arr_get(g_type_size, rtid);
+        let fcnt: i64 = arr_get(g_type_fcount, rtid);
+        let name_sid: i64 = ll_intern_str(tnp, tnl);
+
+        // offset 0: name ([]u8) = { ptrtoint @L_str_<name_sid>, tnl }
+        let np_i: i64 = ll_new_tmp();
+        let ns1: i64 = ll_new_tmp();
+        let ns2: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(np_i); emit_s(" = ptrtoint ptr @L_str_"); emit_i64(name_sid); emit_line(" to i64");
+        emit_s("  "); ll_emit_tmp(ns1); emit_s(" = insertvalue { i64, i64 } undef, i64 "); ll_emit_tmp(np_i); emit_line(", 0");
+        emit_s("  "); ll_emit_tmp(ns2); emit_s(" = insertvalue { i64, i64 } "); ll_emit_tmp(ns1); emit_s(", i64 "); emit_i64(tnl); emit_line(", 1");
+        let dp0: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(dp0); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); } else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); } else { ll_emit_tmp(dst_id); }
+        emit_line(", i64 0");
+        emit_s("  store { i64, i64 } "); ll_emit_tmp(ns2); emit_s(", ptr "); ll_emit_tmp(dp0); emit_line(", align 8");
+
+        // offset 16: size (i64)
+        let dp1: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(dp1); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); } else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); } else { ll_emit_tmp(dst_id); }
+        emit_line(", i64 16");
+        emit_s("  store i64 "); emit_i64(tsz); emit_s(", ptr "); ll_emit_tmp(dp1); emit_line(", align 8");
+
+        // offset 24: field_count (i64)
+        let dp2: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(dp2); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); } else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); } else { ll_emit_tmp(dst_id); }
+        emit_line(", i64 24");
+        emit_s("  store i64 "); emit_i64(fcnt); emit_s(", ptr "); ll_emit_tmp(dp2); emit_line(", align 8");
+
+        // offset 32: fields_ptr (i64 -> .rodata @L_tinfo_fields_<ri>)
+        let dp3: i64 = ll_new_tmp();
+        emit_s("  "); ll_emit_tmp(dp3); emit_s(" = getelementptr i8, ptr ");
+        if dst_kind == 1 { emit_s("%__sret"); } else if dst_kind == 2 { emit_s("%v_"); emit_i64(dst_id); } else { ll_emit_tmp(dst_id); }
+        emit_line(", i64 32");
+        if fcnt > 0 {
+            let fp_i: i64 = ll_new_tmp();
+            emit_s("  "); ll_emit_tmp(fp_i); emit_s(" = ptrtoint ptr @L_tinfo_fields_"); emit_i64(ri); emit_line(" to i64");
+            emit_s("  store i64 "); ll_emit_tmp(fp_i); emit_s(", ptr "); ll_emit_tmp(dp3); emit_line(", align 8");
+        } else {
+            emit_s("  store i64 0, ptr "); ll_emit_tmp(dp3); emit_line(", align 8");
+        }
+        return;
+    }
 
     if looks_like_struct_init() {
         let tid: i64 = find_type(g_cur_mod, p1, l1);
@@ -2175,6 +2257,52 @@ export fn gen_all_llvm() -> void {
         emit_line("}");
         emit_nl();
         fi = fi + 1;
+    }
+
+    // 3.5 Compile-time reflection .rodata FieldInfo[] tables (only for types using type_info<T>())
+    var ri: i64 = 0;
+    while ri < g_tinfo_count {
+        let rtid: i64 = arr_get(g_tinfo_tid, ri);
+        let fstart: i64 = arr_get(g_type_fstart, rtid);
+        let fcnt: i64 = arr_get(g_type_fcount, rtid);
+        if fcnt > 0 {
+            emit_s("@L_tinfo_fields_"); emit_i64(ri);
+            emit_s(" = private unnamed_addr constant ["); emit_i64(fcnt * 7);
+            emit_line(" x i64] [");
+            var fk: i64 = 0;
+            while fk < fcnt {
+                let fidx: i64 = fstart + fk;
+                let fnp: i64 = arr_get(g_field_nptr, fidx);
+                let fnl: i64 = arr_get(g_field_nlen, fidx);
+                let ftp: i64 = arr_get(g_field_tag_p, fidx);
+                let ftl: i64 = arr_get(g_field_tag_l, fidx);
+                let ftid: i64 = arr_get(g_field_tid, fidx);
+                let foff: i64 = arr_get(g_field_off, fidx);
+                let fsz: i64 = type_size_of(ftid);
+                var fkind: i64 = 0;
+                if ftid == 1 { fkind = 1; }
+                else if ftid >= 100 { fkind = 3; }
+                else if arr_get(g_field_is_bool, fidx) == 1 { fkind = 2; }
+
+                let n_sid: i64 = ll_intern_str(fnp, fnl);
+                var t_sid: i64 = -1;
+                if ftl > 0 { t_sid = ll_intern_str(ftp, ftl); }
+
+                emit_s("  i64 ptrtoint (ptr @L_str_"); emit_i64(n_sid); emit_s(" to i64), i64 "); emit_i64(fnl); emit_s(", ");
+                if t_sid >= 0 {
+                    emit_s("i64 ptrtoint (ptr @L_str_"); emit_i64(t_sid); emit_s(" to i64), i64 "); emit_i64(ftl); emit_s(", ");
+                } else {
+                    emit_s("i64 0, i64 0, ");
+                }
+                emit_s("i64 "); emit_i64(fkind);
+                emit_s(", i64 "); emit_i64(foff);
+                emit_s(", i64 "); emit_i64(fsz);
+                if fk + 1 < fcnt { emit_line(","); } else { emit_nl(); }
+                fk = fk + 1;
+            }
+            emit_line("], align 8");
+        }
+        ri = ri + 1;
     }
 
     // 4. String constants

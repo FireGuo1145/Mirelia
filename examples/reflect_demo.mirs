@@ -1,0 +1,64 @@
+// examples/reflect_demo.mirs
+// 端到端验证 Mirelia 零运行时开销编译期反射 (`type_info<T>()` + 可选字段字符串 Tag + Reflect 偏移读写)
+
+import { println } from "std/io";
+import { Str } from "std/str";
+import { TypeInfo, FieldInfo, Reflect, KIND_I64, KIND_SLICE, KIND_BOOL } from "std/reflect";
+
+struct User {
+    id: i64       "primaryKey;autoIncrement",
+    email: []u8   "unique",
+    name: []u8,
+    age: i64      "default:18",
+    active: bool  "default:true",
+}
+
+fn fail(msg: []u8) -> i64 {
+    println(`[FAIL] ${msg}`);
+    return 1;
+}
+
+fn main() -> i64 {
+    let info: TypeInfo = type_info<User>();
+    if !Str.eq(info.name, "User") { return fail("info.name != User"); }
+    if info.field_count != 5 { return fail("field_count != 5"); }
+    println(`[1/3] TypeInfo<User>: size=${info.size}, fields=${info.field_count}`);
+
+    var i = 0;
+    while i < info.field_count {
+        let f: FieldInfo = info.field(i);
+        let fnm: []u8 = f.name;
+        let ftg: []u8 = f.tag;
+        println(`      [${i}] ${fnm} kind=${f.kind} offset=${f.offset} size=${f.size} tag="${ftg}"`);
+        i += 1;
+    }
+
+    let f0: FieldInfo = info.field(0);
+    if !f0.has_tag("primaryKey") || !f0.has_tag("autoIncrement") { return fail("f0 tags"); }
+    let f1: FieldInfo = info.field(1);
+    if f1.kind != KIND_SLICE || !f1.has_tag("unique") { return fail("f1 slice+unique"); }
+    let f3: FieldInfo = info.field(3);
+    let (def_age, has_def) = f3.tag_val("default");
+    if !has_def || !Str.eq(def_age, "18") { return fail("f3 default:18"); }
+    let f4: FieldInfo = info.field(4);
+    if f4.kind != KIND_BOOL { return fail("f4 KIND_BOOL"); }
+    println("[2/3] Field tags & kind inspection OK");
+
+    // 零拷贝通过偏移量直接读写结构体内存！
+    var u = User { id: 0, email: "alice@mirelia.dev", name: "Alice", age: 26, active: true };
+    let uptr: i64 = &u;
+    Reflect.write_i64(uptr, f0.offset, 42);
+    Reflect.write_str(uptr, info.field(2).offset, "Alice Updated");
+    Reflect.write_bool(uptr, f4.offset, false);
+
+    if u.id != 42 || !Str.eq(u.name, "Alice Updated") || u.active {
+        return fail("Reflect write_i64/write_str/write_bool");
+    }
+    if Reflect.read_i64(uptr, f3.offset) != 26 || !Str.eq(Reflect.read_str(uptr, f1.offset), "alice@mirelia.dev") {
+        return fail("Reflect read_i64/read_str");
+    }
+    let uname: []u8 = u.name;
+    println(`[3/3] Zero-overhead Reflect read/write OK: id=${u.id}, name=${uname}, age=${u.age}`);
+    println("=== Compile-Time Reflection Demo: 3/3 PASSED! ===");
+    return 0;
+}

@@ -1,0 +1,141 @@
+// std/reflect.mirs
+// Mirelia 编译期零开销类型反射标准库 (Comptime Reflection)
+// 配合编译器内建 `type_info<T>()` 使用：
+//   - 所有 TypeInfo / FieldInfo[] 均在编译期静态生成于 .rodata 只读段，零运行时初始化、零堆分配、零 GC、零 libc
+//   - 按需生成：未调用 `type_info<T>()` 的类型 0 字节开销
+//   - 通过字段编译期偏移量直接读写结构体内存，性能等价手写代码！
+
+import { load_u8, load_u64, store_u64 } from "std/cpu";
+import { Str, make_slice, raw_eq } from "std/str";
+
+export const KIND_I64: i64    = 0;
+export const KIND_SLICE: i64  = 1;  // []u8
+export const KIND_BOOL: i64   = 2;
+export const KIND_STRUCT: i64 = 3;
+
+// 编译期字段元数据（56 字节 = 7 x i64，与 LLVM .rodata 布局严格对齐）
+export struct FieldInfo {
+    name: []u8,
+    tag: []u8,
+    kind: i64,
+    offset: i64,
+    size: i64,
+
+    // 检查分号/逗号分隔的 tag 中是否包含某项（如 "primaryKey;autoIncrement" 中的 "primaryKey" 或 "unique"）
+    fn has_tag(self, key: []u8) -> bool {
+        let tg: []u8 = self.tag;
+        let tp: i64 = tg.ptr as i64;
+        let tl: i64 = tg.len as i64;
+        let kp: i64 = key.ptr as i64;
+        let kl: i64 = key.len as i64;
+        if tl == 0 || kl == 0 { return false; }
+        var i: i64 = 0;
+        while i < tl {
+            let s: i64 = i;
+            while i < tl && load_u8(tp + i) != ';' && load_u8(tp + i) != ',' { i += 1; }
+            var e: i64 = i;
+            var s2: i64 = s;
+            while s2 < e && load_u8(tp + s2) == ' ' { s2 += 1; }
+            while e > s2 && load_u8(tp + e - 1) == ' ' { e -= 1; }
+            if e - s2 == kl && raw_eq(tp + s2, kl, kp, kl) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    // 读取 "key:value" 或 "key=value" 形式的 tag 参数（如 "default:18" 或 "fk:users.id"）
+    fn tag_val(self, key: []u8) -> ([]u8, bool) {
+        let tg: []u8 = self.tag;
+        let tp: i64 = tg.ptr as i64;
+        let tl: i64 = tg.len as i64;
+        let kp: i64 = key.ptr as i64;
+        let kl: i64 = key.len as i64;
+        if tl == 0 || kl == 0 { return ("", false); }
+        var i: i64 = 0;
+        while i < tl {
+            let s: i64 = i;
+            while i < tl && load_u8(tp + i) != ';' && load_u8(tp + i) != ',' { i += 1; }
+            var e: i64 = i;
+            var s2: i64 = s;
+            while s2 < e && load_u8(tp + s2) == ' ' { s2 += 1; }
+            while e > s2 && load_u8(tp + e - 1) == ' ' { e -= 1; }
+            if e - s2 > kl {
+                let sep: i64 = load_u8(tp + s2 + kl);
+                if (sep == ':' || sep == '=') && raw_eq(tp + s2, kl, kp, kl) {
+                    return (make_slice(tp + s2 + kl + 1, e - (s2 + kl + 1)), true);
+                }
+            }
+            i += 1;
+        }
+        return ("", false);
+    }
+}
+
+// 编译期类型元数据（40 字节，由 `type_info<T>()` 在编译期直接构造）
+export struct TypeInfo {
+    name: []u8,
+    size: i64,
+    field_count: i64,
+    fields_ptr: i64,
+
+    fn field(self, idx: i64) -> FieldInfo {
+        if idx < 0 || idx >= self.field_count || self.fields_ptr == 0 {
+            return FieldInfo { name: "", tag: "", kind: 0, offset: 0, size: 0 };
+        }
+        let base: i64 = self.fields_ptr + idx * 56;
+        let np: i64 = load_u64(base + 0);
+        let nl: i64 = load_u64(base + 8);
+        let tp: i64 = load_u64(base + 16);
+        let tl: i64 = load_u64(base + 24);
+        let kd: i64 = load_u64(base + 32);
+        let of: i64 = load_u64(base + 40);
+        let sz: i64 = load_u64(base + 48);
+        var nm: []u8 = "";
+        if np != 0 && nl > 0 { nm = make_slice(np, nl); }
+        var tg: []u8 = "";
+        if tp != 0 && tl > 0 { tg = make_slice(tp, tl); }
+        return FieldInfo { name: nm, tag: tg, kind: kd, offset: of, size: sz };
+    }
+
+    fn field_by_name(self, fname: []u8) -> (FieldInfo, bool) {
+        var i: i64 = 0;
+        while i < self.field_count {
+            let f: FieldInfo = self.field(i);
+            if Str.eq(f.name, fname) { return (f, true); }
+            i += 1;
+        }
+        return (FieldInfo { name: "", tag: "", kind: 0, offset: 0, size: 0 }, false);
+    }
+}
+
+// 零开销字段内存读写原语（直接编译为单条 load/store 指令）
+export class Reflect {
+    static fn read_i64(obj_ptr: i64, offset: i64) -> i64 {
+        return load_u64(obj_ptr + offset);
+    }
+
+    static fn write_i64(obj_ptr: i64, offset: i64, val: i64) -> void {
+        store_u64(obj_ptr + offset, val);
+    }
+
+    static fn read_bool(obj_ptr: i64, offset: i64) -> bool {
+        return load_u64(obj_ptr + offset) != 0;
+    }
+
+    static fn write_bool(obj_ptr: i64, offset: i64, val: bool) -> void {
+        if val { store_u64(obj_ptr + offset, 1); }
+        else { store_u64(obj_ptr + offset, 0); }
+    }
+
+    static fn read_str(obj_ptr: i64, offset: i64) -> []u8 {
+        let p: i64 = load_u64(obj_ptr + offset);
+        let l: i64 = load_u64(obj_ptr + offset + 8);
+        if p == 0 || l <= 0 { return ""; }
+        return make_slice(p, l);
+    }
+
+    static fn write_str(obj_ptr: i64, offset: i64, s: []u8) -> void {
+        store_u64(obj_ptr + offset, s.ptr as i64);
+        store_u64(obj_ptr + offset + 8, s.len as i64);
+    }
+}

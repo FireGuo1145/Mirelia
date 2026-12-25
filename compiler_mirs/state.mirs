@@ -117,6 +117,12 @@ export var g_field_nlen: i64 = 0;
 export var g_field_tid: i64 = 0;
 export var g_field_off: i64 = 0;
 export var g_field_priv: i64 = 0;
+export var g_field_tag_p: i64 = 0;
+export var g_field_tag_l: i64 = 0;
+export var g_field_is_bool: i64 = 0;
+
+export var g_tinfo_count: i64 = 0;
+export var g_tinfo_tid: i64 = 0;
 
 // 函数 / 方法表
 export var g_fn_count: i64 = 0;
@@ -286,6 +292,10 @@ export fn init_tables() -> void {
     g_field_tid = arr_alloc(4096);
     g_field_off = arr_alloc(4096);
     g_field_priv = arr_alloc(4096);
+    g_field_tag_p = arr_alloc(4096);
+    g_field_tag_l = arr_alloc(4096);
+    g_field_is_bool = arr_alloc(4096);
+    g_tinfo_tid = arr_alloc(256);
 
     g_fn_mod = arr_alloc(4096);
     g_fn_nptr = arr_alloc(4096);

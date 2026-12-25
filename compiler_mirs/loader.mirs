@@ -21,6 +21,7 @@ import {
     g_ns_count, g_ns_mod, g_ns_nptr, g_ns_nlen, g_ns_target, g_type_count, g_type_mod, g_type_nptr,
     g_type_nlen, g_type_exp, g_type_size, g_type_fstart, g_type_fcount, g_tyimp_count, g_tyimp_mod, g_tyimp_nptr,
     g_tyimp_nlen, g_tyimp_tid, g_field_count, g_field_nptr, g_field_nlen, g_field_tid, g_field_off, g_field_priv,
+    g_field_tag_p, g_field_tag_l, g_field_is_bool,
     g_fn_count, g_fn_mod, g_fn_nptr, g_fn_nlen, g_fn_sptr, g_fn_slen, g_fn_exp, g_fn_naked,
     g_fn_extern, g_fn_static, g_fn_has_self, g_fn_owner, g_fn_priv, g_cur_owner_tid, g_fn_ret_tid, g_fn_pstart,
     g_fn_pcount, g_fn_body_tok, g_fnimp_count, g_fnimp_mod, g_fnimp_nptr, g_fnimp_nlen, g_fnimp_fid, g_param_count,
@@ -736,7 +737,16 @@ export fn load_module(path_cstr: i64) -> i64 {
                     let fl: i64 = cur_len();
                     expect(tk.TK_IDENT);
                     expect(tk.TK_COLON);
+                    var is_b: i64 = 0;
+                    if cur_k() == tk.TK_IDENT && raw_eq(cur_ptr(), cur_len(), "bool".ptr as i64, 4) { is_b = 1; }
                     let ftid: i64 = parse_type_ref(mod_id);
+                    var tag_p: i64 = 0;
+                    var tag_l: i64 = 0;
+                    if cur_k() == tk.TK_STRING {
+                        tag_p = cur_ptr();
+                        tag_l = cur_len();
+                        g_pos = g_pos + 1;
+                    }
                     if !accept(tk.TK_COMMA) { accept(tk.TK_SEMI); }
                     let fsz: i64 = type_size_of(ftid);
                     arr_set(g_field_nptr, g_field_count, fp);
@@ -744,6 +754,9 @@ export fn load_module(path_cstr: i64) -> i64 {
                     arr_set(g_field_tid, g_field_count, ftid);
                     arr_set(g_field_off, g_field_count, foff);
                     arr_set(g_field_priv, g_field_count, is_priv);
+                    arr_set(g_field_tag_p, g_field_count, tag_p);
+                    arr_set(g_field_tag_l, g_field_count, tag_l);
+                    arr_set(g_field_is_bool, g_field_count, is_b);
                     g_field_count = g_field_count + 1;
                     foff = foff + fsz;
                 }
@@ -926,6 +939,14 @@ export fn infer_expr_tid(mod_id: i64) -> i64 {
         let p1: i64 = cur_ptr();
         let l1: i64 = cur_len();
         g_pos = g_pos + 1;
+
+        // 0. Compile-time reflection intrinsic: type_info<T>() -> TypeInfo
+        if raw_eq(p1, l1, "type_info".ptr as i64, 9) && cur_k() == tk.TK_LT {
+            let ti_tid: i64 = find_type(mod_id, "TypeInfo".ptr as i64, 8);
+            if ti_tid >= 0 { res = 100 + ti_tid; }
+            g_pos = saved_pos;
+            return res;
+        }
 
         // 1. Module alias: ns.foo(...) / ns.Type.method(...) / ns.Type { ... }
         let ns_m: i64 = find_ns(mod_id, p1, l1);
