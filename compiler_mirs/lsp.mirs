@@ -1563,20 +1563,43 @@ fn send_hover(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, line: i64
     let tp: i64 = arr_get(g_tok_p, ti);
     let tl: i64 = arr_get(g_tok_l, ti);
 
-    // Check if preceded by `Prefix.` (e.g. `ns.func` or `Type.method`)
+    // Check if preceded by `Prefix.` (supports Type.method, ns.fn, local_var.method, AND self.member!)
     var prev_p: i64 = 0;
     var prev_l: i64 = 0;
-    if ti >= 2 && arr_get(g_tok_k, ti - 1) == tk.TK_DOT && arr_get(g_tok_k, ti - 2) == tk.TK_IDENT {
-        prev_p = arr_get(g_tok_p, ti - 2);
-        prev_l = arr_get(g_tok_l, ti - 2);
+    if ti >= 2 && arr_get(g_tok_k, ti - 1) == tk.TK_DOT {
+        let pk: i64 = arr_get(g_tok_k, ti - 2);
+        if pk == tk.TK_IDENT {
+            prev_p = arr_get(g_tok_p, ti - 2);
+            prev_l = arr_get(g_tok_l, ti - 2);
+            // If `prev` is a typed local variable (e.g. `pre.append`), map to its Type (`StringBuilder`)!
+            let vi: i64 = find_var_type_idx(prev_p, prev_l);
+            if vi >= 0 {
+                prev_p = arr_get(g_var_tp, vi);
+                prev_l = arr_get(g_var_tl, vi);
+            }
+        } else if pk == tk.TK_SELF {
+            // Find the nearest enclosing struct/class before `line`
+            var best_si: i64 = -1;
+            var sj: i64 = 0;
+            while sj < g_sym_n {
+                let sk: i64 = arr_get(g_sym_kind, sj);
+                if (sk == 5 || sk == 23) && arr_get(g_sym_line, sj) <= line {
+                    best_si = sj;
+                }
+                sj = sj + 1;
+            }
+            if best_si >= 0 {
+                prev_p = arr_get(g_sym_np, best_si);
+                prev_l = arr_get(g_sym_nl, best_si);
+            }
+        }
     }
 
     // 1. Same-file symbol (with owner first if after '.')
     var si: i64 = -1;
     if prev_p != 0 {
         si = find_sym_with_owner(prev_p, prev_l, tp, tl);
-    }
-    if si < 0 {
+    } else {
         si = find_sym_by_name(tp, tl);
     }
     if si >= 0 {
@@ -1712,7 +1735,7 @@ fn send_definition(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, line
     // Case B: Same-file symbol
     var si: i64 = -1;
     if prev_p != 0 { si = find_sym_with_owner(prev_p, prev_l, tp, tl); }
-    if si < 0 { si = find_sym_by_name(tp, tl); }
+    else { si = find_sym_by_name(tp, tl); }
     if si >= 0 {
         let sl: i64 = arr_get(g_sym_line, si);
         let sc: i64 = arr_get(g_sym_col, si);
@@ -1939,9 +1962,31 @@ fn send_signature_help(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, 
     let fn_l: i64 = arr_get(g_tok_l, open_idx - 1);
     var owner_p: i64 = 0;
     var owner_l: i64 = 0;
-    if open_idx >= 3 && arr_get(g_tok_k, open_idx - 2) == tk.TK_DOT && arr_get(g_tok_k, open_idx - 3) == tk.TK_IDENT {
-        owner_p = arr_get(g_tok_p, open_idx - 3);
-        owner_l = arr_get(g_tok_l, open_idx - 3);
+    if open_idx >= 3 && arr_get(g_tok_k, open_idx - 2) == tk.TK_DOT {
+        let pk2: i64 = arr_get(g_tok_k, open_idx - 3);
+        if pk2 == tk.TK_IDENT {
+            owner_p = arr_get(g_tok_p, open_idx - 3);
+            owner_l = arr_get(g_tok_l, open_idx - 3);
+            let vi2: i64 = find_var_type_idx(owner_p, owner_l);
+            if vi2 >= 0 {
+                owner_p = arr_get(g_var_tp, vi2);
+                owner_l = arr_get(g_var_tl, vi2);
+            }
+        } else if pk2 == tk.TK_SELF {
+            var best_si2: i64 = -1;
+            var sj2: i64 = 0;
+            while sj2 < g_sym_n {
+                let sk2: i64 = arr_get(g_sym_kind, sj2);
+                if (sk2 == 5 || sk2 == 23) && arr_get(g_sym_line, sj2) <= line {
+                    best_si2 = sj2;
+                }
+                sj2 = sj2 + 1;
+            }
+            if best_si2 >= 0 {
+                owner_p = arr_get(g_sym_np, best_si2);
+                owner_l = arr_get(g_sym_nl, best_si2);
+            }
+        }
     }
 
     var sig_p: i64 = 0;
@@ -1953,7 +1998,7 @@ fn send_signature_help(out: File, id_p: i64, id_l: i64, uri_p: i64, uri_l: i64, 
 
     var si: i64 = -1;
     if owner_p != 0 { si = find_sym_with_owner(owner_p, owner_l, fn_p, fn_l); }
-    if si < 0 { si = find_sym_by_name(fn_p, fn_l); }
+    else { si = find_sym_by_name(fn_p, fn_l); }
     if si >= 0 {
         sig_p = arr_get(g_sym_sig_p, si);
         sig_l = arr_get(g_sym_sig_l, si);
