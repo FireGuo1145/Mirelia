@@ -432,8 +432,8 @@ fn ll_intern_str(sp: i64, sl: i64) -> i64 {
 }
 
 fn ll_gen_agg_into(dst_kind: i64, dst_id: i64, expected_tid: i64) -> void {
-    // Zero-initialized aggregate literal `0` (used by sugar_union / sugar_nil for inactive struct slots)
-    if cur_k() == tk.TK_INT && cur_ival() == 0 {
+    // Zero-initialized aggregate literal `0` or `nil` (for Error niche & union/optional inactive slots)
+    if (cur_k() == tk.TK_INT && cur_ival() == 0) || (cur_k() == tk.TK_IDENT && raw_eq(cur_ptr(), cur_len(), "nil".ptr as i64, 3)) {
         g_pos = g_pos + 1;
         let zsz: i64 = type_size_of(expected_tid);
         var zoff: i64 = 0;
@@ -830,6 +830,24 @@ fn ll_gen_cmp() -> i64 {
             if li_l >= 0 {
                 let ltid_l: i64 = arr_get(g_loc_tid, li_l);
                 if ltid_l >= 100 {
+                    // Native `err == nil` / `err != nil` (Error niche: code == 0; or cross-module T?: has_val == 0)
+                    let rk_chk: i64 = arr_get(g_tok_data, (g_pos + 2) * 5);
+                    let rp_chk: i64 = arr_get(g_tok_data, (g_pos + 2) * 5 + 1);
+                    let rl_chk: i64 = arr_get(g_tok_data, (g_pos + 2) * 5 + 2);
+                    if rk_chk == tk.TK_IDENT && raw_eq(rp_chk, rl_chk, "nil".ptr as i64, 3) {
+                        g_pos = g_pos + 3;
+                        let bp_n: i64 = ll_load_loc_ptr(li_l);
+                        let fv_n: i64 = ll_new_tmp();
+                        let c_n: i64 = ll_new_tmp();
+                        let r_n: i64 = ll_new_tmp();
+                        emit_s("  "); ll_emit_tmp(fv_n); emit_s(" = load i64, ptr "); ll_emit_tmp(bp_n); emit_line(", align 8");
+                        emit_s("  "); ll_emit_tmp(c_n);
+                        if nk == tk.TK_EQEQ { emit_s(" = icmp eq i64 "); } else { emit_s(" = icmp ne i64 "); }
+                        ll_emit_tmp(fv_n); emit_line(", 0");
+                        emit_s("  "); ll_emit_tmp(r_n); emit_s(" = zext i1 "); ll_emit_tmp(c_n); emit_line(" to i64");
+                        g_ll_last_slice = 0;
+                        return r_n;
+                    }
                     var op_eq: i64 = -1;
                     var invert: i64 = 0;
                     if nk == tk.TK_NEQ {

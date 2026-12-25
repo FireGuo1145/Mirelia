@@ -796,9 +796,9 @@ fn lower_expr_slice(ep: i64, el: i64, mut pre: StringBuilder, mut expr_out: Stri
                 }
             }
 
-            // Check `ident == nil` or `ident != nil`
+            // Check `ident == nil` or `ident != nil` (only for known T? optionals; Error == nil is handled natively in LLVM backend!)
             let op_pos: i64 = n_skip_ws_cmt(p, l, i);
-            if op_pos + 1 < l && ((load_u8(p + op_pos) == '=' && load_u8(p + op_pos + 1) == '=') ||
+            if find_local_opt(p + ws, wl) >= 0 && op_pos + 1 < l && ((load_u8(p + op_pos) == '=' && load_u8(p + op_pos + 1) == '=') ||
                                   (load_u8(p + op_pos) == '!' && load_u8(p + op_pos + 1) == '=')) {
                 let rhs_s: i64 = n_skip_ws_cmt(p, l, op_pos + 2);
                 var rhs_e: i64 = rhs_s;
@@ -1261,7 +1261,11 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
                                 body.append(": ");
                                 body.append_raw(n_get(g_opt_mp, oidx), n_get(g_opt_ml, oidx));
                                 body.append(" = ");
-                                body.append(ex.as_slice());
+                                if is_nil_lit {
+                                    body.append("nil");
+                                } else {
+                                    body.append(ex.as_slice());
+                                }
                                 body.append_byte(';');
                             } else {
                                 if has_type == 1 {
@@ -1269,7 +1273,11 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
                                     body.append_raw(src + raw_ts, raw_te - raw_ts);
                                 }
                                 body.append(" = ");
-                                body.append(ex.as_slice());
+                                if is_nil_lit {
+                                    body.append("nil");
+                                } else {
+                                    body.append(ex.as_slice());
+                                }
                                 body.append_byte(';');
                             }
                             pre.destroy(); ex.destroy();
@@ -1316,7 +1324,11 @@ export fn lower_nil_and_optionals(src: i64, len: i64) -> StringBuilder {
                             emit_opt_some(body, cur_fn_ret_tp, cur_fn_ret_tl, ex.buf, ex.len);
                         }
                     } else {
-                        body.append(ex.as_slice());
+                        if is_nil_lit {
+                            body.append("nil");
+                        } else {
+                            body.append(ex.as_slice());
+                        }
                     }
                     body.append_byte(';');
                     pre.destroy(); ex.destroy();
