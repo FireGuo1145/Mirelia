@@ -1,0 +1,820 @@
+// compiler_mirs/state.mirs
+// 编译器共享状态：Arena、全局符号表/元数据表、代码发射缓冲区、Token 流与诊断工具
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Vec } from "std/vec";
+import { StringBuilder, raw_eq } from "std/str";
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, memcpy, PAGE_SIZE } from "std/mem";
+import * as tk from "./token.mirs";
+
+// =============================================================================
+// 1. 全局表与辅助函数（基于 mmap 按需分页，零隐式堆分配）
+// =============================================================================
+
+export var g_arena_ptr: i64 = 0;
+export var g_arena_off: i64 = 0;
+export var g_arena_cap: i64 = 0;
+
+export fn arena_alloc(bytes: i64) -> i64 {
+    let aligned: i64 = ((bytes + 7) / 8) * 8;
+    if g_arena_ptr == 0 {
+        g_arena_cap = 33554432; // 32MB virtual space (demand-paged)
+        g_arena_ptr = alloc_pages(g_arena_cap);
+        g_arena_off = 0;
+    }
+    let p: i64 = g_arena_ptr + g_arena_off;
+    g_arena_off = g_arena_off + aligned;
+    return p;
+}
+
+export fn arr_alloc(count: i64) -> i64 {
+    return arena_alloc(count * 8);
+}
+
+export fn arr_get(base: i64, idx: i64) -> i64 {
+    return load_u64(base + idx * 8);
+}
+
+export fn arr_set(base: i64, idx: i64, val: i64) -> void {
+    store_u64(base + idx * 8, val);
+}
+
+export fn alloc_str_copy(ptr: i64, len: i64) -> i64 {
+    let p: i64 = arena_alloc(len + 1);
+    if len > 0 {
+        memcpy(p, ptr, len);
+    }
+    store_u8(p + len, 0);
+    return p;
+}
+
+// =============================================================================
+// 2. 编译器全局符号表与元数据表
+// =============================================================================
+
+// 模块表 (max 128 modules)
+export var g_mod_count: i64 = 0;
+export var g_mod_path_ptr: i64 = 0;
+export var g_mod_path_len: i64 = 0;
+export var g_mod_tok_data: i64 = 0;
+export var g_mod_tok_count: i64 = 0;
+export var g_mod_visiting: i64 = 0;
+export var g_mod_loaded: i64 = 0;
+
+// 模块内符号条目表（扁平存储，按 mod_id 过滤查找，简单零碰撞）
+// 常量条目: [mod_id, name_ptr, name_len, val, exported]
+export var g_const_count: i64 = 0;
+export var g_const_mod: i64 = 0;
+export var g_const_nptr: i64 = 0;
+export var g_const_nlen: i64 = 0;
+export var g_const_val: i64 = 0;
+export var g_const_exp: i64 = 0;
+export var g_const_is_str: i64 = 0;
+export var g_const_sptr: i64 = 0;
+export var g_const_slen: i64 = 0;
+
+// 全局变量条目: [mod_id, name_ptr, name_len, init_val, exported, sym_ptr, sym_len, is_import]
+export var g_glob_count: i64 = 0;
+export var g_glob_mod: i64 = 0;
+export var g_glob_nptr: i64 = 0;
+export var g_glob_nlen: i64 = 0;
+export var g_glob_init: i64 = 0;
+export var g_glob_exp: i64 = 0;
+export var g_glob_sptr: i64 = 0;
+export var g_glob_slen: i64 = 0;
+export var g_glob_is_imp: i64 = 0;
+
+// 命名空间条目: [mod_id, ns_ptr, ns_len, target_mod_id]
+export var g_ns_count: i64 = 0;
+export var g_ns_mod: i64 = 0;
+export var g_ns_nptr: i64 = 0;
+export var g_ns_nlen: i64 = 0;
+export var g_ns_target: i64 = 0;
+
+// 类型表 (struct / class): type_id = 0..511, TypeRef encoding: 0=scalar, 1=slice, 100+type_id=aggregate
+export var g_type_count: i64 = 0;
+export var g_type_mod: i64 = 0;
+export var g_type_nptr: i64 = 0;
+export var g_type_nlen: i64 = 0;
+export var g_type_exp: i64 = 0;
+export var g_type_size: i64 = 0;
+export var g_type_fstart: i64 = 0;
+export var g_type_fcount: i64 = 0;
+
+// 类型导入映射: [mod_id, alias_ptr, alias_len, type_id]
+export var g_tyimp_count: i64 = 0;
+export var g_tyimp_mod: i64 = 0;
+export var g_tyimp_nptr: i64 = 0;
+export var g_tyimp_nlen: i64 = 0;
+export var g_tyimp_tid: i64 = 0;
+
+// 字段扁平表
+export var g_field_count: i64 = 0;
+export var g_field_nptr: i64 = 0;
+export var g_field_nlen: i64 = 0;
+export var g_field_tid: i64 = 0;
+export var g_field_off: i64 = 0;
+export var g_field_priv: i64 = 0;
+
+// 函数 / 方法表
+export var g_fn_count: i64 = 0;
+export var g_fn_mod: i64 = 0;
+export var g_fn_nptr: i64 = 0;
+export var g_fn_nlen: i64 = 0;
+export var g_fn_sptr: i64 = 0;
+export var g_fn_slen: i64 = 0;
+export var g_fn_exp: i64 = 0;
+export var g_fn_naked: i64 = 0;
+export var g_fn_extern: i64 = 0;
+export var g_fn_static: i64 = 0;
+export var g_fn_has_self: i64 = 0;
+export var g_fn_owner: i64 = 0;      // -1 for free fn, >=0 for type_id
+export var g_fn_priv: i64 = 0;       // 0=public, 1=private
+export var g_cur_owner_tid: i64 = -1;
+export var g_fn_ret_tid: i64 = 0;
+export var g_fn_pstart: i64 = 0;
+export var g_fn_pcount: i64 = 0;
+export var g_fn_body_tok: i64 = 0;
+
+// 函数导入映射: [mod_id, alias_ptr, alias_len, fn_id]
+export var g_fnimp_count: i64 = 0;
+export var g_fnimp_mod: i64 = 0;
+export var g_fnimp_nptr: i64 = 0;
+export var g_fnimp_nlen: i64 = 0;
+export var g_fnimp_fid: i64 = 0;
+
+// 参数扁平表
+export var g_param_count: i64 = 0;
+export var g_param_nptr: i64 = 0;
+export var g_param_nlen: i64 = 0;
+export var g_param_tid: i64 = 0;
+export var g_param_is_mut: i64 = 0;
+
+// defer 语句栈 (每个函数最多 32 条)
+export var g_defer_toks: i64 = 0;
+export var g_defer_count: i64 = 0;
+
+// 枚举成员表: [mod_id, enum_ptr, enum_len, variant_ptr, variant_len, val, exported]
+export var g_enum_count: i64 = 0;
+export var g_enum_mod: i64 = 0;
+export var g_enum_eptr: i64 = 0;
+export var g_enum_elen: i64 = 0;
+export var g_enum_vptr: i64 = 0;
+export var g_enum_vlen: i64 = 0;
+export var g_enum_val: i64 = 0;
+export var g_enum_exp: i64 = 0;
+
+// 字符串字面量池
+export var g_str_count: i64 = 0;
+export var g_str_ptr: i64 = 0;
+export var g_str_len: i64 = 0;
+
+// 当前函数的局部变量表
+export var g_loc_count: i64 = 0;
+export var g_loc_nptr: i64 = 0;
+export var g_loc_nlen: i64 = 0;
+export var g_loc_tid: i64 = 0;
+export var g_loc_off: i64 = 0;
+export var g_loc_size: i64 = 0;
+export var g_loc_is_self: i64 = 0;
+
+// 循环标签栈 (break / continue)
+export var g_loop_depth: i64 = 0;
+export var g_loop_cont: i64 = 0;
+export var g_loop_brk: i64 = 0;
+
+// 当前解析状态
+export var g_cur_mod: i64 = 0;
+export var g_tok_data: i64 = 0;
+export var g_tok_count: i64 = 0;
+export var g_pos: i64 = 0;
+export var g_lbl_seq: i64 = 0;
+export var g_cur_ret_lbl: i64 = 0;
+export var g_cur_sret_off: i64 = -1;
+export var g_cur_ret_tid: i64 = 0;
+
+// 汇编输出缓冲 (使用直接页缓冲指针，避免传参)
+export var g_asm_buf: i64 = 0;
+export var g_asm_len: i64 = 0;
+export var g_asm_cap: i64 = 0;
+
+// 路径与后端配置
+export var g_std_dir_ptr: i64 = 0;
+export var g_std_dir_len: i64 = 0;
+export var g_targets_dir_ptr: i64 = 0;
+export var g_targets_dir_len: i64 = 0;
+export var g_target_name_ptr: i64 = 0;
+export var g_target_name_len: i64 = 0;
+export var g_backend_llvm: i64 = 0;
+// 0=aarch64-macos, 1=x86_64-linux, 2=aarch64-linux, 3=x86_64-windows, 4=aarch64-windows, 5=custom/unknown (target.json)
+export var g_target_id: i64 = 0;
+export var g_tgt_triple_ptr: i64 = 0;
+export var g_tgt_triple_len: i64 = 0;
+export var g_tgt_linker_ptr: i64 = 0;
+export var g_tgt_linker_len: i64 = 0;
+export var g_tgt_entry_ptr: i64 = 0;
+export var g_tgt_entry_len: i64 = 0;
+export var g_tgt_mattr_ptr: i64 = 0;
+export var g_tgt_mattr_len: i64 = 0;
+export var g_tgt_is_x86: i64 = 0;
+export var g_tgt_ptr_width: i64 = 64;
+export var g_tgt_freestanding: i64 = 0;
+export var g_custom_tdir_ptr: i64 = 0;
+export var g_custom_tdir_len: i64 = 0;
+
+// LLVM IR 后端状态
+export var g_ll_tmp: i64 = 0;
+export var g_ll_sc_depth: i64 = 0;
+export var g_ll_term: i64 = 0;
+export var g_ll_last_slice: i64 = 0;
+export var g_ll_cur_ret_tid: i64 = 0;
+export var g_ll_has_sret: i64 = 0;
+export var g_ll_block_depth: i64 = 0;
+export var g_drop_loc: i64 = 0;
+export var g_drop_fid: i64 = 0;
+export var g_drop_dep: i64 = 0;
+export var g_drop_count: i64 = 0;
+
+export fn init_tables() -> void {
+    g_mod_path_ptr = arr_alloc(128);
+    g_mod_path_len = arr_alloc(128);
+    g_mod_tok_data = arr_alloc(128);
+    g_mod_tok_count = arr_alloc(128);
+    g_mod_visiting = arr_alloc(128);
+    g_mod_loaded = arr_alloc(128);
+
+    g_const_mod = arr_alloc(4096);
+    g_const_nptr = arr_alloc(4096);
+    g_const_nlen = arr_alloc(4096);
+    g_const_val = arr_alloc(4096);
+    g_const_exp = arr_alloc(4096);
+    g_const_is_str = arr_alloc(4096);
+    g_const_sptr = arr_alloc(4096);
+    g_const_slen = arr_alloc(4096);
+
+    g_glob_mod = arr_alloc(1024);
+    g_glob_nptr = arr_alloc(1024);
+    g_glob_nlen = arr_alloc(1024);
+    g_glob_init = arr_alloc(1024);
+    g_glob_exp = arr_alloc(1024);
+    g_glob_sptr = arr_alloc(1024);
+    g_glob_slen = arr_alloc(1024);
+    g_glob_is_imp = arr_alloc(1024);
+
+    g_ns_mod = arr_alloc(1024);
+    g_ns_nptr = arr_alloc(1024);
+    g_ns_nlen = arr_alloc(1024);
+    g_ns_target = arr_alloc(1024);
+
+    g_type_mod = arr_alloc(512);
+    g_type_nptr = arr_alloc(512);
+    g_type_nlen = arr_alloc(512);
+    g_type_exp = arr_alloc(512);
+    g_type_size = arr_alloc(512);
+    g_type_fstart = arr_alloc(512);
+    g_type_fcount = arr_alloc(512);
+
+    g_tyimp_mod = arr_alloc(1024);
+    g_tyimp_nptr = arr_alloc(1024);
+    g_tyimp_nlen = arr_alloc(1024);
+    g_tyimp_tid = arr_alloc(1024);
+
+    g_field_nptr = arr_alloc(4096);
+    g_field_nlen = arr_alloc(4096);
+    g_field_tid = arr_alloc(4096);
+    g_field_off = arr_alloc(4096);
+    g_field_priv = arr_alloc(4096);
+
+    g_fn_mod = arr_alloc(4096);
+    g_fn_nptr = arr_alloc(4096);
+    g_fn_nlen = arr_alloc(4096);
+    g_fn_sptr = arr_alloc(4096);
+    g_fn_slen = arr_alloc(4096);
+    g_fn_exp = arr_alloc(4096);
+    g_fn_naked = arr_alloc(4096);
+    g_fn_extern = arr_alloc(4096);
+    g_fn_static = arr_alloc(4096);
+    g_fn_has_self = arr_alloc(4096);
+    g_fn_owner = arr_alloc(4096);
+    g_fn_priv = arr_alloc(4096);
+    g_drop_loc = arr_alloc(256);
+    g_drop_fid = arr_alloc(256);
+    g_drop_dep = arr_alloc(256);
+    g_fn_ret_tid = arr_alloc(4096);
+    g_fn_pstart = arr_alloc(4096);
+    g_fn_pcount = arr_alloc(4096);
+    g_fn_body_tok = arr_alloc(4096);
+
+    g_fnimp_mod = arr_alloc(4096);
+    g_fnimp_nptr = arr_alloc(4096);
+    g_fnimp_nlen = arr_alloc(4096);
+    g_fnimp_fid = arr_alloc(4096);
+
+    g_param_nptr = arr_alloc(8192);
+    g_param_nlen = arr_alloc(8192);
+    g_param_tid = arr_alloc(8192);
+    g_param_is_mut = arr_alloc(8192);
+    g_defer_toks = arr_alloc(64);
+
+    g_str_ptr = arr_alloc(4096);
+    g_str_len = arr_alloc(4096);
+
+    g_enum_mod = arr_alloc(2048);
+    g_enum_eptr = arr_alloc(2048);
+    g_enum_elen = arr_alloc(2048);
+    g_enum_vptr = arr_alloc(2048);
+    g_enum_vlen = arr_alloc(2048);
+    g_enum_val = arr_alloc(2048);
+    g_enum_exp = arr_alloc(2048);
+
+    g_loc_nptr = arr_alloc(512);
+    g_loc_nlen = arr_alloc(512);
+    g_loc_tid = arr_alloc(512);
+    g_loc_off = arr_alloc(512);
+    g_loc_size = arr_alloc(512);
+    g_loc_is_self = arr_alloc(512);
+
+    g_loop_cont = arr_alloc(64);
+    g_loop_brk = arr_alloc(64);
+
+    g_asm_cap = 16777216; // 16MB demand-paged output buffer
+    g_asm_buf = alloc_pages(g_asm_cap);
+    g_asm_len = 0;
+}
+
+// =============================================================================
+// 3. 汇编输出辅助函数
+// =============================================================================
+
+export fn emit_raw(ptr: i64, len: i64) -> void {
+    if len <= 0 {
+        return;
+    }
+    memcpy(g_asm_buf + g_asm_len, ptr, len);
+    g_asm_len = g_asm_len + len;
+}
+
+export fn emit_s(s: []u8) -> void {
+    emit_raw(s.ptr as i64, s.len as i64);
+}
+
+export fn emit_ch(c: i64) -> void {
+    store_u8(g_asm_buf + g_asm_len, c);
+    g_asm_len = g_asm_len + 1;
+}
+
+export fn emit_nl() -> void {
+    emit_ch(10);
+}
+
+export fn emit_line(s: []u8) -> void {
+    emit_s(s);
+    emit_nl();
+}
+
+export fn emit_i64(val: i64) -> void {
+    if val == 0 {
+        emit_ch(48);
+        return;
+    }
+    var n: i64 = val;
+    if n < 0 {
+        emit_ch(45);
+        n = -n;
+    }
+    var tmp: i64 = g_asm_buf + g_asm_cap;
+    var pos: i64 = 0;
+    while n > 0 {
+        pos = pos + 1;
+        store_u8(tmp - pos, 48 + (n % 10));
+        n = n / 10;
+    }
+    var i: i64 = pos;
+    while i > 0 {
+        emit_ch(load_u8(tmp - i));
+        i = i - 1;
+    }
+}
+
+export fn emit_lbl(id: i64) -> void {
+    emit_s("L_m_");
+    emit_i64(id);
+}
+
+export fn new_lbl() -> i64 {
+    g_lbl_seq = g_lbl_seq + 1;
+    return g_lbl_seq;
+}
+
+export fn emit_mov_imm(reg: []u8, val: i64) -> void {
+    if val >= 0 && val <= 65535 {
+        emit_s("    mov ");
+        emit_s(reg);
+        emit_s(", #");
+        emit_i64(val);
+        emit_nl();
+        return;
+    }
+    var first: i64 = 1;
+    var shift: i64 = 0;
+    while shift <= 48 {
+        let chunk: i64 = (val >> shift) & 65535;
+        if chunk != 0 || (first == 1 && shift == 48) {
+            if first == 1 {
+                emit_s("    movz ");
+                first = 0;
+            } else {
+                emit_s("    movk ");
+            }
+            emit_s(reg);
+            emit_s(", #");
+            emit_i64(chunk);
+            emit_s(", lsl #");
+            emit_i64(shift);
+            emit_nl();
+        }
+        shift = shift + 16;
+    }
+}
+
+export fn emit_ldr_fp(reg: []u8, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    ldr "); emit_s(reg); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    ldr "); emit_s(reg); emit_line(", [x13]");
+    }
+}
+
+export fn emit_str_fp(reg: []u8, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str "); emit_s(reg); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str "); emit_s(reg); emit_line(", [x13]");
+    }
+}
+
+export fn emit_str_fp_raw(rptr: i64, rlen: i64, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str "); emit_raw(rptr, rlen); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str "); emit_raw(rptr, rlen); emit_line(", [x13]");
+    }
+}
+
+export fn emit_str_fp_xreg(reg_idx: i64, off: i64) -> void {
+    if off <= 255 {
+        emit_s("    str x"); emit_i64(reg_idx); emit_s(", [x29, #-"); emit_i64(off); emit_line("]");
+    } else {
+        emit_s("    sub x13, x29, #"); emit_i64(off); emit_nl();
+        emit_s("    str x"); emit_i64(reg_idx); emit_line(", [x13]");
+    }
+}
+
+export fn emit_copy_mem(dst_reg: []u8, src_reg: []u8, size: i64) -> void {
+    var off: i64 = 0;
+    while off < size {
+        emit_s("    ldr x15, [");
+        emit_s(src_reg);
+        emit_s(", #");
+        emit_i64(off);
+        emit_line("]");
+        emit_s("    str x15, [");
+        emit_s(dst_reg);
+        emit_s(", #");
+        emit_i64(off);
+        emit_line("]");
+        off = off + 8;
+    }
+}
+
+// =============================================================================
+// 4. Token 流访问辅助函数
+// =============================================================================
+
+export fn tok_kind_at(idx: i64) -> i64 {
+    if idx >= g_tok_count {
+        return tk.TK_EOF;
+    }
+    return load_u64(g_tok_data + (idx * 5) * 8);
+}
+
+export fn tok_ptr_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 5 + 1) * 8);
+}
+
+export fn tok_len_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 5 + 2) * 8);
+}
+
+export fn tok_ival_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 5 + 3) * 8);
+}
+
+export fn tok_line_at(idx: i64) -> i64 {
+    return load_u64(g_tok_data + (idx * 5 + 4) * 8);
+}
+
+export fn cur_k() -> i64 { return tok_kind_at(g_pos); }
+export fn cur_ptr() -> i64 { return tok_ptr_at(g_pos); }
+export fn cur_len() -> i64 { return tok_len_at(g_pos); }
+export fn cur_ival() -> i64 { return tok_ival_at(g_pos); }
+export fn cur_line() -> i64 { return tok_line_at(g_pos); }
+export fn peek_k(off: i64) -> i64 { return tok_kind_at(g_pos + off); }
+
+export fn compile_error(msg: []u8) -> never {
+    let err: File = File.stderr();
+    err.write("[mireliac] ");
+    if g_cur_mod >= 0 && g_cur_mod < g_mod_count {
+        err.write_raw(arr_get(g_mod_path_ptr, g_cur_mod), arr_get(g_mod_path_len, g_cur_mod));
+        err.write(":");
+        err.write_i64(cur_line());
+        err.write(": ");
+    }
+    err.write("error: ");
+    err.write(msg);
+    if g_pos < g_tok_count && cur_len() > 0 && cur_len() <= 48 {
+        err.write(" (near '");
+        err.write_raw(cur_ptr(), cur_len());
+        err.write("')");
+    }
+    err.writeln("");
+    rt.exit(1);
+}
+
+export fn diag_error(msg: []u8) -> never {
+    compile_error(msg);
+}
+
+export fn expect(k: i64) -> void {
+    if cur_k() != k {
+        let err: File = File.stderr();
+        err.write("[mireliac] ");
+        if g_cur_mod >= 0 && g_cur_mod < g_mod_count {
+            err.write_raw(arr_get(g_mod_path_ptr, g_cur_mod), arr_get(g_mod_path_len, g_cur_mod));
+            err.write(":");
+            err.write_i64(cur_line());
+            err.write(": ");
+        }
+        err.write("syntax error: expected ");
+        err.write(tk.token_name(k));
+        err.write(", got ");
+        err.write(tk.token_name(cur_k()));
+        if g_pos < g_tok_count && cur_len() > 0 && cur_len() <= 48 {
+            err.write(" ('");
+            err.write_raw(cur_ptr(), cur_len());
+            err.write("')");
+        }
+        err.writeln("");
+        rt.exit(1);
+    }
+    g_pos = g_pos + 1;
+}
+
+export fn accept(k: i64) -> bool {
+    if cur_k() == k {
+        g_pos = g_pos + 1;
+        return true;
+    }
+    return false;
+}
+
+export fn decode_str_to_buf(raw_ptr: i64, raw_len: i64, out_ptr: i64) -> i64 {
+    var i: i64 = 0;
+    var o: i64 = 0;
+    while i < raw_len {
+        let c: i64 = load_u8(raw_ptr + i);
+        if c == 92 && i + 1 < raw_len {
+            let nx: i64 = load_u8(raw_ptr + i + 1);
+            var dec: i64 = nx;
+            if nx == 'n' { dec = 10; }
+            else if nx == 'r' { dec = 13; }
+            else if nx == 't' { dec = 9; }
+            else if nx == '0' { dec = 0; }
+            else if nx == '\\' { dec = 92; }
+            else if nx == '"' { dec = 34; }
+            store_u8(out_ptr + o, dec);
+            o = o + 1;
+            i = i + 2;
+        } else {
+            store_u8(out_ptr + o, c);
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    store_u8(out_ptr + o, 0);
+    return o;
+}
+
+// =============================================================================
+// 5. 符号查找辅助函数
+// =============================================================================
+
+export fn find_ns(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_ns_count {
+        if arr_get(g_ns_mod, i) == mod_id {
+            if raw_eq(arr_get(g_ns_nptr, i), arr_get(g_ns_nlen, i), ptr, len) {
+                return arr_get(g_ns_target, i);
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_enum_val(mod_id: i64, eptr: i64, elen: i64, vptr: i64, vlen: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_enum_count {
+        if arr_get(g_enum_mod, i) == mod_id {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                if raw_eq(arr_get(g_enum_vptr, i), arr_get(g_enum_vlen, i), vptr, vlen) {
+                    return i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn has_enum_in_mod(mod_id: i64, eptr: i64, elen: i64) -> bool {
+    var i: i64 = 0;
+    while i < g_enum_count {
+        if arr_get(g_enum_mod, i) == mod_id {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+export fn import_enum_into(dst_mod: i64, src_mod: i64, eptr: i64, elen: i64, aptr: i64, alen: i64) -> void {
+    let orig_cnt: i64 = g_enum_count;
+    var i: i64 = 0;
+    while i < orig_cnt {
+        if arr_get(g_enum_mod, i) == src_mod {
+            if raw_eq(arr_get(g_enum_eptr, i), arr_get(g_enum_elen, i), eptr, elen) {
+                let idx: i64 = g_enum_count;
+                arr_set(g_enum_mod, idx, dst_mod);
+                arr_set(g_enum_eptr, idx, aptr);
+                arr_set(g_enum_elen, idx, alen);
+                arr_set(g_enum_vptr, idx, arr_get(g_enum_vptr, i));
+                arr_set(g_enum_vlen, idx, arr_get(g_enum_vlen, i));
+                arr_set(g_enum_val, idx, arr_get(g_enum_val, i));
+                arr_set(g_enum_exp, idx, 0);
+                g_enum_count = g_enum_count + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+export fn find_const(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_const_count {
+        if arr_get(g_const_mod, i) == mod_id {
+            if raw_eq(arr_get(g_const_nptr, i), arr_get(g_const_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_glob(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_glob_count {
+        if arr_get(g_glob_mod, i) == mod_id {
+            if raw_eq(arr_get(g_glob_nptr, i), arr_get(g_glob_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_type(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_type_count {
+        if arr_get(g_type_mod, i) == mod_id {
+            if raw_eq(arr_get(g_type_nptr, i), arr_get(g_type_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < g_tyimp_count {
+        if arr_get(g_tyimp_mod, j) == mod_id {
+            if raw_eq(arr_get(g_tyimp_nptr, j), arr_get(g_tyimp_nlen, j), ptr, len) {
+                return arr_get(g_tyimp_tid, j);
+            }
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+export fn find_own_type(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_type_count {
+        if arr_get(g_type_mod, i) == mod_id {
+            if raw_eq(arr_get(g_type_nptr, i), arr_get(g_type_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_fn(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_mod, i) == mod_id && arr_get(g_fn_owner, i) == -1 {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < g_fnimp_count {
+        if arr_get(g_fnimp_mod, j) == mod_id {
+            if raw_eq(arr_get(g_fnimp_nptr, j), arr_get(g_fnimp_nlen, j), ptr, len) {
+                return arr_get(g_fnimp_fid, j);
+            }
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+export fn find_own_fn(mod_id: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_mod, i) == mod_id && arr_get(g_fn_owner, i) == -1 {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_method(tid: i64, ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_fn_count {
+        if arr_get(g_fn_owner, i) == tid {
+            if raw_eq(arr_get(g_fn_nptr, i), arr_get(g_fn_nlen, i), ptr, len) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_field(tid: i64, ptr: i64, len: i64) -> i64 {
+    let start: i64 = arr_get(g_type_fstart, tid);
+    let cnt: i64 = arr_get(g_type_fcount, tid);
+    var i: i64 = 0;
+    while i < cnt {
+        let fi: i64 = start + i;
+        if raw_eq(arr_get(g_field_nptr, fi), arr_get(g_field_nlen, fi), ptr, len) {
+            return fi;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn find_local(ptr: i64, len: i64) -> i64 {
+    var i: i64 = g_loc_count - 1;
+    while i >= 0 {
+        if raw_eq(arr_get(g_loc_nptr, i), arr_get(g_loc_nlen, i), ptr, len) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+export fn type_size_of(tid: i64) -> i64 {
+    if tid == 1 { return 16; }
+    if tid >= 100 {
+        return arr_get(g_type_size, tid - 100);
+    }
+    return 8;
+}
+

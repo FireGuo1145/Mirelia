@@ -8,9 +8,9 @@
 import { load_u8, load_u64, store_u64 } from "std/cpu";
 import { alloc_pages, free_pages, memset, PAGE_SIZE } from "std/mem";
 import { StringBuilder, raw_eq } from "std/str";
-import { lower_operators } from "compiler_mirs/sugar_op";
-import { lower_unions } from "compiler_mirs/sugar_union";
-import { lower_nil_and_optionals } from "compiler_mirs/sugar_nil";
+import { lower_operators } from "./sugar_op.mirs";
+import { lower_unions } from "./sugar_union.mirs";
+import { lower_nil_and_optionals } from "./sugar_nil.mirs";
 
 const MAX_GEN: i64 = 64;
 const MAX_MONO: i64 = 128;

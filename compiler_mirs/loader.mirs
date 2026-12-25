@@ -1,0 +1,1230 @@
+// compiler_mirs/loader.mirs
+// 模块递归加载、路径解析、类型解析、元组/函数签名注册与类型推断 (Pass 0 + Pass 1)
+
+import * as rt from "std/rt";
+import { File } from "std/io";
+import { Fs, ReadResult } from "std/fs";
+import { Error } from "std/err";
+import { Vec } from "std/vec";
+import { StringBuilder, raw_eq, cstr_len } from "std/str";
+import { load_u8 } from "std/cpu";
+import * as tk from "./token.mirs";
+import * as pkg from "../ccb/manifest.mirs";
+import * as sugar from "./sugar.mirs";
+import {
+    arena_alloc, arr_get, arr_set, alloc_str_copy, cur_k, cur_ptr, cur_len, cur_ival,
+    peek_k, expect, accept, decode_str_to_buf, find_ns, has_enum_in_mod, import_enum_into, find_const,
+    find_glob, find_type, find_own_type, find_fn, find_own_fn, find_method, find_field, find_local,
+    type_size_of, g_mod_count, g_mod_path_ptr, g_mod_path_len, g_mod_tok_data, g_mod_tok_count, g_const_count, g_const_mod,
+    g_const_nptr, g_const_nlen, g_const_val, g_const_exp, g_const_is_str, g_const_sptr, g_const_slen, g_glob_count,
+    g_glob_mod, g_glob_nptr, g_glob_nlen, g_glob_init, g_glob_exp, g_glob_sptr, g_glob_slen, g_glob_is_imp,
+    g_ns_count, g_ns_mod, g_ns_nptr, g_ns_nlen, g_ns_target, g_type_count, g_type_mod, g_type_nptr,
+    g_type_nlen, g_type_exp, g_type_size, g_type_fstart, g_type_fcount, g_tyimp_count, g_tyimp_mod, g_tyimp_nptr,
+    g_tyimp_nlen, g_tyimp_tid, g_field_count, g_field_nptr, g_field_nlen, g_field_tid, g_field_off, g_field_priv,
+    g_fn_count, g_fn_mod, g_fn_nptr, g_fn_nlen, g_fn_sptr, g_fn_slen, g_fn_exp, g_fn_naked,
+    g_fn_extern, g_fn_static, g_fn_has_self, g_fn_owner, g_fn_priv, g_cur_owner_tid, g_fn_ret_tid, g_fn_pstart,
+    g_fn_pcount, g_fn_body_tok, g_fnimp_count, g_fnimp_mod, g_fnimp_nptr, g_fnimp_nlen, g_fnimp_fid, g_param_count,
+    g_param_nptr, g_param_nlen, g_param_tid, g_param_is_mut, g_enum_count, g_enum_mod, g_enum_eptr, g_enum_elen,
+    g_enum_vptr, g_enum_vlen, g_enum_val, g_enum_exp, g_loc_count, g_loc_nptr, g_loc_nlen, g_loc_tid,
+    g_loc_off, g_loc_size, g_loc_is_self, g_cur_mod, g_tok_data, g_tok_count, g_pos, g_std_dir_ptr,
+    g_std_dir_len, g_targets_dir_ptr, g_targets_dir_len, g_target_name_ptr, g_target_name_len, g_target_id, g_custom_tdir_ptr, g_custom_tdir_len
+} from "./state.mirs";
+
+// =============================================================================
+// 6. 路径解析与模块递归加载 (Pass 0 + Pass 1)
+// =============================================================================
+
+export fn find_mod_by_path(ptr: i64, len: i64) -> i64 {
+    var i: i64 = 0;
+    while i < g_mod_count {
+        if raw_eq(arr_get(g_mod_path_ptr, i), arr_get(g_mod_path_len, i), ptr, len) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+export fn dir_len_of(path_ptr: i64, path_len: i64) -> i64 {
+    var i: i64 = path_len - 1;
+    while i >= 0 {
+        if load_u8(path_ptr + i) == '/' {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+export fn resolve_import_path(cur_path_ptr: i64, cur_path_len: i64, raw_ptr: i64, raw_len: i64) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    // Check if starts with "target/" -> targets/<target_name>/...
+    if raw_len >= 7 && raw_eq(raw_ptr, 7, "target/".ptr as i64, 7) {
+        if g_custom_tdir_ptr != 0 && g_custom_tdir_len > 0 {
+            sb.append_raw(g_custom_tdir_ptr, g_custom_tdir_len);
+        } else {
+            sb.append_raw(g_targets_dir_ptr, g_targets_dir_len);
+            sb.append_byte('/');
+            sb.append_raw(g_target_name_ptr, g_target_name_len);
+        }
+        sb.append_byte('/');
+        sb.append_raw(raw_ptr + 7, raw_len - 7);
+    } else if raw_len >= 4 && load_u8(raw_ptr) == 's' && load_u8(raw_ptr + 1) == 't' && load_u8(raw_ptr + 2) == 'd' && load_u8(raw_ptr + 3) == '/' {
+        sb.append_raw(g_std_dir_ptr, g_std_dir_len);
+        sb.append_byte('/');
+        sb.append_raw(raw_ptr + 4, raw_len - 4);
+    } else if raw_len >= 2 && load_u8(raw_ptr) == '.' && load_u8(raw_ptr + 1) == '/' {
+        let dlen: i64 = dir_len_of(cur_path_ptr, cur_path_len);
+        if dlen > 0 {
+            sb.append_raw(cur_path_ptr, dlen);
+            sb.append_byte('/');
+        }
+        sb.append_raw(raw_ptr + 2, raw_len - 2);
+    } else if raw_len >= 3 && load_u8(raw_ptr) == '.' && load_u8(raw_ptr + 1) == '.' && load_u8(raw_ptr + 2) == '/' {
+        let dlen: i64 = dir_len_of(cur_path_ptr, cur_path_len);
+        if dlen > 0 {
+            sb.append_raw(cur_path_ptr, dlen);
+            sb.append_byte('/');
+        }
+        sb.append_raw(raw_ptr, raw_len);
+    } else {
+        var pkg_p: StringBuilder = pkg.resolve_pkg_import(raw_ptr, raw_len);
+        if pkg_p.len > 0 {
+            let res_p: i64 = alloc_str_copy(pkg_p.buf, pkg_p.len);
+            pkg_p.destroy();
+            sb.destroy();
+            return res_p;
+        }
+        pkg_p.destroy();
+        sb.append_raw(raw_ptr, raw_len);
+    }
+
+    // Append ".mirs" if not present
+    var has_ext: bool = false;
+    if sb.len >= 5 {
+        if raw_eq(sb.buf + sb.len - 5, 5, ".mirs".ptr as i64, 5) {
+            has_ext = true;
+        }
+    }
+    if !has_ext {
+        sb.append(".mirs");
+    }
+    let out_p: i64 = alloc_str_copy(sb.buf, sb.len);
+    sb.destroy();
+    return out_p;
+}
+
+export fn make_tuple_type_n(tids: Vec) -> i64 {
+    let tid: i64 = g_type_count;
+    g_type_count = g_type_count + 1;
+    arr_set(g_type_mod, tid, -1);
+    arr_set(g_type_nptr, tid, 0);
+    arr_set(g_type_nlen, tid, 0);
+    arr_set(g_type_exp, tid, 1);
+
+    let fstart: i64 = g_field_count;
+    var off: i64 = 0;
+    var i: i64 = 0;
+    while i < tids.len {
+        let ti: i64 = tids.get(i);
+        let sz: i64 = type_size_of(ti);
+        arr_set(g_field_nptr, g_field_count, "_0".ptr as i64);
+        arr_set(g_field_nlen, g_field_count, 2);
+        arr_set(g_field_tid, g_field_count, ti);
+        arr_set(g_field_off, g_field_count, off);
+        arr_set(g_field_priv, g_field_count, 0);
+        g_field_count = g_field_count + 1;
+        off = off + sz;
+        i = i + 1;
+    }
+
+    arr_set(g_type_size, tid, off);
+    arr_set(g_type_fstart, tid, fstart);
+    arr_set(g_type_fcount, tid, tids.len);
+    return 100 + tid;
+}
+
+export fn make_tuple_type(t1: i64, t2: i64) -> i64 {
+    var tids: Vec = Vec.create(4);
+    tids.push(t1);
+    tids.push(t2);
+    let r: i64 = make_tuple_type_n(tids);
+    tids.destroy();
+    return r;
+}
+
+export fn parse_type_ref(mod_id: i64) -> i64 {
+    if accept(tk.TK_LPAREN) {
+        var tids: Vec = Vec.create(8);
+        while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+            tids.push(parse_type_ref(mod_id));
+            if !accept(tk.TK_COMMA) { break; }
+        }
+        expect(tk.TK_RPAREN);
+        if tids.len == 1 {
+            let t0: i64 = tids.get(0);
+            tids.destroy();
+            return t0;
+        }
+        let res: i64 = make_tuple_type_n(tids);
+        tids.destroy();
+        return res;
+    }
+    if accept(tk.TK_LBRACKET) {
+        if accept(tk.TK_STAR) {
+            expect(tk.TK_RBRACKET);
+            accept(tk.TK_MUT);
+            parse_type_ref(mod_id);
+            return 0;
+        }
+        expect(tk.TK_RBRACKET);
+        accept(tk.TK_MUT);
+        parse_type_ref(mod_id);
+        return 1; // slice
+    }
+    if accept(tk.TK_STAR) {
+        accept(tk.TK_MUT);
+        parse_type_ref(mod_id);
+        return 0;
+    }
+    if accept(tk.TK_VOID) || accept(tk.TK_NEVER) {
+        return 0;
+    }
+    let p1: i64 = cur_ptr();
+    let l1: i64 = cur_len();
+    expect(tk.TK_IDENT);
+    if accept(tk.TK_DOT) {
+        let p2: i64 = cur_ptr();
+        let l2: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        let dep: i64 = find_ns(mod_id, p1, l1);
+        if dep >= 0 {
+            let tid: i64 = find_own_type(dep, p2, l2);
+            if tid >= 0 {
+                return 100 + tid;
+            }
+        }
+        return 0;
+    }
+    let tid: i64 = find_type(mod_id, p1, l1);
+    if tid >= 0 {
+        return 100 + tid;
+    }
+    return 0;
+}
+
+export fn eval_const_expr(mod_id: i64) -> i64 {
+    var val: i64 = eval_const_term(mod_id);
+    while cur_k() == tk.TK_PLUS || cur_k() == tk.TK_MINUS {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        let r: i64 = eval_const_term(mod_id);
+        if op == tk.TK_PLUS { val = val + r; }
+        else { val = val - r; }
+    }
+    return val;
+}
+
+export fn eval_const_term(mod_id: i64) -> i64 {
+    var val: i64 = eval_const_atom(mod_id);
+    while cur_k() == tk.TK_STAR || cur_k() == tk.TK_SLASH {
+        let op: i64 = cur_k();
+        g_pos = g_pos + 1;
+        let r: i64 = eval_const_atom(mod_id);
+        if op == tk.TK_STAR { val = val * r; }
+        else { val = val / r; }
+    }
+    return val;
+}
+
+export fn eval_const_atom(mod_id: i64) -> i64 {
+    if accept(tk.TK_MINUS) {
+        return -eval_const_atom(mod_id);
+    }
+    if cur_k() == tk.TK_INT {
+        let v: i64 = cur_ival();
+        g_pos = g_pos + 1;
+        return v;
+    }
+    if accept(tk.TK_TRUE) { return 1; }
+    if accept(tk.TK_FALSE) { return 0; }
+    if cur_k() == tk.TK_IDENT {
+        let p: i64 = cur_ptr();
+        let l: i64 = cur_len();
+        g_pos = g_pos + 1;
+        let ci: i64 = find_const(mod_id, p, l);
+        if ci >= 0 {
+            return arr_get(g_const_val, ci);
+        }
+        return 0;
+    }
+    if accept(tk.TK_LPAREN) {
+        let v: i64 = eval_const_expr(mod_id);
+        expect(tk.TK_RPAREN);
+        return v;
+    }
+    return 0;
+}
+
+export fn skip_balanced_braces() -> void {
+    expect(tk.TK_LBRACE);
+    var depth: i64 = 1;
+    while depth > 0 && cur_k() != tk.TK_EOF {
+        if cur_k() == tk.TK_LBRACE { depth = depth + 1; }
+        else if cur_k() == tk.TK_RBRACE { depth = depth - 1; }
+        g_pos = g_pos + 1;
+    }
+}
+
+export fn make_mangled_sym(mod_id: i64, owner_tid: i64, name_ptr: i64, name_len: i64, link_ptr: i64, link_len: i64) -> i64 {
+    var sb: StringBuilder = StringBuilder.create();
+    if link_len > 0 {
+        if g_target_id == 0 && load_u8(link_ptr) != '_' {
+            sb.append_byte('_');
+        }
+        sb.append_raw(link_ptr, link_len);
+    } else {
+        if g_target_id == 0 {
+            sb.append("_mir_m");
+        } else {
+            sb.append("mir_m");
+        }
+        sb.append_i64(mod_id);
+        sb.append("__");
+        if owner_tid >= 0 {
+            sb.append_raw(arr_get(g_type_nptr, owner_tid), arr_get(g_type_nlen, owner_tid));
+            sb.append("__");
+        }
+        sb.append_raw(name_ptr, name_len);
+    }
+    let res: i64 = alloc_str_copy(sb.buf, sb.len);
+    sb.destroy();
+    return res;
+}
+
+export fn register_fn_sig(
+    mod_id: i64,
+    exported: i64,
+    is_extern: i64,
+    is_naked: i64,
+    is_static: i64,
+    owner_tid: i64,
+    link_ptr: i64,
+    link_len: i64
+) -> void {
+    let nptr: i64 = cur_ptr();
+    let nlen: i64 = cur_len();
+    expect(tk.TK_IDENT);
+    expect(tk.TK_LPAREN);
+
+    var has_self: i64 = 0;
+    if owner_tid >= 0 && is_static == 0 && accept(tk.TK_SELF) {
+        has_self = 1;
+        accept(tk.TK_COMMA);
+    }
+
+    let pstart: i64 = g_param_count;
+    while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+        var p_mut: i64 = 0;
+        if accept(tk.TK_MUT) { p_mut = 1; }
+        let pp: i64 = cur_ptr();
+        let pl: i64 = cur_len();
+        expect(tk.TK_IDENT);
+        expect(tk.TK_COLON);
+        let ptid: i64 = parse_type_ref(mod_id);
+        arr_set(g_param_nptr, g_param_count, pp);
+        arr_set(g_param_nlen, g_param_count, pl);
+        arr_set(g_param_tid, g_param_count, ptid);
+        arr_set(g_param_is_mut, g_param_count, p_mut);
+        g_param_count = g_param_count + 1;
+        if !accept(tk.TK_COMMA) {
+            break;
+        }
+    }
+    expect(tk.TK_RPAREN);
+
+    var rtid: i64 = 0;
+    if accept(tk.TK_ARROW) {
+        rtid = parse_type_ref(mod_id);
+    } else if is_extern == 0 && is_naked == 0 {
+        rtid = -2; // Pending automatic return type inference
+    }
+
+    var body_tok: i64 = -1;
+    if is_extern == 1 {
+        expect(tk.TK_SEMI);
+    } else {
+        body_tok = g_pos;
+        skip_balanced_braces();
+    }
+
+    var eff_lptr: i64 = link_ptr;
+    var eff_llen: i64 = link_len;
+    var eff_exp: i64 = exported;
+    if is_extern == 1 && eff_llen == 0 {
+        eff_lptr = nptr;
+        eff_llen = nlen;
+    }
+    if mod_id == 0 && owner_tid < 0 && eff_llen == 0 {
+        if raw_eq(nptr, nlen, "main".ptr as i64, 4) {
+            let mm: []u8 = "mirelia_main";
+            eff_lptr = mm.ptr as i64;
+            eff_llen = 12;
+            eff_exp = 1;
+        } else if exported == 1 {
+            eff_lptr = nptr;
+            eff_llen = nlen;
+        }
+    }
+
+    let sym_p: i64 = make_mangled_sym(mod_id, owner_tid, nptr, nlen, eff_lptr, eff_llen);
+    let sym_l: i64 = cstr_len(sym_p);
+
+    let fid: i64 = g_fn_count;
+    arr_set(g_fn_mod, fid, mod_id);
+    arr_set(g_fn_nptr, fid, nptr);
+    arr_set(g_fn_nlen, fid, nlen);
+    arr_set(g_fn_sptr, fid, sym_p);
+    arr_set(g_fn_slen, fid, sym_l);
+    arr_set(g_fn_exp, fid, eff_exp);
+    arr_set(g_fn_naked, fid, is_naked);
+    arr_set(g_fn_extern, fid, is_extern);
+    arr_set(g_fn_static, fid, is_static);
+    arr_set(g_fn_has_self, fid, has_self);
+    arr_set(g_fn_owner, fid, owner_tid);
+    arr_set(g_fn_ret_tid, fid, rtid);
+    arr_set(g_fn_pstart, fid, pstart);
+    arr_set(g_fn_pcount, fid, g_param_count - pstart);
+    arr_set(g_fn_body_tok, fid, body_tok);
+    g_fn_count = g_fn_count + 1;
+}
+
+export fn load_module(path_cstr: i64) -> i64 {
+    let plen: i64 = cstr_len(path_cstr);
+    let existing: i64 = find_mod_by_path(path_cstr, plen);
+    if existing >= 0 {
+        return existing;
+    }
+
+    let (rr, rerr): (ReadResult, Error) = Fs.read_all_cstr(path_cstr);
+    if rerr.is_err() {
+        let err: File = File.stderr();
+        err.write("[mireliac] ");
+        err.write(rerr.msg);
+        err.write(": ");
+        err.write_raw(path_cstr, plen);
+        err.writeln("");
+        rt.exit(1);
+    }
+
+    let lowered: StringBuilder = sugar.lower_source(rr.buf, rr.len);
+    let toks: Vec = tk.lex_source(lowered.buf, lowered.len);
+    let mod_id: i64 = g_mod_count;
+    g_mod_count = g_mod_count + 1;
+
+    let saved_path: i64 = alloc_str_copy(path_cstr, plen);
+    arr_set(g_mod_path_ptr, mod_id, saved_path);
+    arr_set(g_mod_path_len, mod_id, plen);
+    arr_set(g_mod_tok_data, mod_id, toks.data);
+    arr_set(g_mod_tok_count, mod_id, toks.len / 5);
+
+    // Save caller parser state
+    let prev_mod: i64 = g_cur_mod;
+    let prev_td: i64 = g_tok_data;
+    let prev_tc: i64 = g_tok_count;
+    let prev_pos: i64 = g_pos;
+
+    g_cur_mod = mod_id;
+    g_tok_data = toks.data;
+    g_tok_count = toks.len / 5;
+    g_pos = 0;
+
+    // Pass 1a: Process imports first
+    while cur_k() == tk.TK_IMPORT {
+        g_pos = g_pos + 1;
+        if accept(tk.TK_STAR) {
+            expect(tk.TK_AS);
+            let ns_p: i64 = cur_ptr();
+            let ns_l: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_FROM);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_SEMI);
+            let dep_path: i64 = resolve_import_path(saved_path, plen, rp, rl);
+            let dep_id: i64 = load_module(dep_path);
+            arr_set(g_ns_mod, g_ns_count, mod_id);
+            arr_set(g_ns_nptr, g_ns_count, ns_p);
+            arr_set(g_ns_nlen, g_ns_count, ns_l);
+            arr_set(g_ns_target, g_ns_count, dep_id);
+            g_ns_count = g_ns_count + 1;
+        } else {
+            expect(tk.TK_LBRACE);
+            let item_start: i64 = g_pos;
+            var item_cnt: i64 = 0;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                g_pos = g_pos + 1;
+                if accept(tk.TK_AS) { g_pos = g_pos + 1; }
+                item_cnt = item_cnt + 1;
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            expect(tk.TK_RBRACE);
+            expect(tk.TK_FROM);
+            let rp: i64 = cur_ptr();
+            let rl: i64 = cur_len();
+            expect(tk.TK_STRING);
+            expect(tk.TK_SEMI);
+            let after_imp: i64 = g_pos;
+
+            let dep_path: i64 = resolve_import_path(saved_path, plen, rp, rl);
+            let dep_id: i64 = load_module(dep_path);
+
+            // Re-walk imported names and bind into mod_id
+            g_pos = item_start;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                let np: i64 = cur_ptr();
+                let nl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                var ap: i64 = np;
+                var al: i64 = nl;
+                if accept(tk.TK_AS) {
+                    ap = cur_ptr();
+                    al = cur_len();
+                    expect(tk.TK_IDENT);
+                }
+
+                let ci: i64 = find_const(dep_id, np, nl);
+                if ci >= 0 {
+                    arr_set(g_const_mod, g_const_count, mod_id);
+                    arr_set(g_const_nptr, g_const_count, ap);
+                    arr_set(g_const_nlen, g_const_count, al);
+                    arr_set(g_const_val, g_const_count, arr_get(g_const_val, ci));
+                    arr_set(g_const_is_str, g_const_count, arr_get(g_const_is_str, ci));
+                    arr_set(g_const_sptr, g_const_count, arr_get(g_const_sptr, ci));
+                    arr_set(g_const_slen, g_const_count, arr_get(g_const_slen, ci));
+                    arr_set(g_const_exp, g_const_count, 0);
+                    g_const_count = g_const_count + 1;
+                } else {
+                    let gi: i64 = find_glob(dep_id, np, nl);
+                    if gi >= 0 {
+                        arr_set(g_glob_mod, g_glob_count, mod_id);
+                        arr_set(g_glob_nptr, g_glob_count, ap);
+                        arr_set(g_glob_nlen, g_glob_count, al);
+                        arr_set(g_glob_init, g_glob_count, 0);
+                        arr_set(g_glob_exp, g_glob_count, 0);
+                        arr_set(g_glob_sptr, g_glob_count, arr_get(g_glob_sptr, gi));
+                        arr_set(g_glob_slen, g_glob_count, arr_get(g_glob_slen, gi));
+                        arr_set(g_glob_is_imp, g_glob_count, 1);
+                        g_glob_count = g_glob_count + 1;
+                    } else {
+                        let fi: i64 = find_own_fn(dep_id, np, nl);
+                        if fi >= 0 {
+                            arr_set(g_fnimp_mod, g_fnimp_count, mod_id);
+                            arr_set(g_fnimp_nptr, g_fnimp_count, ap);
+                            arr_set(g_fnimp_nlen, g_fnimp_count, al);
+                            arr_set(g_fnimp_fid, g_fnimp_count, fi);
+                            g_fnimp_count = g_fnimp_count + 1;
+                        } else {
+                            let ti: i64 = find_own_type(dep_id, np, nl);
+                            if ti >= 0 {
+                                arr_set(g_tyimp_mod, g_tyimp_count, mod_id);
+                                arr_set(g_tyimp_nptr, g_tyimp_count, ap);
+                                arr_set(g_tyimp_nlen, g_tyimp_count, al);
+                                arr_set(g_tyimp_tid, g_tyimp_count, ti);
+                                g_tyimp_count = g_tyimp_count + 1;
+                            } else if has_enum_in_mod(dep_id, np, nl) {
+                                import_enum_into(mod_id, dep_id, np, nl, ap, al);
+                            } else {
+                                rt.panic("Import symbol not found in target module");
+                            }
+                        }
+                    }
+                }
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            g_pos = after_imp;
+        }
+    }
+
+    // Pass 1b: Collect top-level const, var, struct/class, extern fn, fn
+    while cur_k() != tk.TK_EOF {
+        var exported: i64 = 0;
+        var link_ptr: i64 = 0;
+        var link_len: i64 = 0;
+
+        if accept(tk.TK_EXPORT) {
+            exported = 1;
+            // Re-export all: `export * from "./mod";`
+            if accept(tk.TK_STAR) {
+                expect(tk.TK_FROM);
+                let rp_e: i64 = cur_ptr();
+                let rl_e: i64 = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_SEMI);
+                let dep_path_e: i64 = resolve_import_path(saved_path, plen, rp_e, rl_e);
+                let dep_id_e: i64 = load_module(dep_path_e);
+                // Re-export functions (and unmangle if this is entry module mod_id == 0!)
+                var rfi: i64 = 0;
+                while rfi < g_fn_count {
+                    if arr_get(g_fn_mod, rfi) == dep_id_e && arr_get(g_fn_exp, rfi) == 1 && arr_get(g_fn_owner, rfi) == -1 {
+                        let rnp: i64 = arr_get(g_fn_nptr, rfi);
+                        let rnl: i64 = arr_get(g_fn_nlen, rfi);
+                        if mod_id == 0 {
+                            let new_sym: i64 = make_mangled_sym(0, -1, rnp, rnl, rnp, rnl);
+                            arr_set(g_fn_sptr, rfi, new_sym);
+                            arr_set(g_fn_slen, rfi, cstr_len(new_sym));
+                        }
+                        arr_set(g_fnimp_mod, g_fnimp_count, mod_id);
+                        arr_set(g_fnimp_nptr, g_fnimp_count, rnp);
+                        arr_set(g_fnimp_nlen, g_fnimp_count, rnl);
+                        arr_set(g_fnimp_fid, g_fnimp_count, rfi);
+                        g_fnimp_count = g_fnimp_count + 1;
+                    }
+                    rfi = rfi + 1;
+                }
+                // Re-export constants
+                var rci: i64 = 0;
+                while rci < g_const_count {
+                    if arr_get(g_const_mod, rci) == dep_id_e && arr_get(g_const_exp, rci) == 1 {
+                        arr_set(g_const_mod, g_const_count, mod_id);
+                        arr_set(g_const_nptr, g_const_count, arr_get(g_const_nptr, rci));
+                        arr_set(g_const_nlen, g_const_count, arr_get(g_const_nlen, rci));
+                        arr_set(g_const_val, g_const_count, arr_get(g_const_val, rci));
+                        arr_set(g_const_is_str, g_const_count, arr_get(g_const_is_str, rci));
+                        arr_set(g_const_sptr, g_const_count, arr_get(g_const_sptr, rci));
+                        arr_set(g_const_slen, g_const_count, arr_get(g_const_slen, rci));
+                        arr_set(g_const_exp, g_const_count, 1);
+                        g_const_count = g_const_count + 1;
+                    }
+                    rci = rci + 1;
+                }
+                // Re-export types
+                var rti: i64 = 0;
+                while rti < g_type_count {
+                    if arr_get(g_type_mod, rti) == dep_id_e && arr_get(g_type_exp, rti) == 1 {
+                        arr_set(g_tyimp_mod, g_tyimp_count, mod_id);
+                        arr_set(g_tyimp_nptr, g_tyimp_count, arr_get(g_type_nptr, rti));
+                        arr_set(g_tyimp_nlen, g_tyimp_count, arr_get(g_type_nlen, rti));
+                        arr_set(g_tyimp_tid, g_tyimp_count, rti);
+                        g_tyimp_count = g_tyimp_count + 1;
+                    }
+                    rti = rti + 1;
+                }
+                continue;
+            }
+            if accept(tk.TK_LPAREN) {
+                expect(tk.TK_IDENT); // link_name
+                expect(tk.TK_EQ);
+                link_ptr = cur_ptr();
+                link_len = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_RPAREN);
+            }
+        }
+
+        if accept(tk.TK_CONST) {
+            let cp: i64 = cur_ptr();
+            let cl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COLON);
+            let ctid: i64 = parse_type_ref(mod_id);
+            expect(tk.TK_EQ);
+            if ctid == 1 && cur_k() == tk.TK_STRING {
+                let rp_c: i64 = cur_ptr();
+                let rl_c: i64 = cur_len();
+                g_pos = g_pos + 1;
+                expect(tk.TK_SEMI);
+                let dec_b: i64 = arena_alloc(rl_c + 1);
+                let dec_l: i64 = decode_str_to_buf(rp_c, rl_c, dec_b);
+                arr_set(g_const_mod, g_const_count, mod_id);
+                arr_set(g_const_nptr, g_const_count, cp);
+                arr_set(g_const_nlen, g_const_count, cl);
+                arr_set(g_const_val, g_const_count, 0);
+                arr_set(g_const_is_str, g_const_count, 1);
+                arr_set(g_const_sptr, g_const_count, dec_b);
+                arr_set(g_const_slen, g_const_count, dec_l);
+                arr_set(g_const_exp, g_const_count, exported);
+                g_const_count = g_const_count + 1;
+            } else {
+                let cv: i64 = eval_const_expr(mod_id);
+                expect(tk.TK_SEMI);
+                arr_set(g_const_mod, g_const_count, mod_id);
+                arr_set(g_const_nptr, g_const_count, cp);
+                arr_set(g_const_nlen, g_const_count, cl);
+                arr_set(g_const_val, g_const_count, cv);
+                arr_set(g_const_is_str, g_const_count, 0);
+                arr_set(g_const_sptr, g_const_count, 0);
+                arr_set(g_const_slen, g_const_count, 0);
+                arr_set(g_const_exp, g_const_count, exported);
+                g_const_count = g_const_count + 1;
+            }
+        } else if accept(tk.TK_VAR) {
+            let gp: i64 = cur_ptr();
+            let gl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_COLON);
+            parse_type_ref(mod_id);
+            expect(tk.TK_EQ);
+            let gv: i64 = eval_const_expr(mod_id);
+            expect(tk.TK_SEMI);
+            var sb: StringBuilder = StringBuilder.create();
+            if g_target_id == 0 { sb.append("_mir_g_m"); }
+            else { sb.append("mir_g_m"); }
+            sb.append_i64(mod_id);
+            sb.append("__");
+            sb.append_raw(gp, gl);
+            let sp: i64 = alloc_str_copy(sb.buf, sb.len);
+            let sl: i64 = sb.len;
+            sb.destroy();
+            arr_set(g_glob_mod, g_glob_count, mod_id);
+            arr_set(g_glob_nptr, g_glob_count, gp);
+            arr_set(g_glob_nlen, g_glob_count, gl);
+            arr_set(g_glob_init, g_glob_count, gv);
+            arr_set(g_glob_exp, g_glob_count, exported);
+            arr_set(g_glob_sptr, g_glob_count, sp);
+            arr_set(g_glob_slen, g_glob_count, sl);
+            arr_set(g_glob_is_imp, g_glob_count, 0);
+            g_glob_count = g_glob_count + 1;
+        } else if accept(tk.TK_EXTERN) {
+            if cur_k() == tk.TK_STRING { g_pos = g_pos + 1; }
+            if accept(tk.TK_LPAREN) {
+                expect(tk.TK_IDENT);
+                expect(tk.TK_EQ);
+                link_ptr = cur_ptr();
+                link_len = cur_len();
+                expect(tk.TK_STRING);
+                expect(tk.TK_RPAREN);
+            }
+            expect(tk.TK_FN);
+            register_fn_sig(mod_id, exported, 1, 0, 0, -1, link_ptr, link_len);
+        } else if cur_k() == tk.TK_STRUCT || cur_k() == tk.TK_CLASS {
+            g_pos = g_pos + 1;
+            let tp: i64 = cur_ptr();
+            let tl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_LBRACE);
+
+            let tid: i64 = g_type_count;
+            g_type_count = g_type_count + 1;
+            arr_set(g_type_mod, tid, mod_id);
+            arr_set(g_type_nptr, tid, tp);
+            arr_set(g_type_nlen, tid, tl);
+            arr_set(g_type_exp, tid, exported);
+
+            let fstart: i64 = g_field_count;
+            var foff: i64 = 0;
+            // First collect fields, then methods (both may appear inside braces)
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                var is_priv: i64 = 0;
+                if accept(tk.TK_PRIVATE) { is_priv = 1; }
+                if cur_k() == tk.TK_STATIC || cur_k() == tk.TK_FN {
+                    var is_st: i64 = 0;
+                    if accept(tk.TK_STATIC) { is_st = 1; }
+                    if accept(tk.TK_PRIVATE) { is_priv = 1; }
+                    expect(tk.TK_FN);
+                    // Finalize type size before methods parse their signatures
+                    if foff == 0 { arr_set(g_type_size, tid, 8); }
+                    else { arr_set(g_type_size, tid, foff); }
+                    arr_set(g_type_fstart, tid, fstart);
+                    arr_set(g_type_fcount, tid, g_field_count - fstart);
+                    let m_fid: i64 = g_fn_count;
+                    register_fn_sig(mod_id, exported, 0, 0, is_st, tid, 0, 0);
+                    arr_set(g_fn_priv, m_fid, is_priv);
+                } else {
+                    let fp: i64 = cur_ptr();
+                    let fl: i64 = cur_len();
+                    expect(tk.TK_IDENT);
+                    expect(tk.TK_COLON);
+                    let ftid: i64 = parse_type_ref(mod_id);
+                    if !accept(tk.TK_COMMA) { accept(tk.TK_SEMI); }
+                    let fsz: i64 = type_size_of(ftid);
+                    arr_set(g_field_nptr, g_field_count, fp);
+                    arr_set(g_field_nlen, g_field_count, fl);
+                    arr_set(g_field_tid, g_field_count, ftid);
+                    arr_set(g_field_off, g_field_count, foff);
+                    arr_set(g_field_priv, g_field_count, is_priv);
+                    g_field_count = g_field_count + 1;
+                    foff = foff + fsz;
+                }
+            }
+            expect(tk.TK_RBRACE);
+            if foff == 0 { arr_set(g_type_size, tid, 8); }
+            else { arr_set(g_type_size, tid, foff); }
+            arr_set(g_type_fstart, tid, fstart);
+            arr_set(g_type_fcount, tid, g_field_count - fstart);
+        } else if accept(tk.TK_ENUM) {
+            let ep: i64 = cur_ptr();
+            let el: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            expect(tk.TK_LBRACE);
+            var next_val: i64 = 0;
+            while cur_k() != tk.TK_RBRACE && cur_k() != tk.TK_EOF {
+                let vp: i64 = cur_ptr();
+                let vl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                if accept(tk.TK_EQ) {
+                    next_val = eval_const_expr(mod_id);
+                }
+                let ei: i64 = g_enum_count;
+                arr_set(g_enum_mod, ei, mod_id);
+                arr_set(g_enum_eptr, ei, ep);
+                arr_set(g_enum_elen, ei, el);
+                arr_set(g_enum_vptr, ei, vp);
+                arr_set(g_enum_vlen, ei, vl);
+                arr_set(g_enum_val, ei, next_val);
+                arr_set(g_enum_exp, ei, exported);
+                g_enum_count = g_enum_count + 1;
+                next_val = next_val + 1;
+                if !accept(tk.TK_COMMA) { break; }
+            }
+            expect(tk.TK_RBRACE);
+        } else if cur_k() == tk.TK_NAKED || cur_k() == tk.TK_FN {
+            var is_nk: i64 = 0;
+            if accept(tk.TK_NAKED) { is_nk = 1; }
+            expect(tk.TK_FN);
+            register_fn_sig(mod_id, exported, 0, is_nk, 0, -1, link_ptr, link_len);
+        } else {
+            rt.panic("Unexpected top-level declaration");
+        }
+    }
+
+    // Restore caller parser state
+    g_cur_mod = prev_mod;
+    g_tok_data = prev_td;
+    g_tok_count = prev_tc;
+    g_pos = prev_pos;
+    return mod_id;
+}
+
+// =============================================================================
+// 7. Pass 2: ARM64 (aarch64-macos) 递归下降代码生成器
+// =============================================================================
+
+export fn add_local(nptr: i64, nlen: i64, tid: i64, off: i64, sz: i64, is_self: i64) -> void {
+    let i: i64 = g_loc_count;
+    arr_set(g_loc_nptr, i, nptr);
+    arr_set(g_loc_nlen, i, nlen);
+    arr_set(g_loc_tid, i, tid);
+    arr_set(g_loc_off, i, off);
+    arr_set(g_loc_size, i, sz);
+    arr_set(g_loc_is_self, i, is_self);
+    g_loc_count = g_loc_count + 1;
+}
+
+export fn is_binop_tok(k: i64) -> bool {
+    return k == tk.TK_PLUS || k == tk.TK_MINUS || k == tk.TK_STAR || k == tk.TK_SLASH ||
+           k == tk.TK_PERCENT || k == tk.TK_EQEQ || k == tk.TK_NEQ || k == tk.TK_LT ||
+           k == tk.TK_LE || k == tk.TK_GT || k == tk.TK_GE || k == tk.TK_ANDAND ||
+           k == tk.TK_OROR || k == tk.TK_AMP || k == tk.TK_PIPE || k == tk.TK_CARET ||
+           k == tk.TK_SHL || k == tk.TK_SHR;
+}
+
+export fn infer_skip_parens() -> void {
+    if cur_k() != tk.TK_LPAREN { return; }
+    var d: i64 = 1;
+    g_pos = g_pos + 1;
+    while d > 0 && cur_k() != tk.TK_EOF {
+        if cur_k() == tk.TK_LPAREN { d = d + 1; }
+        else if cur_k() == tk.TK_RPAREN { d = d - 1; }
+        g_pos = g_pos + 1;
+    }
+}
+
+export fn infer_expr_tid(mod_id: i64) -> i64 {
+    let saved_pos: i64 = g_pos;
+    // Check if this is a ternary expression `cond ? then_expr : else_expr`
+    var scan: i64 = g_pos;
+    var pd: i64 = 0;
+    while scan < g_tok_count {
+        let sk: i64 = arr_get(g_tok_data, scan * 5);
+        if sk == tk.TK_SEMI || sk == tk.TK_RBRACE || sk == tk.TK_EOF { break; }
+        if sk == tk.TK_LPAREN || sk == tk.TK_LBRACKET { pd = pd + 1; }
+        else if sk == tk.TK_RPAREN || sk == tk.TK_RBRACKET {
+            if pd == 0 { break; }
+            pd = pd - 1;
+        } else if sk == tk.TK_COMMA && pd == 0 { break; }
+        else if sk == tk.TK_QUESTION && pd == 0 {
+            g_pos = scan + 1;
+            let t_res: i64 = infer_expr_tid(mod_id);
+            g_pos = saved_pos;
+            return t_res;
+        }
+        scan = scan + 1;
+    }
+    var res: i64 = 0;
+
+    if cur_k() == tk.TK_STRING {
+        res = 1;
+        g_pos = saved_pos;
+        return res;
+    }
+    if accept(tk.TK_LPAREN) {
+        // Tuple literal `(e1, e2, ..., eN)` inference
+        var tids: Vec = Vec.create(8);
+        var has_comma: i64 = 0;
+        while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+            tids.push(infer_expr_tid(mod_id));
+            // Skip to next top-level ',' or ')'
+            var pd2: i64 = 0;
+            var bd2: i64 = 0;
+            while cur_k() != tk.TK_EOF {
+                let tk2: i64 = cur_k();
+                if tk2 == tk.TK_LPAREN || tk2 == tk.TK_LBRACKET { pd2 = pd2 + 1; }
+                else if tk2 == tk.TK_RPAREN || tk2 == tk.TK_RBRACKET {
+                    if pd2 == 0 { break; }
+                    pd2 = pd2 - 1;
+                } else if tk2 == tk.TK_LBRACE { bd2 = bd2 + 1; }
+                else if tk2 == tk.TK_RBRACE { if bd2 > 0 { bd2 = bd2 - 1; } }
+                else if tk2 == tk.TK_COMMA && pd2 == 0 && bd2 == 0 { break; }
+                g_pos = g_pos + 1;
+            }
+            if accept(tk.TK_COMMA) { has_comma = 1; } else { break; }
+        }
+        if has_comma == 1 && tids.len >= 2 {
+            res = make_tuple_type_n(tids);
+        } else if tids.len == 1 {
+            res = tids.get(0);
+        }
+        tids.destroy();
+        g_pos = saved_pos;
+        return res;
+    }
+    if cur_k() == tk.TK_AWAIT {
+        let el_tid: i64 = find_type(mod_id, "EventLoop".ptr as i64, 9);
+        if el_tid >= 0 {
+            let fid: i64 = find_method(el_tid, "await_promise".ptr as i64, 13);
+            if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
+        }
+        g_pos = saved_pos;
+        return res;
+    }
+    if cur_k() == tk.TK_SELF {
+        let si: i64 = find_local("self".ptr as i64, 4);
+        if si >= 0 {
+            res = arr_get(g_loc_tid, si);
+            g_pos = g_pos + 1;
+            if accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT && res >= 100 {
+                let mp: i64 = cur_ptr();
+                let ml: i64 = cur_len();
+                g_pos = g_pos + 1;
+                if cur_k() == tk.TK_LPAREN {
+                    let fid: i64 = find_method(res - 100, mp, ml);
+                    if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); } else { res = 0; }
+                    infer_skip_parens();
+                } else {
+                    let fi: i64 = find_field(res - 100, mp, ml);
+                    if fi >= 0 { res = arr_get(g_field_tid, fi); } else { res = 0; }
+                }
+            }
+            if is_binop_tok(cur_k()) { res = 0; }
+        }
+        g_pos = saved_pos;
+        return res;
+    }
+    if cur_k() == tk.TK_IDENT {
+        let p1: i64 = cur_ptr();
+        let l1: i64 = cur_len();
+        g_pos = g_pos + 1;
+
+        // 1. Module alias: ns.foo(...) / ns.Type.method(...) / ns.Type { ... }
+        let ns_m: i64 = find_ns(mod_id, p1, l1);
+        if ns_m >= 0 && accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+            let p2: i64 = cur_ptr();
+            let l2: i64 = cur_len();
+            g_pos = g_pos + 1;
+            let ntid: i64 = find_own_type(ns_m, p2, l2);
+            if ntid >= 0 {
+                if accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                    let p3: i64 = cur_ptr();
+                    let l3: i64 = cur_len();
+                    g_pos = g_pos + 1;
+                    let fid: i64 = find_method(ntid, p3, l3);
+                    if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
+                    infer_skip_parens();
+                } else if cur_k() == tk.TK_LBRACE {
+                    res = 100 + ntid;
+                }
+            } else if cur_k() == tk.TK_LPAREN {
+                let fid: i64 = find_own_fn(ns_m, p2, l2);
+                if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
+                infer_skip_parens();
+            } else {
+                res = 0;
+            }
+            if is_binop_tok(cur_k()) { res = 0; }
+            g_pos = saved_pos;
+            return res;
+        }
+
+        // 2. TypeName { ... } or TypeName.static_method(...)
+        let tid: i64 = find_type(mod_id, p1, l1);
+        if tid >= 0 {
+            if cur_k() == tk.TK_LBRACE {
+                res = 100 + tid;
+                g_pos = saved_pos;
+                return res;
+            }
+            if accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                let mp: i64 = cur_ptr();
+                let ml: i64 = cur_len();
+                g_pos = g_pos + 1;
+                let fid: i64 = find_method(tid, mp, ml);
+                if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
+                infer_skip_parens();
+                while res >= 100 && accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                    let cp: i64 = cur_ptr();
+                    let cl: i64 = cur_len();
+                    g_pos = g_pos + 1;
+                    if cur_k() == tk.TK_LPAREN {
+                        let cfid: i64 = find_method(res - 100, cp, cl);
+                        if cfid >= 0 { res = arr_get(g_fn_ret_tid, cfid); } else { res = 0; }
+                        infer_skip_parens();
+                    } else {
+                        let cfi: i64 = find_field(res - 100, cp, cl);
+                        if cfi >= 0 && (arr_get(g_field_priv, cfi) == 0 || g_cur_owner_tid == (res - 100)) {
+                            res = arr_get(g_field_tid, cfi);
+                        } else {
+                            let cop: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                            if cop >= 0 { res = arr_get(g_fn_ret_tid, cop); } else { res = 0; }
+                        }
+                    }
+                }
+                if is_binop_tok(cur_k()) { res = 0; }
+                g_pos = saved_pos;
+                return res;
+            }
+        }
+
+        // 3. Direct function call: foo(...)
+        if cur_k() == tk.TK_LPAREN {
+            let fid: i64 = find_fn(mod_id, p1, l1);
+            if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); }
+            infer_skip_parens();
+            while res >= 100 && accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                let cp: i64 = cur_ptr();
+                let cl: i64 = cur_len();
+                g_pos = g_pos + 1;
+                if cur_k() == tk.TK_LPAREN {
+                    let cfid: i64 = find_method(res - 100, cp, cl);
+                    if cfid >= 0 { res = arr_get(g_fn_ret_tid, cfid); } else { res = 0; }
+                    infer_skip_parens();
+                } else {
+                    let cfi: i64 = find_field(res - 100, cp, cl);
+                    if cfi >= 0 && (arr_get(g_field_priv, cfi) == 0 || g_cur_owner_tid == (res - 100)) {
+                        res = arr_get(g_field_tid, cfi);
+                    } else {
+                        let cop: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                        if cop >= 0 { res = arr_get(g_fn_ret_tid, cop); } else { res = 0; }
+                    }
+                }
+            }
+            if is_binop_tok(cur_k()) { res = 0; }
+            g_pos = saved_pos;
+            return res;
+        }
+
+        // 4. Local variable: v / v.field / v.method(...) / v[i]
+        let li: i64 = find_local(p1, l1);
+        if li >= 0 {
+            res = arr_get(g_loc_tid, li);
+            while accept(tk.TK_DOT) && cur_k() == tk.TK_IDENT {
+                let mp: i64 = cur_ptr();
+                let ml: i64 = cur_len();
+                g_pos = g_pos + 1;
+                if res >= 100 {
+                    if cur_k() == tk.TK_LPAREN {
+                        let fid: i64 = find_method(res - 100, mp, ml);
+                        if fid >= 0 { res = arr_get(g_fn_ret_tid, fid); } else { res = 0; }
+                        infer_skip_parens();
+                    } else {
+                        let fi: i64 = find_field(res - 100, mp, ml);
+                        if fi >= 0 && (arr_get(g_field_priv, fi) == 0 || g_cur_owner_tid == (res - 100)) {
+                            res = arr_get(g_field_tid, fi);
+                        } else {
+                            let op_dot: i64 = find_method(res - 100, "__op_dot".ptr as i64, 8);
+                            if op_dot >= 0 { res = arr_get(g_fn_ret_tid, op_dot); } else { res = 0; }
+                        }
+                    }
+                } else {
+                    res = 0;
+                    infer_skip_parens();
+                }
+            }
+            if cur_k() == tk.TK_LBRACKET {
+                if res >= 100 {
+                    let op_idx: i64 = find_method(res - 100, "__op_index".ptr as i64, 10);
+                    if op_idx >= 0 { res = arr_get(g_fn_ret_tid, op_idx); } else { res = 0; }
+                } else {
+                    res = 0;
+                }
+            }
+            if is_binop_tok(cur_k()) {
+                if res >= 100 {
+                    var op_bin: i64 = -1;
+                    let bk: i64 = cur_k();
+                    if bk == tk.TK_PLUS { op_bin = find_method(res - 100, "__op_add".ptr as i64, 8); }
+                    else if bk == tk.TK_MINUS { op_bin = find_method(res - 100, "__op_sub".ptr as i64, 8); }
+                    else if bk == tk.TK_STAR { op_bin = find_method(res - 100, "__op_mul".ptr as i64, 8); }
+                    else if bk == tk.TK_SLASH { op_bin = find_method(res - 100, "__op_div".ptr as i64, 8); }
+                    if op_bin >= 0 { res = arr_get(g_fn_ret_tid, op_bin); } else { res = 0; }
+                } else {
+                    res = 0;
+                }
+            }
+            g_pos = saved_pos;
+            return res;
+        }
+
+        // 5. Constant (i64 or []u8 string)
+        let ci: i64 = find_const(mod_id, p1, l1);
+        if ci >= 0 {
+            if arr_get(g_const_is_str, ci) == 1 { res = 1; } else { res = 0; }
+            g_pos = saved_pos;
+            return res;
+        }
+
+        // 6. Global variable (all globals are scalar i64)
+        let gi: i64 = find_glob(mod_id, p1, l1);
+        if gi >= 0 {
+            res = 0;
+            g_pos = saved_pos;
+            return res;
+        }
+    }
+
+    g_pos = saved_pos;
+    return res;
+}
+
+export fn prescan_locals(mod_id: i64, start_tok: i64, start_off: i64) -> i64 {
+    let saved_pos: i64 = g_pos;
+    g_pos = start_tok;
+    expect(tk.TK_LBRACE);
+    var depth: i64 = 1;
+    var off: i64 = start_off;
+
+    while depth > 0 && cur_k() != tk.TK_EOF {
+        if cur_k() == tk.TK_LBRACE {
+            depth = depth + 1;
+            g_pos = g_pos + 1;
+        } else if cur_k() == tk.TK_RBRACE {
+            depth = depth - 1;
+            g_pos = g_pos + 1;
+        } else if cur_k() == tk.TK_FOR {
+            g_pos = g_pos + 1;
+            let np: i64 = cur_ptr();
+            let nl: i64 = cur_len();
+            expect(tk.TK_IDENT);
+            off = off + 8;
+            add_local(np, nl, 0, off, 8, 0);
+        } else if cur_k() == tk.TK_LET || cur_k() == tk.TK_VAR {
+            g_pos = g_pos + 1;
+            if accept(tk.TK_LPAREN) {
+                var nps: Vec = Vec.create(8);
+                var nls: Vec = Vec.create(8);
+                while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+                    nps.push(cur_ptr());
+                    nls.push(cur_len());
+                    expect(tk.TK_IDENT);
+                    if !accept(tk.TK_COMMA) { break; }
+                }
+                expect(tk.TK_RPAREN);
+                var elem_tids: Vec = Vec.create(8);
+                if accept(tk.TK_COLON) {
+                    expect(tk.TK_LPAREN);
+                    while cur_k() != tk.TK_RPAREN && cur_k() != tk.TK_EOF {
+                        elem_tids.push(parse_type_ref(mod_id));
+                        if !accept(tk.TK_COMMA) { break; }
+                    }
+                    expect(tk.TK_RPAREN);
+                } else {
+                    expect(tk.TK_EQ);
+                    let tup_tid: i64 = infer_expr_tid(mod_id);
+                    if tup_tid >= 100 {
+                        let fstart: i64 = arr_get(g_type_fstart, tup_tid - 100);
+                        let fcnt: i64 = arr_get(g_type_fcount, tup_tid - 100);
+                        var k: i64 = 0;
+                        while k < fcnt {
+                            elem_tids.push(arr_get(g_field_tid, fstart + k));
+                            k = k + 1;
+                        }
+                    }
+                }
+                while elem_tids.len < nps.len { elem_tids.push(0); }
+                var tot_sz: i64 = 0;
+                var k: i64 = 0;
+                while k < nps.len {
+                    tot_sz = tot_sz + type_size_of(elem_tids.get(k));
+                    k = k + 1;
+                }
+                off = off + tot_sz;
+                var cur_off: i64 = off;
+                k = 0;
+                while k < nps.len {
+                    let tk_i: i64 = elem_tids.get(k);
+                    let sz_i: i64 = type_size_of(tk_i);
+                    add_local(nps.get(k), nls.get(k), tk_i, cur_off, sz_i, 0);
+                    cur_off = cur_off - sz_i;
+                    k = k + 1;
+                }
+                nps.destroy();
+                nls.destroy();
+                elem_tids.destroy();
+            } else {
+                let np: i64 = cur_ptr();
+                let nl: i64 = cur_len();
+                expect(tk.TK_IDENT);
+                var tid: i64 = 0;
+                if accept(tk.TK_COLON) {
+                    tid = parse_type_ref(mod_id);
+                } else {
+                    expect(tk.TK_EQ);
+                    tid = infer_expr_tid(mod_id);
+                }
+                let sz: i64 = type_size_of(tid);
+                off = off + sz;
+                add_local(np, nl, tid, off, sz, 0);
+            }
+        } else {
+            g_pos = g_pos + 1;
+        }
+    }
+    g_pos = saved_pos;
+    return ((off + 15) / 16) * 16;
+}
+
+export fn looks_like_struct_init() -> bool {
+    if cur_k() != tk.TK_LBRACE { return false; }
+    let n1: i64 = peek_k(1);
+    if n1 == tk.TK_RBRACE { return true; }
+    if n1 == tk.TK_IDENT && peek_k(2) == tk.TK_COLON { return true; }
+    return false;
+}
+
+export fn is_compound_eq(k: i64) -> bool {
+    return (k >= tk.TK_PLUSEQ && k <= tk.TK_CARETEQ) || k == tk.TK_SHLEQ || k == tk.TK_SHREQ;
+}
+
+export fn skip_defer_stmt() -> void {
+    var pdepth: i64 = 0;
+    var bdepth: i64 = 0;
+    while cur_k() != tk.TK_EOF {
+        let k: i64 = cur_k();
+        if k == tk.TK_LPAREN { pdepth = pdepth + 1; }
+        else if k == tk.TK_RPAREN { pdepth = pdepth - 1; }
+        else if k == tk.TK_LBRACE { bdepth = bdepth + 1; }
+        else if k == tk.TK_RBRACE {
+            bdepth = bdepth - 1;
+            if bdepth == 0 && pdepth == 0 {
+                g_pos = g_pos + 1;
+                return;
+            }
+        } else if k == tk.TK_SEMI && pdepth == 0 && bdepth == 0 {
+            g_pos = g_pos + 1;
+            return;
+        }
+        g_pos = g_pos + 1;
+    }
+}
+

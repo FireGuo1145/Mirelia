@@ -1,0 +1,8 @@
+{
+  "name": "mireliac",
+  "version": "0.1.0",
+  "entry": "mireliac.mirs",
+  "root": ".",
+  "opt": "O2",
+  "dependencies": {}
+}
